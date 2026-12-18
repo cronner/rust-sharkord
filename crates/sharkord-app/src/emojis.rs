@@ -1,0 +1,81 @@
+//! Native emoji categories and helpers (same standard set as the Sharkord web
+//! client / Discord).
+
+use crate::emojis_data::EMOJIS;
+
+pub struct EmojiCategory {
+    pub label: &'static str,
+    pub icon: &'static str,
+}
+
+/// Index 0 is "recent"; 1..=8 are the standard categories.
+pub const CATEGORIES: [EmojiCategory; 9] = [
+    EmojiCategory { label: "Seneste", icon: "🕐" },
+    EmojiCategory { label: "Smileys og personer", icon: "😀" },
+    EmojiCategory { label: "Dyr og natur", icon: "🐻" },
+    EmojiCategory { label: "Mad og drikke", icon: "🍕" },
+    EmojiCategory { label: "Aktiviteter", icon: "⚽" },
+    EmojiCategory { label: "Rejser og steder", icon: "✈️" },
+    EmojiCategory { label: "Ting", icon: "💡" },
+    EmojiCategory { label: "Symboler", icon: "💕" },
+    EmojiCategory { label: "Flag", icon: "🏳️" },
+];
+
+/// Custom server emojis are shown as this extra pseudo-category.
+pub const CUSTOM_CATEGORY: usize = 9;
+
+pub struct EmojiEntry {
+    pub shortcode: &'static str,
+    pub glyph: &'static str,
+    pub category: u8,
+    pub search: &'static str,
+}
+
+pub fn all() -> impl Iterator<Item = EmojiEntry> {
+    EMOJIS.iter().map(|(shortcode, glyph, category, search)| EmojiEntry {
+        shortcode,
+        glyph,
+        category: *category,
+        search,
+    })
+}
+
+pub fn in_category(category: usize) -> Vec<EmojiEntry> {
+    all().filter(|e| e.category as usize == category).collect()
+}
+
+pub fn search(query: &str) -> Vec<EmojiEntry> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut exact: Vec<EmojiEntry> = Vec::new();
+    let mut rest: Vec<EmojiEntry> = Vec::new();
+    for e in all() {
+        if e.shortcode == q {
+            exact.push(e);
+        } else if e.search.contains(&q) {
+            rest.push(e);
+        }
+    }
+    exact.extend(rest);
+    exact
+}
+
+/// Look up an emoji by its GitHub/Sharkord shortcode like "smile" or "+1".
+pub fn entry_for_shortcode(code: &str) -> Option<EmojiEntry> {
+    EMOJIS
+        .iter()
+        .find(|(shortcode, _, _, _)| *shortcode == code)
+        .map(|(shortcode, glyph, category, search)| EmojiEntry {
+            shortcode,
+            glyph,
+            category: *category,
+            search,
+        })
+}
+
+/// Look up the glyph for a GitHub/Sharkord shortcode like "smile" or "+1".
+pub fn glyph_for_shortcode(code: &str) -> Option<&'static str> {
+    entry_for_shortcode(code).map(|e| e.glyph)
+}

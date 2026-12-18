@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="da">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sharkord</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="app">
+    <section id="login-view" class="login-card">
+      <h1>Sharkord</h1>
+      <p class="muted">Web-klient med delt Rust-kerne (WebAssembly)</p>
+      <form id="login-form" autocomplete="off">
+        <label>Server-URL
+          <input id="base-url" type="text" value="http://localhost:4991" placeholder="http://localhost:4991">
+        </label>
+        <label>Brugernavn
+          <input id="identity" type="text" autocomplete="username">
+        </label>
+        <label>Adgangskode
+          <input id="password" type="password" autocomplete="current-password">
+        </label>
+        <label>Invitation (valgfri)
+          <input id="invite" type="text">
+        </label>
+        <button id="login-button" type="submit">Log ind</button>
+      </form>
+      <div id="login-status" class="muted"></div>
+      <div id="login-error" class="error" hidden></div>
+    </section>
+
+    <section id="password-view" class="login-card" hidden>
+      <h1>Serveradgangskode</h1>
+      <p class="muted">Serveren kræver en adgangskode.</p>
+      <form id="password-form" autocomplete="off">
+        <label>Serveradgangskode
+          <input id="server-password" type="password">
+        </label>
+        <button type="submit">Fortsæt</button>
+      </form>
+      <div id="password-error" class="error" hidden></div>
+    </section>
+
+    <section id="chat-view" class="chat" hidden>
+      <aside id="channels-panel">
+        <header class="server-header">
+          <strong id="server-name"></strong>
+          <button id="disconnect-button" type="button" title="Afbryd">Afbryd</button>
+        </header>
+        <div id="channel-list"></div>
+      </aside>
+      <main id="chat-panel">
+        <header id="channel-header">Vælg en tekstkanal</header>
+        <div id="banner" class="error" hidden></div>
+        <div id="messages"></div>
+        <form id="composer">
+          <input id="message-input" type="text" placeholder="Skriv en besked..." autocomplete="off">
+          <button type="submit">Send</button>
+        </form>
+      </main>
+      <aside id="members-panel">
+        <header>Medlemmer (<span id="member-count">0</span>)</header>
+        <div id="member-list"></div>
+      </aside>
+    </section>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

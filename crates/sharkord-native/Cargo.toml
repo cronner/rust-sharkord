@@ -1,0 +1,19 @@
+[package]
+name = "sharkord-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native Sharkord transport: HTTP login and tRPC over WebSocket (tokio) on top of sharkord-core"
+
+[dependencies]
+sharkord-core = { path = "../sharkord-core" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "native-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+str0m = { version = "0.26", default-features = false, features = ["wincrypto"] }

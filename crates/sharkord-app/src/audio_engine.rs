@@ -1,0 +1,980 @@
+//! Microphone capture and speaker playback with Opus (48 kHz mono).
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{SampleFormat, SampleRate, StreamConfig};
+
+const SAMPLE_RATE: u32 = 48_000;
+const FRAME_SAMPLES: usize = 960; // 20 ms at 48 kHz
+
+/// Microphone processing settings applied before Opus encoding.
+#[derive(Debug, Clone, Copy)]
+pub struct MicFilterConfig {
+    /// High-pass filter + adaptive noise gate/expander.
+    pub noise_suppression: bool,
+    /// Hard noise gate below `noise_gate_threshold_db`.
+    pub noise_gate_enabled: bool,
+    pub noise_gate_threshold_db: f32,
+    /// Simple automatic gain control.
+    pub auto_gain_control: bool,
+}
+
+impl Default for MicFilterConfig {
+    fn default() -> Self {
+        MicFilterConfig {
+            noise_suppression: true,
+            noise_gate_enabled: false,
+            noise_gate_threshold_db: -45.0,
+            auto_gain_control: true,
+        }
+    }
+}
+
+pub(crate) struct MicFilter {
+    config: MicFilterConfig,
+    hp_prev_x: f32,
+    hp_prev_y: f32,
+    noise_floor: f32,
+    gate_gain: f32,
+    agc_gain: f32,
+}
+
+impl MicFilter {
+    pub(crate) fn new(config: MicFilterConfig) -> Self {
+        MicFilter {
+            config,
+            hp_prev_x: 0.0,
+            hp_prev_y: 0.0,
+            noise_floor: 0.004,
+            gate_gain: 1.0,
+            agc_gain: 1.0,
+        }
+    }
+
+    pub(crate) fn process(&mut self, frame: &mut [f32]) {
+        if frame.is_empty() {
+            return;
+        }
+        if self.config.noise_suppression {
+            // One-pole high-pass (~80 Hz) removes rumble and DC offset.
+            let a = 0.9895f32;
+            for sample in frame.iter_mut() {
+                let x = *sample;
+                let y = a * (self.hp_prev_y + x - self.hp_prev_x);
+                self.hp_prev_x = x;
+                self.hp_prev_y = y;
+                *sample = y;
+            }
+        }
+        let mut sum = 0.0f32;
+        for sample in frame.iter() {
+            sum += *sample * *sample;
+        }
+        let rms = (sum / frame.len() as f32).sqrt();
+
+        // Track the background noise floor slowly.
+        if rms < self.noise_floor {
+            self.noise_floor = self.noise_floor * 0.995 + rms * 0.005;
+        } else {
+            self.noise_floor = self.noise_floor * 0.9999 + rms * 0.0001;
+        }
+        self.noise_floor = self.noise_floor.clamp(0.0002, 0.05);
+
+        let mut target = 1.0f32;
+        if self.config.noise_suppression {
+            let floor = self.noise_floor.max(0.0005);
+            let closed = floor * 1.4;
+            let open = floor * 3.5;
+            let g = ((rms - closed) / (open - closed).max(1e-6)).clamp(0.0, 1.0);
+            target *= g;
+        }
+        if self.config.noise_gate_enabled {
+            let threshold = 10.0f32.powf(self.config.noise_gate_threshold_db / 20.0);
+            if rms < threshold {
+                target = 0.0;
+            }
+        }
+        let coeff = if target > self.gate_gain { 0.35 } else { 0.08 };
+        self.gate_gain += (target - self.gate_gain) * coeff;
+
+        if self.config.auto_gain_control {
+            let desired = if rms > 0.001 {
+                (0.08 / rms).clamp(0.5, 4.0)
+            } else {
+                1.0
+            };
+            self.agc_gain += (desired - self.agc_gain) * 0.02;
+        } else {
+            self.agc_gain += (1.0 - self.agc_gain) * 0.1;
+        }
+
+        let total = self.gate_gain * self.agc_gain;
+        for sample in frame.iter_mut() {
+            *sample = (*sample * total).clamp(-1.0, 1.0);
+        }
+    }
+}
+
+pub struct MicHandle {
+    muted: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+}
+
+impl MicHandle {
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Relaxed);
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for MicHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Linear resampler from `rate_in` to 48 kHz.
+struct Resampler {
+    step: f64,
+    pos: f64,
+    prev: f32,
+    started: bool,
+}
+
+impl Resampler {
+    fn new(rate_in: u32) -> Self {
+        Resampler {
+            step: rate_in as f64 / SAMPLE_RATE as f64,
+            pos: 0.0,
+            prev: 0.0,
+            started: false,
+        }
+    }
+
+    fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        if self.step == 1.0 {
+            out.extend_from_slice(input);
+            return;
+        }
+        for &sample in input {
+            if !self.started {
+                self.started = true;
+                self.prev = sample;
+                self.pos = 0.0;
+            }
+            let mut cur = self.pos;
+            while cur >= 0.0 && cur < 1.0 {
+                out.push(self.prev + (sample - self.prev) * cur as f32);
+                cur -= self.step;
+            }
+            self.pos = cur + 1.0;
+            self.prev = sample;
+        }
+    }
+}
+
+fn choose_input(device: &cpal::Device) -> Result<(SampleFormat, u32, u16), String> {
+    if let Ok(ranges) = device.supported_input_configs() {
+        let list: Vec<_> = ranges.collect();
+        // Prefer f32 mono at 48 kHz.
+        for r in &list {
+            if r.sample_format() == SampleFormat::F32
+                && r.channels() == 1
+                && r.min_sample_rate().0 <= SAMPLE_RATE
+                && r.max_sample_rate().0 >= SAMPLE_RATE
+            {
+                return Ok((SampleFormat::F32, SAMPLE_RATE, 1));
+            }
+        }
+        for r in &list {
+            if r.min_sample_rate().0 <= SAMPLE_RATE && r.max_sample_rate().0 >= SAMPLE_RATE {
+                return Ok((r.sample_format(), SAMPLE_RATE, r.channels()));
+            }
+        }
+        if let Some(r) = list.first() {
+            let rate = r.max_sample_rate().0.min(SAMPLE_RATE).max(r.min_sample_rate().0);
+            return Ok((r.sample_format(), rate, r.channels()));
+        }
+    }
+    let def = device
+        .default_input_config()
+        .map_err(|e| format!("kunne ikke læse mikrofonopsætning: {e}"))?;
+    Ok((def.sample_format(), def.sample_rate().0, def.channels()))
+}
+
+/// Start capturing from the default microphone. Sends Opus packets
+/// (20 ms, 48 kHz mono) on `tx`.
+pub fn start_mic(
+    tx: Sender<Vec<u8>>,
+    device_name: Option<String>,
+    filters: MicFilterConfig,
+    initial_muted: bool,
+) -> Result<MicHandle, String> {
+    let muted = Arc::new(AtomicBool::new(initial_muted));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+    let muted_clone = muted.clone();
+    let stop_clone = stop.clone();
+
+    thread::Builder::new()
+        .name("sharkord-mic".to_string())
+        .spawn(move || {
+            let host = cpal::default_host();
+            let device = device_name
+                .as_deref()
+                .filter(|n| !n.is_empty())
+                .and_then(|wanted| {
+                    host.input_devices().ok().and_then(|mut it| {
+                        it.find(|d| d.name().map(|n| n == wanted).unwrap_or(false))
+                    })
+                })
+                .or_else(|| host.default_input_device());
+            let Some(device) = device else {
+                let _ = ready_tx.send(Err("ingen mikrofon fundet".to_string()));
+                return;
+            };
+            let (format, rate, channels) = match choose_input(&device) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            };
+            let encoder = opus::Encoder::new(
+                SAMPLE_RATE,
+                opus::Channels::Mono,
+                opus::Application::Voip,
+            )
+            .map_err(|e| e.to_string())
+            .and_then(|mut enc| {
+                let _ = enc.set_bitrate(opus::Bitrate::Bits(40_000));
+                let _ = enc.set_inband_fec(true);
+                let _ = enc.set_dtx(false);
+                Ok(enc)
+            });
+            let mut encoder = match encoder {
+                Ok(e) => e,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("opus-koder fejl: {e}")));
+                    return;
+                }
+            };
+
+            let config = StreamConfig {
+                channels,
+                sample_rate: SampleRate(rate),
+                buffer_size: cpal::BufferSize::Default,
+            };
+
+            let mut resampler = Resampler::new(rate);
+            let mut mono48: Vec<f32> = Vec::new();
+            let mut frame_buf: Vec<f32> = Vec::new();
+            let tx_cb = tx.clone();
+            let muted_cb = muted_clone.clone();
+            let mut filter = MicFilter::new(filters);
+
+            let mut push_samples = move |samples: &[f32]| {
+                mono48.clear();
+                resampler.process(samples, &mut mono48);
+                frame_buf.extend_from_slice(&mono48);
+                while frame_buf.len() >= FRAME_SAMPLES {
+                    let mut frame: Vec<f32> = frame_buf.drain(..FRAME_SAMPLES).collect();
+                    if muted_cb.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    filter.process(&mut frame);
+                    let mut out = [0u8; 400];
+                    if let Ok(n) = encoder.encode_float(&frame, &mut out) {
+                        let _ = tx_cb.send(out[..n].to_vec());
+                    }
+                }
+            };
+
+            // Downmix channels to mono before pushing.
+            let channels_usize = channels as usize;
+            let mut mono_scratch: Vec<f32> = Vec::new();
+            let mut downmix = move |input: &[f32]| {
+                if channels_usize <= 1 {
+                    push_samples(input);
+                    return;
+                }
+                mono_scratch.clear();
+                for chunk in input.chunks_exact(channels_usize) {
+                    let sum: f32 = chunk.iter().sum();
+                    mono_scratch.push(sum / channels_usize as f32);
+                }
+                push_samples(&mono_scratch);
+            };
+
+            let stream = match format {
+                SampleFormat::F32 => device.build_input_stream(
+                    &config,
+                    move |data: &[f32], _: &cpal::InputCallbackInfo| downmix(data),
+                    |_| {},
+                    None,
+                ),
+                SampleFormat::I16 => {
+                    let mut scratch: Vec<f32> = Vec::new();
+                    device.build_input_stream(
+                        &config,
+                        move |data: &[i16], _: &cpal::InputCallbackInfo| {
+                            scratch.clear();
+                            scratch.extend(data.iter().map(|s| *s as f32 / 32768.0));
+                            downmix(&scratch);
+                        },
+                        |_| {},
+                        None,
+                    )
+                }
+                SampleFormat::U16 => {
+                    let mut scratch: Vec<f32> = Vec::new();
+                    device.build_input_stream(
+                        &config,
+                        move |data: &[u16], _: &cpal::InputCallbackInfo| {
+                            scratch.clear();
+                            scratch.extend(
+                                data.iter().map(|s| (*s as f32 - 32768.0) / 32768.0),
+                            );
+                            downmix(&scratch);
+                        },
+                        |_| {},
+                        None,
+                    )
+                }
+                other => {
+                    let _ = ready_tx.send(Err(format!(
+                        "mikrofonens sampleformat understøttes ikke: {other:?}"
+                    )));
+                    return;
+                }
+            };
+            let stream = match stream {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("kunne ikke åbne mikrofon: {e}")));
+                    return;
+                }
+            };
+            if let Err(e) = stream.play() {
+                let _ = ready_tx.send(Err(format!("kunne ikke starte mikrofon: {e}")));
+                return;
+            }
+            let _ = ready_tx.send(Ok(()));
+
+            while !stop_clone.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(50));
+            }
+            drop(stream);
+        })
+        .map_err(|e| format!("kunne ikke starte mikrofontråd: {e}"))?;
+
+    match ready_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(())) => Ok(MicHandle { muted, stop }),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err("mikrofonen svarede ikke".to_string()),
+    }
+}
+
+struct StreamBuf {
+    q: VecDeque<f32>,
+    pos: f64,
+    last: Instant,
+}
+
+/// Simple PCM player for video attachments. Samples are interleaved f32 at the device rate.
+pub struct PcmPlayer {
+    queue: Arc<Mutex<VecDeque<f32>>>,
+    paused: Arc<AtomicBool>,
+    sample_rate: u32,
+    channels: u16,
+    _stop_tx: Sender<()>,
+}
+
+impl PcmPlayer {
+    pub fn new() -> Result<(Self, u32, u16), String> {
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let paused = Arc::new(AtomicBool::new(false));
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, u16), String>>();
+        let queue_out = queue.clone();
+        let paused_out = paused.clone();
+        thread::Builder::new()
+            .name("sharkord-video-audio".to_string())
+            .spawn(move || {
+                let host = cpal::default_host();
+                let Some(device) = host.default_output_device() else {
+                    let _ = ready_tx.send(Err("ingen højttaler fundet".to_string()));
+                    return;
+                };
+                let def = match device.default_output_config() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!(
+                            "kunne ikke læse højttaleropsætning: {e}"
+                        )));
+                        return;
+                    }
+                };
+                let rate = def.sample_rate().0;
+                let channels = def.channels();
+                let format = def.sample_format();
+                let config = StreamConfig {
+                    channels,
+                    sample_rate: SampleRate(rate),
+                    buffer_size: cpal::BufferSize::Default,
+                };
+                let mix = move |out: &mut [f32]| {
+                    if paused_out.load(Ordering::Relaxed) {
+                        for s in out.iter_mut() {
+                            *s = 0.0;
+                        }
+                        return;
+                    }
+                    if let Ok(mut q) = queue_out.lock() {
+                        for s in out.iter_mut() {
+                            *s = q.pop_front().unwrap_or(0.0);
+                        }
+                    } else {
+                        for s in out.iter_mut() {
+                            *s = 0.0;
+                        }
+                    }
+                };
+                let err_fn = |err| eprintln!("video-lydfejl: {err}");
+                let stream: Result<cpal::Stream, String> = match format {
+                    SampleFormat::F32 => device
+                        .build_output_stream(
+                            &config,
+                            move |data: &mut [f32], _: &cpal::OutputCallbackInfo| mix(data),
+                            err_fn,
+                            None,
+                        )
+                        .map_err(|e| format!("kunne ikke åbne højttaler: {e}")),
+                    SampleFormat::I16 => {
+                        let mut scratch: Vec<f32> = Vec::new();
+                        device
+                            .build_output_stream(
+                                &config,
+                                move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
+                                    scratch.resize(data.len(), 0.0);
+                                    mix(&mut scratch);
+                                    for (dst, src) in data.iter_mut().zip(scratch.iter()) {
+                                        *dst = (src.clamp(-1.0, 1.0) * 32767.0) as i16;
+                                    }
+                                },
+                                err_fn,
+                                None,
+                            )
+                            .map_err(|e| format!("kunne ikke åbne højttaler: {e}"))
+                    }
+                    SampleFormat::U16 => {
+                        let mut scratch: Vec<f32> = Vec::new();
+                        device
+                            .build_output_stream(
+                                &config,
+                                move |data: &mut [u16], _: &cpal::OutputCallbackInfo| {
+                                    scratch.resize(data.len(), 0.0);
+                                    mix(&mut scratch);
+                                    for (dst, src) in data.iter_mut().zip(scratch.iter()) {
+                                        *dst = ((src.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0) as u16;
+                                    }
+                                },
+                                err_fn,
+                                None,
+                            )
+                            .map_err(|e| format!("kunne ikke åbne højttaler: {e}"))
+                    }
+                    other => Err(format!(
+                        "højttalerens sampleformat understøttes ikke: {other:?}"
+                    )),
+                };
+                let stream = match stream {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+                if let Err(e) = stream.play() {
+                    let _ = ready_tx.send(Err(format!("kunne ikke starte højttaler: {e}")));
+                    return;
+                }
+                let _ = ready_tx.send(Ok((rate, channels)));
+                let _ = stop_rx.recv();
+                drop(stream);
+            })
+            .map_err(|e| format!("kunne ikke starte video-lydtråd: {e}"))?;
+        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok((rate, channels))) => Ok((
+                PcmPlayer {
+                    queue,
+                    paused,
+                    sample_rate: rate,
+                    channels,
+                    _stop_tx: stop_tx,
+                },
+                rate,
+                channels,
+            )),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err("højttaleren svarede ikke".to_string()),
+        }
+    }
+
+    pub fn push(&self, samples: &[f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        if let Ok(mut q) = self.queue.lock() {
+            q.extend(samples.iter().copied());
+            let max = (self.sample_rate as usize) * (self.channels as usize) * 2;
+            if q.len() > max {
+                let excess = q.len() - max;
+                let _ = q.drain(..excess);
+            }
+        }
+    }
+
+    pub fn buffered_ms(&self) -> u32 {
+        let frames = self.queue.lock().map(|q| q.len()).unwrap_or(0)
+            / (self.channels.max(1) as usize);
+        (frames as u64 * 1000 / self.sample_rate.max(1) as u64) as u32
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.clear();
+        }
+    }
+}
+
+/// Speaker playback. Decodes Opus packets per remote stream and mixes them.
+pub struct AudioPlayer {
+    payload_tx: Sender<(String, Vec<u8>)>,
+    muted: Arc<AtomicBool>,
+    _stop_tx: Sender<()>,
+}
+
+impl AudioPlayer {
+    pub fn new(device_name: Option<String>) -> Result<Self, String> {
+        let muted = Arc::new(AtomicBool::new(false));
+        let ring: Arc<Mutex<HashMap<String, StreamBuf>>> = Arc::new(Mutex::new(HashMap::new()));
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+        let muted_out = muted.clone();
+        let ring_out = ring.clone();
+
+        thread::Builder::new()
+            .name("sharkord-speaker".to_string())
+            .spawn(move || {
+                let host = cpal::default_host();
+                let device = device_name
+                    .as_deref()
+                    .filter(|n| !n.is_empty())
+                    .and_then(|wanted| {
+                        host.output_devices().ok().and_then(|mut it| {
+                            it.find(|d| d.name().map(|n| n == wanted).unwrap_or(false))
+                        })
+                    })
+                    .or_else(|| host.default_output_device());
+                let Some(device) = device else {
+                    let _ = ready_tx.send(Err("ingen højttaler fundet".to_string()));
+                    return;
+                };
+                let def = match device.default_output_config() {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!(
+                            "kunne ikke læse højttaleropsætning: {e}"
+                        )));
+                        return;
+                    }
+                };
+                let mut rate = def.sample_rate().0;
+                let mut channels = def.channels();
+                let format = def.sample_format();
+
+                // Try 48 kHz stereo when supported.
+                if let Ok(ranges) = device.supported_output_configs() {
+                    let list: Vec<_> = ranges.collect();
+                    if let Some(r) = list.iter().find(|r| {
+                        r.sample_format() == SampleFormat::F32
+                            && r.channels() == 2
+                            && r.min_sample_rate().0 <= SAMPLE_RATE
+                            && r.max_sample_rate().0 >= SAMPLE_RATE
+                    }) {
+                        rate = SAMPLE_RATE;
+                        channels = r.channels();
+                    } else if let Some(r) = list.iter().find(|r| {
+                        r.min_sample_rate().0 <= SAMPLE_RATE
+                            && r.max_sample_rate().0 >= SAMPLE_RATE
+                    }) {
+                        rate = SAMPLE_RATE;
+                        channels = r.channels();
+                    }
+                }
+                let config = StreamConfig {
+                    channels,
+                    sample_rate: SampleRate(rate),
+                    buffer_size: cpal::BufferSize::Default,
+                };
+                let channels_usize = channels as usize;
+                let step = rate as f64 / SAMPLE_RATE as f64;
+
+                let mix = move |out: &mut [f32]| {
+                    let frames = out.len() / channels_usize.max(1);
+                    if muted_out.load(Ordering::Relaxed) {
+                        // Still consume a bit so latency does not grow while muted.
+                        if let Ok(mut map) = ring_out.lock() {
+                            for b in map.values_mut() {
+                                let drop_n = frames.min(b.q.len());
+                                let _ = b.q.drain(..drop_n);
+                            }
+                        }
+                        for s in out.iter_mut() {
+                            *s = 0.0;
+                        }
+                        return;
+                    }
+                    let mut mixed = vec![0.0f32; frames];
+                    if let Ok(mut map) = ring_out.lock() {
+                        for b in map.values_mut() {
+                            if step == 1.0 {
+                                for dst in mixed.iter_mut() {
+                                    if let Some(v) = b.q.pop_front() {
+                                        *dst += v;
+                                    }
+                                }
+                            } else {
+                                for dst in mixed.iter_mut() {
+                                    while b.q.len() < 2 {
+                                        b.q.push_back(0.0);
+                                    }
+                                    let idx = b.pos.floor() as usize;
+                                    while b.q.len() <= idx + 1 {
+                                        b.q.push_back(0.0);
+                                    }
+                                    let frac = (b.pos - idx as f64) as f32;
+                                    let a = b.q.get(idx).copied().unwrap_or(0.0);
+                                    let next = b.q.get(idx + 1).copied().unwrap_or(a);
+                                    *dst += a + (next - a) * frac;
+                                    b.pos += step;
+                                    let consume = b.pos.floor() as usize;
+                                    if consume > 0 {
+                                        let take = consume.min(b.q.len());
+                                        let _ = b.q.drain(..take);
+                                        b.pos -= consume as f64;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for i in 0..frames {
+                        let v = mixed[i].clamp(-1.0, 1.0);
+                        let base = i * channels_usize;
+                        for c in 0..channels_usize {
+                            if base + c < out.len() {
+                                out[base + c] = v;
+                            }
+                        }
+                    }
+                };
+
+                let err_fn = |err| eprintln!("højttalerfejl: {err}");
+                let stream: Result<cpal::Stream, String> = match format {
+                    SampleFormat::F32 => device
+                        .build_output_stream(
+                            &config,
+                            move |data: &mut [f32], _: &cpal::OutputCallbackInfo| mix(data),
+                            err_fn,
+                            None,
+                        )
+                        .map_err(|e| format!("kunne ikke åbne højttaler: {e}")),
+                    SampleFormat::I16 => {
+                        let mut scratch: Vec<f32> = Vec::new();
+                        device
+                            .build_output_stream(
+                                &config,
+                                move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
+                                    scratch.resize(data.len(), 0.0);
+                                    mix(&mut scratch);
+                                    for (dst, src) in data.iter_mut().zip(scratch.iter()) {
+                                        *dst = (src.clamp(-1.0, 1.0) * 32767.0) as i16;
+                                    }
+                                },
+                                err_fn,
+                                None,
+                            )
+                            .map_err(|e| format!("kunne ikke åbne højttaler: {e}"))
+                    }
+                    SampleFormat::U16 => {
+                        let mut scratch: Vec<f32> = Vec::new();
+                        device
+                            .build_output_stream(
+                                &config,
+                                move |data: &mut [u16], _: &cpal::OutputCallbackInfo| {
+                                    scratch.resize(data.len(), 0.0);
+                                    mix(&mut scratch);
+                                    for (dst, src) in data.iter_mut().zip(scratch.iter()) {
+                                        *dst = ((src.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0) as u16;
+                                    }
+                                },
+                                err_fn,
+                                None,
+                            )
+                            .map_err(|e| format!("kunne ikke åbne højttaler: {e}"))
+                    }
+                    other => Err(format!(
+                        "højttalerens sampleformat understøttes ikke: {other:?}"
+                    )),
+                };
+                let stream = match stream {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+                if let Err(e) = stream.play() {
+                    let _ = ready_tx.send(Err(format!("kunne ikke starte højttaler: {e}")));
+                    return;
+                }
+                let _ = ready_tx.send(Ok(()));
+                // Keep the stream alive until the player is dropped.
+                let _ = stop_rx.recv();
+                drop(stream);
+            })
+            .map_err(|e| format!("kunne ikke starte højttalertråd: {e}"))?;
+
+        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err("højttaleren svarede ikke".to_string()),
+        }
+
+        let (payload_tx, payload_rx) = mpsc::channel::<(String, Vec<u8>)>();
+        let ring_dec = ring;
+        thread::Builder::new()
+            .name("sharkord-opus-decode".to_string())
+            .spawn(move || {
+                let mut decoders: HashMap<String, opus::Decoder> = HashMap::new();
+                let mut pcm = vec![0f32; 5760];
+                while let Ok((stream, packet)) = payload_rx.recv() {
+                    let decoder = match decoders.entry(stream.clone()) {
+                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            match opus::Decoder::new(SAMPLE_RATE, opus::Channels::Mono) {
+                                Ok(d) => e.insert(d),
+                                Err(err) => {
+                                    eprintln!("opus-dekoder fejl: {err}");
+                                    continue;
+                                }
+                            }
+                        }
+                    };
+                    let n = match decoder.decode_float(&packet, &mut pcm, false) {
+                        Ok(n) => n,
+                        Err(_) => continue,
+                    };
+                    if n == 0 {
+                        continue;
+                    }
+                    let now = Instant::now();
+                    if let Ok(mut map) = ring_dec.lock() {
+                        let buf = map.entry(stream).or_insert_with(|| StreamBuf {
+                            q: VecDeque::new(),
+                            pos: 0.0,
+                            last: now,
+                        });
+                        buf.q.extend(pcm[..n].iter().copied());
+                        buf.last = now;
+                        // Limit buffer to about 300 ms; drop the oldest audio.
+                        let max_len = (SAMPLE_RATE as usize) * 3 / 10;
+                        if buf.q.len() > max_len {
+                            let excess = buf.q.len() - max_len;
+                            let _ = buf.q.drain(..excess);
+                        }
+                        map.retain(|_, b| now.duration_since(b.last) < Duration::from_secs(15));
+                    }
+                }
+            })
+            .map_err(|e| format!("kunne ikke starte dekodertråd: {e}"))?;
+
+        Ok(AudioPlayer {
+            payload_tx,
+            muted,
+            _stop_tx: stop_tx,
+        })
+    }
+
+    /// Decode and queue one Opus packet (mono 48 kHz).
+    #[allow(dead_code)]
+    pub fn push_opus(&self, payload: &[u8]) {
+        self.push_opus_for("default", payload);
+    }
+
+    /// Decode and queue one Opus packet for a specific remote stream.
+    pub fn push_opus_for(&self, stream: &str, payload: &[u8]) {
+        if payload.is_empty() {
+            return;
+        }
+        let _ = self.payload_tx.send((stream.to_string(), payload.to_vec()));
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opus_roundtrip() {
+        let mut enc =
+            opus::Encoder::new(SAMPLE_RATE, opus::Channels::Mono, opus::Application::Voip)
+                .expect("encoder");
+        enc.set_bitrate(opus::Bitrate::Bits(40_000)).unwrap();
+        enc.set_inband_fec(true).unwrap();
+        let mut dec = opus::Decoder::new(SAMPLE_RATE, opus::Channels::Mono).expect("decoder");
+        let mut total_samples = 0usize;
+        let mut sum_sq = 0.0f64;
+        let mut phase = 0.0f64;
+        let mut pcm = vec![0f32; 5760];
+        for _ in 0..50 {
+            let frame: Vec<f32> = (0..FRAME_SAMPLES)
+                .map(|_| {
+                    let v = (phase * std::f64::consts::TAU).sin() as f32 * 0.5;
+                    phase += 440.0 / SAMPLE_RATE as f64;
+                    v
+                })
+                .collect();
+            let mut out = [0u8; 400];
+            let n = enc.encode_float(&frame, &mut out).expect("encode");
+            let decoded = dec
+                .decode_float(&out[..n], &mut pcm, false)
+                .expect("decode");
+            assert!(decoded > 0);
+            for &s in &pcm[..decoded] {
+                sum_sq += (s as f64) * (s as f64);
+            }
+            total_samples += decoded;
+        }
+        let rms = (sum_sq / total_samples as f64).sqrt();
+        assert!(rms > 0.05, "rms too low: {rms}");
+    }
+
+    #[test]
+    fn mic_and_player_are_safe_to_try() {
+        let (tx, _rx) = mpsc::channel();
+        match start_mic(tx, None, MicFilterConfig::default(), false) {
+            Ok(handle) => {
+                handle.set_muted(true);
+                handle.stop();
+            }
+            Err(e) => eprintln!("mikrofon ikke tilgængelig i test: {e}"),
+        }
+        match AudioPlayer::new(None) {
+            Ok(player) => {
+                player.set_muted(true);
+                player.push_opus(&[0xF8, 0xFF, 0xFE]);
+            }
+            Err(e) => eprintln!("højttaler ikke tilgængelig i test: {e}"),
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    fn rms(samples: &[f32]) -> f32 {
+        (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt()
+    }
+
+    #[test]
+    fn mic_filter_toggle_works() {
+        // Noise filter off: samples pass through unchanged.
+        let mut off = MicFilter::new(MicFilterConfig {
+            noise_suppression: false,
+            noise_gate_enabled: false,
+            noise_gate_threshold_db: -45.0,
+            auto_gain_control: false,
+        });
+        let mut frame: Vec<f32> = (0..960)
+            .map(|i| (i as f32 * 0.05).sin() * 0.2)
+            .collect();
+        let original = frame.clone();
+        off.process(&mut frame);
+        assert_eq!(frame, original, "filter off must not change samples");
+
+        // Noise filter on: steady quiet noise is attenuated.
+        let mut on = MicFilter::new(MicFilterConfig {
+            noise_suppression: true,
+            noise_gate_enabled: false,
+            noise_gate_threshold_db: -45.0,
+            auto_gain_control: false,
+        });
+        let quiet: Vec<f32> = (0..960).map(|i| ((i * 37) % 11) as f32 * 0.0004 - 0.002).collect();
+        let mut last = quiet.clone();
+        for _ in 0..20 {
+            last = quiet.clone();
+            on.process(&mut last);
+        }
+        assert!(
+            rms(&last) < rms(&quiet) * 0.5,
+            "quiet noise should be attenuated: in={} out={}",
+            rms(&quiet),
+            rms(&last)
+        );
+
+        // Loud speech-like signal opens the gate again.
+        let loud: Vec<f32> = (0..960)
+            .map(|i| (i as f32 * 0.12).sin() * 0.25)
+            .collect();
+        for _ in 0..10 {
+            last = loud.clone();
+            on.process(&mut last);
+        }
+        assert!(rms(&last) > 0.05, "loud signal should pass: {}", rms(&last));
+    }
+
+    #[test]
+    fn noise_gate_threshold_works() {
+        let mut gate = MicFilter::new(MicFilterConfig {
+            noise_suppression: false,
+            noise_gate_enabled: true,
+            noise_gate_threshold_db: -20.0,
+            auto_gain_control: false,
+        });
+        let quiet: Vec<f32> = (0..960).map(|i| (i as f32 * 0.1).sin() * 0.01).collect();
+        let mut out = quiet.clone();
+        for _ in 0..30 {
+            out = quiet.clone();
+            gate.process(&mut out);
+        }
+        assert!(rms(&out) < 0.002, "quiet signal should be gated: {}", rms(&out));
+
+        let loud: Vec<f32> = (0..960).map(|i| (i as f32 * 0.1).sin() * 0.3).collect();
+        for _ in 0..10 {
+            out = loud.clone();
+            gate.process(&mut out);
+        }
+        assert!(rms(&out) > 0.1, "loud signal should pass gate: {}", rms(&out));
+    }
+}

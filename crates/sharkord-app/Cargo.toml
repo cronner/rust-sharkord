@@ -1,0 +1,46 @@
+[package]
+name = "sharkord-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native Sharkord desktop client in Rust (egui front over the shared core)"
+
+[[bin]]
+name = "sharkord-app"
+path = "src/main.rs"
+
+[dependencies]
+sharkord-core = { path = "../sharkord-core" }
+sharkord-native = { path = "../sharkord-native" }
+eframe = "0.31"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
+opus = "0.4"
+cpal = "0.15"
+str0m = { version = "0.26", default-features = false, features = ["wincrypto"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_Media_MediaFoundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D10",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_Xps",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
+    "Win32_System_Variant",
+    "Win32_System_Threading",
+] }

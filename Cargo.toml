@@ -1,0 +1,17 @@
+[workspace]
+members = [
+    "crates/sharkord-core",
+    "crates/sharkord-native",
+    "crates/sharkord-app",
+    "crates/sharkord-wasm",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+opt-level = 2
+panic = "abort"

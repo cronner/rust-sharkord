@@ -1,0 +1,2563 @@
+//! WebRTC voice/screen engine: str0m in RTP mode against Sharkord's mediasoup SFU.
+//!
+//! Signaling (tRPC) runs in a tokio task. A dedicated std thread owns both
+//! str0m peers (producer transport + consumer transport) and their UDP sockets.
+//! Audio is Opus 48 kHz mono (PT 112); screen share is H.264 constrained
+//! baseline (PT 102) with a selectable quality preset, packetized as RFC 6184
+//! single NAL / FU-A.
+
+use std::collections::{HashMap, HashSet};
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc as std_mpsc, Arc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use sharkord_native::trpc::TrpcClient;
+use str0m::crypto::Fingerprint;
+use str0m::format::{Codec, FormatParams};
+use str0m::media::{MediaKind, Mid, Pt};
+use str0m::net::{Protocol, Receive};
+use str0m::rtp::{RtpWrite, SeqNo, Ssrc};
+use str0m::{Candidate, Event, IceCreds, Input, Output, Rtc, RtcConfig};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+
+use crate::audio_engine::{self, AudioPlayer, MicHandle};
+use crate::screen_audio::{self, ScreenAudioHandle};
+use crate::video_codec::{self, H264Decoder, H264Encoder, VideoCodec};
+
+const PT_OPUS: u8 = 112;
+const PT_H264_BASELINE: u8 = 102;
+const PT_AV1: u8 = 105;
+const MID_AUDIO: &str = "0";
+const MID_VIDEO: &str = "1";
+const MID_WEBCAM: &str = "2";
+const MID_SCREEN_AUDIO: &str = "3";
+/// Quality preset for screen sharing: capture size, frame rate and bitrate.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ScreenQuality {
+    Low,
+    Medium,
+    High,
+    Ultra,
+    Custom {
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+    },
+}
+
+impl ScreenQuality {
+    pub const ALL: [ScreenQuality; 4] = [
+        ScreenQuality::Low,
+        ScreenQuality::Medium,
+        ScreenQuality::High,
+        ScreenQuality::Ultra,
+    ];
+
+    pub fn label(self) -> String {
+        match self {
+            ScreenQuality::Low => "Lav (360p, 15 fps)".to_string(),
+            ScreenQuality::Medium => "Mellem (540p, 30 fps)".to_string(),
+            ScreenQuality::High => "Høj (720p, 30 fps)".to_string(),
+            ScreenQuality::Ultra => "Meget høj (1080p, 30 fps)".to_string(),
+            ScreenQuality::Custom {
+                width,
+                height,
+                fps,
+                bitrate,
+            } => format!(
+                "Brugerdefineret ({}x{}, {} fps, {} kbps)",
+                width,
+                height,
+                fps,
+                bitrate / 1000
+            ),
+        }
+    }
+
+    pub fn max_size(self) -> (u32, u32) {
+        match self {
+            ScreenQuality::Low => (640, 360),
+            ScreenQuality::Medium => (960, 540),
+            ScreenQuality::High => (1280, 720),
+            ScreenQuality::Ultra => (1920, 1080),
+            ScreenQuality::Custom { width, height, .. } => (width, height),
+        }
+    }
+
+    pub fn fps(self) -> u32 {
+        match self {
+            ScreenQuality::Low => 15,
+            ScreenQuality::Custom { fps, .. } => fps.max(1),
+            _ => 30,
+        }
+    }
+
+    pub fn bitrate(self) -> u32 {
+        match self {
+            ScreenQuality::Low => 800_000,
+            ScreenQuality::Medium => 2_500_000,
+            ScreenQuality::High => 4_500_000,
+            ScreenQuality::Ultra => 8_000_000,
+            ScreenQuality::Custom { bitrate, .. } => bitrate.max(100_000),
+        }
+    }
+}
+
+impl Default for ScreenQuality {
+    fn default() -> Self {
+        ScreenQuality::High
+    }
+}
+
+const CAMERA_W: u32 = 640;
+const CAMERA_H: u32 = 360;
+const CAMERA_FPS: u32 = 30;
+const CAMERA_BITRATE: u32 = 1_500_000;
+const VIDEO_MTU_PAYLOAD: usize = 1150;
+
+/// Total number of Opus RTP packets received from remote peers (diagnostics).
+static RX_AUDIO_PACKETS: AtomicU64 = AtomicU64::new(0);
+static RX_SCREEN_AUDIO_PACKETS: AtomicU64 = AtomicU64::new(0);
+
+pub fn rx_audio_packets() -> u64 {
+    RX_AUDIO_PACKETS.load(Ordering::Relaxed)
+}
+
+pub fn rx_screen_audio_packets() -> u64 {
+    RX_SCREEN_AUDIO_PACKETS.load(Ordering::Relaxed)
+}
+
+pub enum EngineCommand {
+    StartScreenShare {
+        /// `None` = all system audio (except Sharkord itself), `Some(pid)` = only that app/game.
+        audio_pid: Option<u32>,
+        audio_enabled: bool,
+        quality: ScreenQuality,
+        /// Monitor or window to capture.
+        target: video_codec::CaptureTarget,
+        /// Video codec for the screen stream (H.264 or AV1).
+        codec: VideoCodec,
+    },
+    StopScreenShare,
+    StartCamera {
+        device_index: usize,
+        width: u32,
+        height: u32,
+        fps: u32,
+    },
+    StopCamera,
+    SetMicMuted(bool),
+    SetSoundMuted(bool),
+    Shutdown,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct VoiceStreamStats {
+    pub label: String,
+    pub bytes: u64,
+    pub packets: u64,
+    pub bitrate_bps: u64,
+    pub loss_pct: Option<f32>,
+    pub rtt_ms: Option<f32>,
+    pub nacks: u64,
+    pub plis: u64,
+    pub firs: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct VoiceTransportStats {
+    pub role: String,
+    pub state: String,
+    pub ice: String,
+    pub dtls: String,
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+    pub bitrate_sent_bps: u64,
+    pub bitrate_received_bps: u64,
+    pub rtt_ms: Option<f32>,
+    pub loss_sent_pct: Option<f32>,
+    pub loss_received_pct: Option<f32>,
+    pub available_out_bps: Option<u64>,
+    pub local_addr: Option<String>,
+    pub remote_addr: Option<String>,
+    pub protocol: Option<String>,
+    pub streams: Vec<VoiceStreamStats>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct VoiceStats {
+    pub producer: VoiceTransportStats,
+    pub consumer: VoiceTransportStats,
+}
+
+pub enum EngineEvent {
+    Status(String),
+    Error(String),
+    State {
+        sharing_screen: bool,
+        webcam: bool,
+    },
+    Stats(VoiceStats),
+    VideoFrame {
+        key: String,
+        width: u32,
+        height: u32,
+        rgba: Arc<Vec<u8>>,
+    },
+    VideoClosed {
+        key: String,
+    },
+}
+
+pub struct VoiceEngine {
+    pub cmd_tx: UnboundedSender<EngineCommand>,
+    pub ev_rx: UnboundedReceiver<EngineEvent>,
+    pub(crate) cancel: Option<Arc<AtomicBool>>,
+    pub(crate) task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl VoiceEngine {
+    pub fn is_finished(&self) -> bool {
+        self.task
+            .as_ref()
+            .map(|task| task.is_finished())
+            .unwrap_or(true)
+    }
+
+    /// Stop the engine and wait until its task has fully ended, so an old
+    /// connection cannot call the voice RPCs while a new one is starting.
+    pub async fn shutdown(mut self) {
+        if let Some(cancel) = self.cancel.as_ref() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        let _ = self.cmd_tx.send(EngineCommand::Shutdown);
+        if let Some(mut task) = self.task.take() {
+            if tokio::time::timeout(Duration::from_millis(2500), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+            }
+        }
+    }
+}
+
+pub fn spawn(
+    trpc: Arc<TrpcClient>,
+    own_user_id: i64,
+    channel_id: i64,
+    base_url: &str,
+    mic_device: Option<String>,
+    output_device: Option<String>,
+    hardware_acceleration: bool,
+    mic_filters: audio_engine::MicFilterConfig,
+) -> Result<VoiceEngine, String> {
+    spawn_with_state(
+        trpc,
+        own_user_id,
+        channel_id,
+        base_url,
+        mic_device,
+        output_device,
+        hardware_acceleration,
+        mic_filters,
+        false,
+        false,
+        "",
+    )
+}
+
+/// Like `spawn`, but starts with the chosen microphone/sound mute state so no
+/// audio is sent or played before the user's choice is applied.
+pub fn spawn_with_state(
+    trpc: Arc<TrpcClient>,
+    own_user_id: i64,
+    channel_id: i64,
+    base_url: &str,
+    mic_device: Option<String>,
+    output_device: Option<String>,
+    hardware_acceleration: bool,
+    mic_filters: audio_engine::MicFilterConfig,
+    initial_mic_muted: bool,
+    initial_sound_muted: bool,
+    gpu_name: &str,
+) -> Result<VoiceEngine, String> {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<EngineCommand>();
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel::<EngineEvent>();
+    let server_hosts = server_host_ips(base_url);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let task_cancel = cancel.clone();
+    let gpu_name = gpu_name.to_string();
+    let task = tokio::spawn(async move {
+        let ev_err = ev_tx.clone();
+        if let Err(e) = run(
+            trpc,
+            own_user_id,
+            channel_id,
+            server_hosts,
+            mic_device,
+            output_device,
+            hardware_acceleration,
+            mic_filters,
+            initial_mic_muted,
+            initial_sound_muted,
+            gpu_name,
+            &task_cancel,
+            &mut cmd_rx,
+            ev_tx,
+        )
+        .await
+        {
+            let _ = ev_err.send(EngineEvent::Error(e));
+        }
+    });
+    Ok(VoiceEngine {
+        cmd_tx,
+        ev_rx,
+        cancel: Some(cancel),
+        task: Some(task),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// str0m peer plumbing
+// ---------------------------------------------------------------------------
+
+struct Peer {
+    rtc: Rtc,
+    socket: UdpSocket,
+    local_addr: SocketAddr,
+}
+
+fn build_rtc() -> Rtc {
+    let mut cfg = RtcConfig::new()
+        .set_rtp_mode(true)
+        .set_stats_interval(Some(Duration::from_secs(1)))
+        .clear_codecs();
+    cfg.codec_config().add_config(
+        Pt::from(PT_OPUS),
+        None,
+        Codec::Opus,
+        "48000".parse().unwrap(),
+        Some(2),
+        FormatParams::default(),
+    );
+    // Level 5.1 covers 1440p60 and 2160p30. The old 3.1 level only covered 720p30.
+    cfg.codec_config()
+        .add_h264(Pt::from(102u8), None, true, 0x42e033);
+    cfg.codec_config()
+        .add_h264(Pt::from(103u8), None, true, 0x640032);
+    cfg.codec_config()
+        .add_h264(Pt::from(104u8), None, true, 0x4d0032);
+    cfg.codec_config().add_config(
+        Pt::from(PT_AV1),
+        None,
+        Codec::Av1,
+        "90000".parse().unwrap(),
+        None,
+        FormatParams::default(),
+    );
+    cfg.build(Instant::now())
+}
+
+/// Picks the local IPv4 address that routes to the server's announced ICE
+/// candidate. Loopback is used only when that route really is loopback.
+fn pick_local_ip(remote: Option<SocketAddr>) -> std::net::IpAddr {
+    let target = match remote {
+        Some(a) if a.is_ipv4() => a,
+        _ => SocketAddr::from(([8u8, 8, 8, 8], 80)),
+    };
+    let fallback = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    let Ok(probe) = UdpSocket::bind("0.0.0.0:0") else {
+        return fallback;
+    };
+    if probe.connect(target).is_err() {
+        return fallback;
+    }
+    match probe.local_addr() {
+        Ok(local) if !local.ip().is_unspecified() => local.ip(),
+        _ => fallback,
+    }
+}
+
+/// IPv4 addresses of the server host from the HTTP base URL.
+fn server_host_ips(base_url: &str) -> Vec<std::net::IpAddr> {
+    use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
+    let rest = base_url.split_once("://").map(|(_, r)| r).unwrap_or(base_url);
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or("")
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if p.chars().all(|c| c.is_ascii_digit()) {
+            h
+        } else {
+            authority
+        }
+    } else {
+        authority
+    };
+    if host.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return vec![ip];
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    }
+    (host, 0u16)
+        .to_socket_addrs()
+        .map(|it| it.map(|a| a.ip()).filter(|ip| ip.is_ipv4()).collect())
+        .unwrap_or_default()
+}
+
+fn make_peer(params: &Value, server_hosts: &[std::net::IpAddr]) -> Result<(Peer, Value), String> {
+    // Collect the server's UDP candidates first so the local socket can bind to
+    // the network interface that actually reaches them.
+    let mut remote_addrs: Vec<SocketAddr> = Vec::new();
+    if let Some(cands) = params["iceCandidates"].as_array() {
+        for c in cands {
+            let proto = c["protocol"].as_str().unwrap_or("udp");
+            if !proto.eq_ignore_ascii_case("udp") {
+                continue;
+            }
+            let ip = c["ip"].as_str().unwrap_or("");
+            let port = c["port"].as_u64().unwrap_or(0) as u16;
+            if let Ok(addr) = format!("{ip}:{port}").parse::<SocketAddr>() {
+                if addr.is_ipv4() {
+                    remote_addrs.push(addr);
+                }
+            }
+        }
+    }
+    let local_ip = pick_local_ip(remote_addrs.first().copied());
+    // A server behind NAT often announces its public address while its media
+    // port listens on all local interfaces. Also try the local interface that
+    // routes to the announced candidate and the host we reached over HTTP, on
+    // the same UDP ports.
+    let ports: Vec<u16> = {
+        let mut p: Vec<u16> = remote_addrs.iter().map(|a| a.port()).collect();
+        p.sort_unstable();
+        p.dedup();
+        p
+    };
+    let mut extra: Vec<std::net::IpAddr> = server_hosts.to_vec();
+    extra.push(local_ip);
+    for ip in extra {
+        if !ip.is_ipv4() {
+            continue;
+        }
+        for port in &ports {
+            let addr = SocketAddr::new(ip, *port);
+            if !remote_addrs.contains(&addr) {
+                remote_addrs.push(addr);
+            }
+        }
+    }
+    let socket =
+        UdpSocket::bind(SocketAddr::new(local_ip, 0)).map_err(|e| format!("socket: {e}"))?;
+    socket
+        .set_nonblocking(true)
+        .map_err(|e| format!("nonblocking: {e}"))?;
+    let local_addr = socket.local_addr().map_err(|e| format!("local_addr: {e}"))?;
+    let mut rtc = build_rtc();
+    let local_candidate =
+        Candidate::host(local_addr, "udp").map_err(|e| format!("candidate: {e:?}"))?;
+    if rtc.add_local_candidate(local_candidate).is_none() {
+        return Err("kunne ikke tilføje lokal kandidat".to_string());
+    }
+
+    let ice = &params["iceParameters"];
+    let creds = IceCreds {
+        ufrag: ice["usernameFragment"]
+            .as_str()
+            .ok_or("mangler usernameFragment")?
+            .to_string(),
+        pass: ice["password"]
+            .as_str()
+            .ok_or("mangler password")?
+            .to_string(),
+    };
+    let fps = params["dtlsParameters"]["fingerprints"]
+        .as_array()
+        .ok_or("mangler dtls fingerprints")?;
+    let fp = fps
+        .iter()
+        .find(|f| {
+            f["algorithm"]
+                .as_str()
+                .map(|a| a.eq_ignore_ascii_case("sha-256"))
+                .unwrap_or(false)
+        })
+        .or_else(|| fps.first())
+        .ok_or("tomme dtls fingerprints")?;
+    let hash_func = fp["algorithm"]
+        .as_str()
+        .ok_or("mangler fingerprint-algoritme")?
+        .to_lowercase();
+    let value = fp["value"].as_str().ok_or("mangler fingerprint-værdi")?;
+    let bytes: Vec<u8> = value
+        .split(':')
+        .map(|h| u8::from_str_radix(h, 16))
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("fingerprint: {e}"))?;
+    let remote_fp = Fingerprint { hash_func, bytes };
+
+    for addr in &remote_addrs {
+        if let Ok(cand) = Candidate::host(*addr, "udp") {
+            let _ = rtc.add_remote_candidate(cand);
+        }
+    }
+
+    let local_fp = {
+        let mut api = rtc.direct_api();
+        api.set_remote_ice_credentials(creds);
+        api.set_remote_fingerprint(remote_fp);
+        api.set_ice_controlling(true);
+        api.local_dtls_fingerprint().clone()
+    };
+    rtc.direct_api()
+        .start_dtls(true)
+        .map_err(|e| format!("start_dtls: {e}"))?;
+
+    {
+        let mut api = rtc.direct_api();
+        api.declare_media(MID_AUDIO.into(), MediaKind::Audio);
+        api.declare_media(MID_VIDEO.into(), MediaKind::Video);
+        api.declare_media(MID_WEBCAM.into(), MediaKind::Video);
+        api.declare_media(MID_SCREEN_AUDIO.into(), MediaKind::Audio);
+    }
+
+    let fp_value = local_fp
+        .bytes
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":");
+    let dtls = json!({
+        "role": "client",
+        "fingerprints": [{ "algorithm": local_fp.hash_func, "value": fp_value }]
+    });
+
+    Ok((
+        Peer {
+            rtc,
+            socket,
+            local_addr,
+        },
+        dtls,
+    ))
+}
+
+fn drain_outputs(peer: &mut Peer, events: &mut Vec<Event>) -> Result<(), String> {
+    loop {
+        match peer.rtc.poll_output() {
+            Ok(Output::Timeout(_)) => break,
+            Ok(Output::Transmit(v)) => {
+                let _ = peer.socket.send_to(&v.contents, v.destination);
+            }
+            Ok(Output::Event(e)) => events.push(e),
+            Err(e) => return Err(format!("poll_output: {e}")),
+        }
+    }
+    Ok(())
+}
+
+fn pump(peer: &mut Peer, now: Instant, events: &mut Vec<Event>) -> Result<(), String> {
+    peer.rtc
+        .handle_input(Input::Timeout(now))
+        .map_err(|e| format!("timeout input: {e}"))?;
+    drain_outputs(peer, events)?;
+    let mut buf = [0u8; 2048];
+    loop {
+        match peer.socket.recv_from(&mut buf) {
+            Ok((n, source)) => {
+                let contents = (&buf[..n])
+                    .try_into()
+                    .map_err(|e| format!("receive convert: {e}"))?;
+                peer.rtc
+                    .handle_input(Input::Receive(
+                        now,
+                        Receive {
+                            proto: Protocol::Udp,
+                            source,
+                            destination: peer.local_addr,
+                            contents,
+                        },
+                    ))
+                    .map_err(|e| format!("receive input: {e}"))?;
+                drain_outputs(peer, events)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            // On Windows a UDP socket reports an ICMP "port unreachable" (from
+            // an earlier send to an unreachable ICE candidate) as WSAECONNRESET
+            // on the next recv. The socket is still valid; ignore it and keep
+            // reading.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(format!("recv: {e}")),
+        }
+    }
+    Ok(())
+}
+
+async fn wait_both_connected(
+    a: &mut Peer,
+    b: &mut Peer,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut ca = false;
+    let mut cb = false;
+    let mut events = Vec::new();
+    while Instant::now() < deadline {
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        pump(a, Instant::now(), &mut events)?;
+        for ev in events.drain(..) {
+            if matches!(ev, Event::Connected) {
+                ca = true;
+            }
+        }
+        pump(b, Instant::now(), &mut events)?;
+        for ev in events.drain(..) {
+            if matches!(ev, Event::Connected) {
+                cb = true;
+            }
+        }
+        if ca && cb {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Err("WebRTC-transport blev ikke forbundet inden 8 s".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Media thread
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+enum RxKind {
+    Audio(String),
+    Video(String, VideoCodec),
+}
+
+enum MediaMsg {
+    AudioTx {
+        ssrc: u32,
+        payload: Vec<u8>,
+    },
+    VideoTx {
+        ssrc: u32,
+        data: Vec<u8>,
+        fps: u32,
+        codec: VideoCodec,
+        keyframe: bool,
+    },
+    AddRx {
+        ssrc: u32,
+        kind: RxKind,
+    },
+    RemoveRx {
+        key: String,
+    },
+    SetScreen(bool),
+    SetSoundMuted(bool),
+    Stop,
+}
+
+#[derive(Default)]
+struct Depacketizer {
+    nals: Vec<Vec<u8>>,
+    fu: Option<Vec<u8>>,
+    last_ts: Option<u32>,
+}
+
+impl Depacketizer {
+    fn push(&mut self, ts: u32, marker: bool, payload: &[u8]) -> Option<(Vec<u8>, bool, u64)> {
+        let mut out = None;
+        if let Some(last) = self.last_ts {
+            if last != ts && !self.nals.is_empty() {
+                out = Some(self.take_au(last));
+            }
+        }
+        self.last_ts = Some(ts);
+        if payload.is_empty() {
+            return out;
+        }
+        let nal_type = payload[0] & 0x1f;
+        match nal_type {
+            1..=23 => self.nals.push(payload.to_vec()),
+            24 => {
+                // STAP-A
+                let mut i = 1;
+                while i + 2 <= payload.len() {
+                    let size = u16::from_be_bytes([payload[i], payload[i + 1]]) as usize;
+                    i += 2;
+                    if i + size > payload.len() {
+                        break;
+                    }
+                    self.nals.push(payload[i..i + size].to_vec());
+                    i += size;
+                }
+            }
+            28 => {
+                // FU-A
+                if payload.len() >= 2 {
+                    let indicator = payload[0];
+                    let fu = payload[1];
+                    let start = fu & 0x80 != 0;
+                    let end = fu & 0x40 != 0;
+                    let t = fu & 0x1f;
+                    if start {
+                        self.fu = Some(vec![(indicator & 0xe0) | t]);
+                    }
+                    if let Some(buf) = self.fu.as_mut() {
+                        buf.extend_from_slice(&payload[2..]);
+                        if end {
+                            if let Some(done) = self.fu.take() {
+                                self.nals.push(done);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if marker && out.is_none() && !self.nals.is_empty() {
+            out = Some(self.take_au(ts));
+        }
+        out
+    }
+
+    fn take_au(&mut self, ts: u32) -> (Vec<u8>, bool, u64) {
+        let nals = std::mem::take(&mut self.nals);
+        self.fu = None;
+        let key = video_codec::is_keyframe(&nals);
+        let annexb = video_codec::annexb_from_nals(&nals);
+        (annexb, key, ts as u64)
+    }
+}
+
+fn read_leb128_at(data: &[u8], pos: &mut usize) -> Option<usize> {
+    let mut value = 0usize;
+    let mut shift = 0u32;
+    loop {
+        let b = *data.get(*pos)?;
+        *pos += 1;
+        value |= ((b & 0x7f) as usize) << shift;
+        if b & 0x80 == 0 {
+            return Some(value);
+        }
+        shift += 7;
+        if shift > 28 {
+            return None;
+        }
+    }
+}
+
+/// Depacketizes the AV1 RTP payload format (aggregation header + OBU
+/// elements) into one OBU temporal unit for the decoder.
+#[derive(Default)]
+struct Av1Depacketizer {
+    /// Completed OBU elements (RTP form: header without size bit + payload).
+    obus: Vec<Vec<u8>>,
+    /// OBU element that continues in the next packet.
+    pending: Option<Vec<u8>>,
+    last_ts: Option<u32>,
+    keyframe: bool,
+}
+
+impl Av1Depacketizer {
+    fn push(&mut self, ts: u32, marker: bool, payload: &[u8]) -> Option<(Vec<u8>, bool, u64)> {
+        let mut out = None;
+        if let Some(last) = self.last_ts {
+            if last != ts && (!self.obus.is_empty() || self.pending.is_some()) {
+                out = Some(self.take_au(last));
+            }
+        }
+        self.last_ts = Some(ts);
+        if payload.is_empty() {
+            return out;
+        }
+        let agg = payload[0];
+        let z = agg & 0x80 != 0;
+        let y = agg & 0x40 != 0;
+        let w = ((agg >> 4) & 0x03) as usize;
+        let n = agg & 0x08 != 0;
+        if n && !z {
+            self.keyframe = true;
+        }
+        let body = &payload[1..];
+        let mut elems: Vec<&[u8]> = Vec::new();
+        if w == 0 {
+            let mut pos = 0usize;
+            while pos < body.len() {
+                let Some(len) = read_leb128_at(body, &mut pos) else {
+                    break;
+                };
+                if pos + len > body.len() {
+                    break;
+                }
+                elems.push(&body[pos..pos + len]);
+                pos += len;
+            }
+        } else {
+            let mut pos = 0usize;
+            for _ in 0..w.saturating_sub(1) {
+                let Some(len) = read_leb128_at(body, &mut pos) else {
+                    break;
+                };
+                if pos + len > body.len() {
+                    break;
+                }
+                elems.push(&body[pos..pos + len]);
+                pos += len;
+            }
+            if pos < body.len() {
+                elems.push(&body[pos..]);
+            }
+        }
+        for (idx, el) in elems.iter().enumerate() {
+            if idx == 0 && z {
+                if let Some(p) = self.pending.as_mut() {
+                    p.extend_from_slice(el);
+                }
+            } else {
+                if let Some(p) = self.pending.take() {
+                    if !p.is_empty() {
+                        self.obus.push(p);
+                    }
+                }
+                self.pending = Some(el.to_vec());
+            }
+        }
+        if !y {
+            if let Some(p) = self.pending.take() {
+                if !p.is_empty() {
+                    self.obus.push(p);
+                }
+            }
+        }
+        if marker && out.is_none() && (!self.obus.is_empty() || self.pending.is_some()) {
+            out = Some(self.take_au(ts));
+        }
+        out
+    }
+
+    fn take_au(&mut self, ts: u32) -> (Vec<u8>, bool, u64) {
+        if let Some(p) = self.pending.take() {
+            if !p.is_empty() {
+                self.obus.push(p);
+            }
+        }
+        let obus = std::mem::take(&mut self.obus);
+        let key = self.keyframe;
+        self.keyframe = false;
+        let mut out = Vec::new();
+        out.extend_from_slice(&video_codec::AV1_TEMPORAL_DELIMITER);
+        for el in &obus {
+            if let Some(obu) = video_codec::av1_rtp_element_to_obu(el) {
+                out.extend_from_slice(&obu);
+            }
+        }
+        (out, key, ts as u64)
+    }
+}
+
+enum VideoDepacketizer {
+    H264(Depacketizer),
+    Av1(Av1Depacketizer),
+}
+
+impl VideoDepacketizer {
+    fn new(codec: VideoCodec) -> Self {
+        match codec {
+            VideoCodec::H264 => VideoDepacketizer::H264(Depacketizer::default()),
+            VideoCodec::Av1 => VideoDepacketizer::Av1(Av1Depacketizer::default()),
+        }
+    }
+
+    fn push(&mut self, ts: u32, marker: bool, payload: &[u8]) -> Option<(Vec<u8>, bool, u64)> {
+        match self {
+            VideoDepacketizer::H264(d) => d.push(ts, marker, payload),
+            VideoDepacketizer::Av1(d) => d.push(ts, marker, payload),
+        }
+    }
+}
+
+fn packetize_h264(annexb: &[u8]) -> Vec<(Vec<u8>, bool)> {
+    let nals = video_codec::nals_from_annexb(annexb);
+    let mut packets: Vec<(Vec<u8>, bool)> = Vec::new();
+    for nal in nals {
+        if nal.is_empty() {
+            continue;
+        }
+        if nal.len() <= VIDEO_MTU_PAYLOAD {
+            packets.push((nal, false));
+        } else {
+            let indicator = (nal[0] & 0xe0) | 28;
+            let nal_type = nal[0] & 0x1f;
+            let body = &nal[1..];
+            let mut offset = 0;
+            while offset < body.len() {
+                let end = (offset + VIDEO_MTU_PAYLOAD).min(body.len());
+                let start = offset == 0;
+                let last = end == body.len();
+                let mut pkt = Vec::with_capacity(2 + end - offset);
+                pkt.push(indicator);
+                let mut fu = nal_type;
+                if start {
+                    fu |= 0x80;
+                }
+                if last {
+                    fu |= 0x40;
+                }
+                pkt.push(fu);
+                pkt.extend_from_slice(&body[offset..end]);
+                packets.push((pkt, false));
+                offset = end;
+            }
+        }
+    }
+    if let Some(last) = packets.last_mut() {
+        last.1 = true;
+    }
+    packets
+}
+
+/// Packetizes an AV1 OBU temporal unit using the AV1 RTP payload format
+/// (aggregation header, one OBU element per packet, fragments for large OBUs).
+fn packetize_av1(data: &[u8], keyframe: bool) -> Vec<(Vec<u8>, bool)> {
+    let mut elements: Vec<Vec<u8>> = Vec::new();
+    for obu in video_codec::av1_parse_obus(data) {
+        let typ = video_codec::av1_obu_type(obu);
+        // Temporal delimiter, tile list and padding are not sent over RTP.
+        if matches!(typ, 2 | 8 | 15) {
+            continue;
+        }
+        if let Some(el) = video_codec::av1_obu_to_rtp_element(obu) {
+            if !el.is_empty() {
+                elements.push(el);
+            }
+        }
+    }
+    let mut packets: Vec<(Vec<u8>, bool)> = Vec::new();
+    if elements.is_empty() {
+        return packets;
+    }
+    let first_is_seq = elements[0]
+        .first()
+        .map(|b| ((b >> 3) & 0x0f) == 1)
+        .unwrap_or(false);
+    let n_flag = if keyframe && first_is_seq { 0x08u8 } else { 0 };
+    const MAX_ELEMENT: usize = VIDEO_MTU_PAYLOAD - 1;
+    for (i, el) in elements.iter().enumerate() {
+        let is_first_element = i == 0;
+        if el.len() <= MAX_ELEMENT {
+            let mut pkt = Vec::with_capacity(el.len() + 1);
+            // W = 1 OBU element (no length field), Z = 0, Y = 0.
+            pkt.push(0x10 | if is_first_element { n_flag } else { 0 });
+            pkt.extend_from_slice(el);
+            packets.push((pkt, false));
+        } else {
+            let mut offset = 0usize;
+            let mut first_fragment = true;
+            while offset < el.len() {
+                let end = (offset + MAX_ELEMENT).min(el.len());
+                let start_of_frag = offset == 0;
+                let last_frag = end == el.len();
+                let mut agg = 0x10u8; // W = 1 element
+                if !start_of_frag {
+                    agg |= 0x80; // Z: continuation of previous OBU fragment
+                }
+                if !last_frag {
+                    agg |= 0x40; // Y: continues in the next packet
+                }
+                if first_fragment && is_first_element {
+                    agg |= n_flag;
+                }
+                let mut pkt = Vec::with_capacity(1 + end - offset);
+                pkt.push(agg);
+                pkt.extend_from_slice(&el[offset..end]);
+                packets.push((pkt, false));
+                offset = end;
+                first_fragment = false;
+            }
+        }
+    }
+    if let Some(last) = packets.last_mut() {
+        last.1 = true;
+    }
+    packets
+}
+
+#[derive(Default)]
+struct StreamAccum {
+    label: String,
+    bytes: u64,
+    packets: u64,
+    bitrate_bps: u64,
+    last_at: Option<Instant>,
+    last_bytes: u64,
+    loss_pct: Option<f32>,
+    rtt_ms: Option<f32>,
+    nacks: u64,
+    plis: u64,
+    firs: u64,
+}
+
+struct TransportAccum {
+    stats: VoiceTransportStats,
+    streams: HashMap<String, StreamAccum>,
+    last_at: Option<Instant>,
+    last_sent: u64,
+    last_received: u64,
+}
+
+impl TransportAccum {
+    fn new(role: &str) -> Self {
+        Self {
+            stats: VoiceTransportStats {
+                role: role.to_string(),
+                state: "opretter".to_string(),
+                ice: "afventer".to_string(),
+                dtls: "afventer".to_string(),
+                ..Default::default()
+            },
+            streams: HashMap::new(),
+            last_at: None,
+            last_sent: 0,
+            last_received: 0,
+        }
+    }
+
+    fn snapshot(&self) -> VoiceTransportStats {
+        let mut out = self.stats.clone();
+        out.streams = self
+            .streams
+            .values()
+            .map(|s| VoiceStreamStats {
+                label: s.label.clone(),
+                bytes: s.bytes,
+                packets: s.packets,
+                bitrate_bps: s.bitrate_bps,
+                loss_pct: s.loss_pct,
+                rtt_ms: s.rtt_ms,
+                nacks: s.nacks,
+                plis: s.plis,
+                firs: s.firs,
+            })
+            .collect();
+        out.streams.sort_by(|a, b| a.label.cmp(&b.label));
+        out
+    }
+}
+
+fn ice_label(state: str0m::IceConnectionState) -> String {
+    match format!("{state:?}").as_str() {
+        "New" => "ny",
+        "Checking" => "tjekker",
+        "Connected" | "Completed" => "forbundet",
+        "Disconnected" => "afbrudt",
+        "Failed" => "fejlet",
+        "Closed" => "lukket",
+        _ => "ukendt",
+    }
+    .to_string()
+}
+
+fn mid_label(mid: &Mid, egress: bool) -> String {
+    let id = mid.to_string();
+    if egress {
+        match id.as_str() {
+            MID_AUDIO => "Mikrofon".to_string(),
+            MID_VIDEO => "Skærmdeling".to_string(),
+            MID_WEBCAM => "Kamera".to_string(),
+            MID_SCREEN_AUDIO => "Skærmlyd".to_string(),
+            other => format!("Medie {other}"),
+        }
+    } else {
+        match id.as_str() {
+            MID_AUDIO => "Modtaget lyd".to_string(),
+            MID_VIDEO => "Modtaget video".to_string(),
+            other => format!("Modtaget medie {other}"),
+        }
+    }
+}
+
+fn apply_peer_stats(acc: &mut TransportAccum, s: &str0m::stats::PeerStats) {
+    let elapsed = acc
+        .last_at
+        .map(|t| s.timestamp.saturating_duration_since(t).as_secs_f64())
+        .unwrap_or(0.0);
+    if elapsed > 0.2 {
+        acc.stats.bitrate_sent_bps =
+            ((s.peer_bytes_tx.saturating_sub(acc.last_sent)) as f64 * 8.0 / elapsed) as u64;
+        acc.stats.bitrate_received_bps =
+            ((s.peer_bytes_rx.saturating_sub(acc.last_received)) as f64 * 8.0 / elapsed) as u64;
+    }
+    acc.last_at = Some(s.timestamp);
+    acc.last_sent = s.peer_bytes_tx;
+    acc.last_received = s.peer_bytes_rx;
+    acc.stats.bytes_sent = s.peer_bytes_tx;
+    acc.stats.bytes_received = s.peer_bytes_rx;
+    acc.stats.rtt_ms = s
+        .rtt
+        .or_else(|| {
+            s.selected_candidate_pair
+                .as_ref()
+                .and_then(|p| p.current_round_trip_time)
+        })
+        .map(|d| d.as_secs_f32() * 1000.0);
+    acc.stats.loss_sent_pct = s.egress_loss_fraction.map(|f| (f * 100.0).max(0.0));
+    acc.stats.loss_received_pct = s.ingress_loss_fraction.map(|f| (f * 100.0).max(0.0));
+    acc.stats.available_out_bps = s.bwe_tx.map(|b| b.as_u64());
+    if let Some(pair) = &s.selected_candidate_pair {
+        acc.stats.local_addr = Some(pair.local.addr.to_string());
+        acc.stats.remote_addr = Some(pair.remote.addr.to_string());
+        acc.stats.protocol = Some(
+            match pair.protocol {
+                Protocol::Udp => "UDP",
+                Protocol::Tcp | Protocol::SslTcp | Protocol::Tls => "TCP",
+            }
+            .to_string(),
+        );
+    }
+}
+
+fn apply_egress(acc: &mut TransportAccum, s: &str0m::stats::MediaEgressStats) {
+    let label = mid_label(&s.mid, true);
+    let stream = acc
+        .streams
+        .entry(label.clone())
+        .or_insert_with(|| StreamAccum {
+            label,
+            ..Default::default()
+        });
+    let elapsed = stream
+        .last_at
+        .map(|t| s.timestamp.saturating_duration_since(t).as_secs_f64())
+        .unwrap_or(0.0);
+    if elapsed > 0.2 {
+        stream.bitrate_bps = ((s.bytes.saturating_sub(stream.last_bytes)) as f64 * 8.0 / elapsed) as u64;
+    }
+    stream.last_at = Some(s.timestamp);
+    stream.last_bytes = s.bytes;
+    stream.bytes = s.bytes;
+    stream.packets = s.packets;
+    stream.loss_pct = s.loss.map(|f| (f * 100.0).max(0.0));
+    stream.rtt_ms = s.rtt.map(|d| d.as_secs_f32() * 1000.0);
+    stream.nacks = s.nacks;
+    stream.plis = s.plis;
+    stream.firs = s.firs;
+}
+
+fn apply_ingress(acc: &mut TransportAccum, s: &str0m::stats::MediaIngressStats) {
+    let label = mid_label(&s.mid, false);
+    let stream = acc
+        .streams
+        .entry(label.clone())
+        .or_insert_with(|| StreamAccum {
+            label,
+            ..Default::default()
+        });
+    let elapsed = stream
+        .last_at
+        .map(|t| s.timestamp.saturating_duration_since(t).as_secs_f64())
+        .unwrap_or(0.0);
+    if elapsed > 0.2 {
+        stream.bitrate_bps = ((s.bytes.saturating_sub(stream.last_bytes)) as f64 * 8.0 / elapsed) as u64;
+    }
+    stream.last_at = Some(s.timestamp);
+    stream.last_bytes = s.bytes;
+    stream.bytes = s.bytes;
+    stream.packets = s.packets;
+    stream.loss_pct = s.loss.map(|f| (f * 100.0).max(0.0));
+    stream.rtt_ms = s.rtt.map(|d| d.as_secs_f32() * 1000.0);
+    stream.nacks = s.nacks;
+    stream.plis = s.plis;
+    stream.firs = s.firs;
+}
+
+fn media_thread(
+    mut producer: Peer,
+    mut consumer: Peer,
+    media_rx: std_mpsc::Receiver<MediaMsg>,
+    ev_tx: UnboundedSender<EngineEvent>,
+    ssrc_audio: u32,
+    decode_tx: std_mpsc::Sender<(String, VideoCodec, Vec<u8>, u64)>,
+    output_device: Option<String>,
+    initial_sound_muted: bool,
+) {
+    let player: Option<AudioPlayer> = match AudioPlayer::new(output_device) {
+        Ok(p) => {
+            p.set_muted(initial_sound_muted);
+            Some(p)
+        }
+        Err(e) => {
+            let _ = ev_tx.send(EngineEvent::Error(format!("højttaler: {e}")));
+            None
+        }
+    };
+
+    let mut rx_map: HashMap<u32, RxKind> = HashMap::new();
+    let mut rx_by_key: HashMap<String, u32> = HashMap::new();
+    let mut depackets: HashMap<String, VideoDepacketizer> = HashMap::new();
+    let mut need_key: HashMap<String, Instant> = HashMap::new();
+
+    let mut audio_tx_state: HashMap<u32, (u64, u32)> = HashMap::new();
+    let mut video_tx_state: HashMap<u32, (u64, u32)> = HashMap::new();
+    let mut producer_acc = TransportAccum::new("Producent-transport");
+    let mut consumer_acc = TransportAccum::new("Forbruger-transport");
+    let mut stats_dirty = false;
+    let mut last_stats_emit: Option<Instant> = None;
+    let mut stop = false;
+
+    while !stop {
+        loop {
+            match media_rx.try_recv() {
+                Ok(msg) => match msg {
+                    MediaMsg::AudioTx { ssrc, payload } => {
+                        let now = Instant::now();
+                        let (mut seq, ts) = audio_tx_state
+                            .get(&ssrc)
+                            .copied()
+                            .unwrap_or((1000 + (ssrc as u64 % 1000), 0));
+                        {
+                            let mut api = producer.rtc.direct_api();
+                            if let Some(tx) = api.stream_tx(&Ssrc::from(ssrc)) {
+                                tx.write_rtp(RtpWrite::new(
+                                    Pt::from(PT_OPUS),
+                                    SeqNo::from(seq),
+                                    ts,
+                                    now,
+                                    payload,
+                                ));
+                            }
+                        }
+                        audio_tx_state.insert(ssrc, (seq + 1, ts.wrapping_add(960)));
+                    }
+                    MediaMsg::VideoTx {
+                        ssrc,
+                        data,
+                        fps,
+                        codec,
+                        keyframe,
+                    } => {
+                        let packets = match codec {
+                            VideoCodec::H264 => packetize_h264(&data),
+                            VideoCodec::Av1 => packetize_av1(&data, keyframe),
+                        };
+                        let pt = match codec {
+                            VideoCodec::H264 => PT_H264_BASELINE,
+                            VideoCodec::Av1 => PT_AV1,
+                        };
+                        let now = Instant::now();
+                        let (mut seq, time) = video_tx_state
+                            .get(&ssrc)
+                            .copied()
+                            .unwrap_or((2000 + (ssrc as u64 % 1000), 0));
+                        {
+                            let mut api = producer.rtc.direct_api();
+                            if let Some(tx) = api.stream_tx(&Ssrc::from(ssrc)) {
+                                for (payload, marker) in packets {
+                                    tx.write_rtp(
+                                        RtpWrite::new(
+                                            Pt::from(pt),
+                                            SeqNo::from(seq),
+                                            time,
+                                            now,
+                                            payload,
+                                        )
+                                        .marker(marker),
+                                    );
+                                    seq += 1;
+                                }
+                            }
+                        }
+                        let next_ts = time.wrapping_add(90_000 / fps.max(1));
+                        video_tx_state.insert(ssrc, (seq, next_ts));
+                    }
+                    MediaMsg::AddRx { ssrc, kind } => {
+                        let mid: Mid = match kind {
+                            RxKind::Audio(_) => MID_AUDIO.into(),
+                            RxKind::Video(_, _) => MID_VIDEO.into(),
+                        };
+                        {
+                            let mut api = consumer.rtc.direct_api();
+                            api.expect_stream_rx(Ssrc::from(ssrc), None, mid, None);
+                        }
+                        rx_map.insert(ssrc, kind.clone());
+                        if let RxKind::Video(key, _) = &kind {
+                            rx_by_key.insert(key.clone(), ssrc);
+                            consumer
+                                .rtc
+                                .direct_api()
+                                .send_pli_feedback(Ssrc::from(900_001u32), Ssrc::from(ssrc));
+                            need_key.insert(key.clone(), Instant::now());
+                        }
+                    }
+                    MediaMsg::RemoveRx { key } => {
+                        if let Some(ssrc) = rx_by_key.remove(&key) {
+                            rx_map.remove(&ssrc);
+                        }
+                        need_key.remove(&key);
+                        depackets.remove(&key);
+                        if key.starts_with("screen:") || key.starts_with("video:") {
+                            let _ = ev_tx.send(EngineEvent::VideoClosed { key });
+                        }
+                    }
+                    MediaMsg::SetScreen(_active) => {}
+                    MediaMsg::SetSoundMuted(muted) => {
+                        if let Some(p) = &player {
+                            p.set_muted(muted);
+                        }
+                    }
+                    MediaMsg::Stop => {
+                        stop = true;
+                        break;
+                    }
+                },
+                Err(std_mpsc::TryRecvError::Empty) => break,
+                Err(std_mpsc::TryRecvError::Disconnected) => {
+                    stop = true;
+                    break;
+                }
+            }
+        }
+        if stop {
+            break;
+        }
+
+        let now = Instant::now();
+        let mut events = Vec::new();
+        if let Err(e) = pump(&mut producer, now, &mut events) {
+            let _ = ev_tx.send(EngineEvent::Error(format!("producent-transport: {e}")));
+        }
+        for ev in events.drain(..) {
+            match ev {
+                Event::PeerStats(s) => {
+                    apply_peer_stats(&mut producer_acc, &s);
+                    stats_dirty = true;
+                }
+                Event::MediaEgressStats(s) => {
+                    apply_egress(&mut producer_acc, &s);
+                    stats_dirty = true;
+                }
+                Event::IceConnectionStateChange(st) => {
+                    producer_acc.stats.ice = ice_label(st);
+                }
+                Event::Connected => {
+                    producer_acc.stats.state = "forbundet".to_string();
+                    producer_acc.stats.ice = "forbundet".to_string();
+                    producer_acc.stats.dtls = "forbundet".to_string();
+                }
+                Event::Closed => {
+                    producer_acc.stats.state = "lukket".to_string();
+                    producer_acc.stats.dtls = "lukket".to_string();
+                }
+                _ => {}
+            }
+        }
+        if let Err(e) = pump(&mut consumer, now, &mut events) {
+            let _ = ev_tx.send(EngineEvent::Error(format!("forbruger-transport: {e}")));
+        }
+        for ev in events.drain(..) {
+            match ev {
+                Event::RtpPacket(pkt) => {
+                    let ssrc = *pkt.header.ssrc;
+                    if let Some(kind) = rx_map.get(&ssrc).cloned() {
+                        match kind {
+                            RxKind::Audio(stream) => {
+                                if !pkt.payload.is_empty() {
+                                    RX_AUDIO_PACKETS.fetch_add(1, Ordering::Relaxed);
+                                    if stream.starts_with("screen_audio:") {
+                                        RX_SCREEN_AUDIO_PACKETS.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                                if let Some(p) = &player {
+                                    p.push_opus_for(&stream, &pkt.payload);
+                                }
+                            }
+                            RxKind::Video(key, codec) => {
+                                let dep = depackets
+                                    .entry(key.clone())
+                                    .or_insert_with(|| VideoDepacketizer::new(codec));
+                                if let Some((data, keyframe, pts)) =
+                                    dep.push(pkt.header.timestamp, pkt.header.marker, &pkt.payload)
+                                {
+                                    if keyframe {
+                                        need_key.remove(&key);
+                                    }
+                                    let _ = decode_tx.send((key.clone(), codec, data, pts));
+                                }
+                            }
+                        }
+                    }
+                }
+                Event::PeerStats(s) => {
+                    apply_peer_stats(&mut consumer_acc, &s);
+                    stats_dirty = true;
+                }
+                Event::MediaIngressStats(s) => {
+                    apply_ingress(&mut consumer_acc, &s);
+                    stats_dirty = true;
+                }
+                Event::MediaEgressStats(s) => {
+                    apply_egress(&mut consumer_acc, &s);
+                    stats_dirty = true;
+                }
+                Event::IceConnectionStateChange(st) => {
+                    consumer_acc.stats.ice = ice_label(st);
+                }
+                Event::Connected => {
+                    consumer_acc.stats.state = "forbundet".to_string();
+                    consumer_acc.stats.ice = "forbundet".to_string();
+                    consumer_acc.stats.dtls = "forbundet".to_string();
+                }
+                Event::Closed => {
+                    consumer_acc.stats.state = "lukket".to_string();
+                    consumer_acc.stats.dtls = "lukket".to_string();
+                }
+                _ => {}
+            }
+        }
+        if stats_dirty
+            && last_stats_emit.map_or(true, |t| t.elapsed() >= Duration::from_millis(700))
+        {
+            stats_dirty = false;
+            last_stats_emit = Some(Instant::now());
+            let snapshot = VoiceStats {
+                producer: producer_acc.snapshot(),
+                consumer: consumer_acc.snapshot(),
+            };
+            let _ = ev_tx.send(EngineEvent::Stats(snapshot));
+        }
+
+        // Repeat keyframe requests until a keyframe arrives.
+        for (key, last) in need_key.iter_mut() {
+            if last.elapsed() >= Duration::from_secs(2) {
+                if let Some(ssrc) = rx_by_key.get(key) {
+                    consumer
+                        .rtc
+                        .direct_api()
+                        .send_pli_feedback(Ssrc::from(900_001u32), Ssrc::from(*ssrc));
+                }
+                *last = Instant::now();
+            }
+        }
+
+        thread::sleep(Duration::from_millis(8));
+    }
+}
+
+fn decode_thread(
+    rx: std_mpsc::Receiver<(String, VideoCodec, Vec<u8>, u64)>,
+    ev_tx: UnboundedSender<EngineEvent>,
+    hardware_acceleration: bool,
+    gpu_name: &str,
+) {
+    // One decoder per remote stream (e.g. screen and camera from the same
+    // user must not share decoder state).
+    let mut decoders: HashMap<String, Option<H264Decoder>> = HashMap::new();
+    let mut err_reported = false;
+    while let Ok((key, codec, data, pts)) = rx.recv() {
+        let entry = decoders.entry(key.clone()).or_insert_with(|| {
+            match H264Decoder::new_with_codec(codec, hardware_acceleration, Some(gpu_name)) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    let _ = ev_tx.send(EngineEvent::Error(format!(
+                        "video-afkoder ({}): {e}",
+                        codec.label()
+                    )));
+                    None
+                }
+            }
+        });
+        if let Some(dec) = entry.as_mut() {
+            match dec.decode(&data, pts) {
+                Ok(frames) => {
+                    err_reported = false;
+                    for f in frames {
+                        let _ = ev_tx.send(EngineEvent::VideoFrame {
+                            key: key.clone(),
+                            width: f.width,
+                            height: f.height,
+                            rgba: Arc::new(f.rgba),
+                        });
+                    }
+                }
+                Err(e) => {
+                    if !err_reported {
+                        err_reported = true;
+                        let _ = ev_tx.send(EngineEvent::Error(format!(
+                            "video-afkodning ({}): {e}",
+                            codec.label()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn capture_thread(
+    stop: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+    media_tx: std_mpsc::Sender<MediaMsg>,
+    ev_tx: UnboundedSender<EngineEvent>,
+    ssrc: u32,
+    quality: ScreenQuality,
+    target: video_codec::CaptureTarget,
+    codec: VideoCodec,
+    hardware_acceleration: bool,
+    gpu_name: &str,
+) {
+    let (max_w, max_h) = quality.max_size();
+    let fps = quality.fps();
+    let mut grabber = match video_codec::CaptureGrabber::new_for_target(target) {
+        Ok(g) => g,
+        Err(e) => {
+            let _ = ev_tx.send(EngineEvent::Error(format!("skærmoptagelse: {e}")));
+            failed.store(true, Ordering::Relaxed);
+            return;
+        }
+    };
+    let mut encoder: Option<H264Encoder> = None;
+    let mut last_nv12: Option<(Vec<u8>, u32, u32)> = None;
+    let mut frame_index: u32 = 0;
+    let mut err_reported = false;
+    let keyframe_every = (fps * 2).max(1);
+    let preview_interval = Duration::from_millis(66);
+    let mut last_preview = Instant::now()
+        .checked_sub(preview_interval)
+        .unwrap_or_else(Instant::now);
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let started = Instant::now();
+        let want_preview = last_preview.elapsed() >= preview_interval;
+        match grabber.capture_video(max_w, max_h, want_preview) {
+            Ok(Some(cap)) => {
+                if let Some((_, lw, lh)) = &last_nv12 {
+                    if (*lw, *lh) != (cap.width, cap.height) {
+                        encoder = None;
+                    }
+                }
+                if let Some((prev, pw, ph)) = cap.preview {
+                    last_preview = Instant::now();
+                    let _ = ev_tx.send(EngineEvent::VideoFrame {
+                        key: "own-screen".to_string(),
+                        width: pw,
+                        height: ph,
+                        rgba: prev,
+                    });
+                }
+                if encoder.is_none() {
+                    match H264Encoder::new_with_codec(
+                        codec,
+                        cap.width,
+                        cap.height,
+                        fps,
+                        quality.bitrate(),
+                        hardware_acceleration,
+                        Some(gpu_name),
+                    ) {
+                        Ok(e) => encoder = Some(e),
+                        Err(e) => {
+                            let _ = ev_tx
+                                .send(EngineEvent::Error(format!("video-koder: {e}")));
+                            failed.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                }
+                last_nv12 = Some((cap.nv12, cap.width, cap.height));
+            }
+            Ok(None) => {
+                if last_nv12.is_none() {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+            }
+            Err(e) => {
+                if !err_reported {
+                    err_reported = true;
+                    let _ = ev_tx.send(EngineEvent::Error(format!("skærmoptagelse: {e}")));
+                }
+                thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+        }
+        let Some((nv12, _w, _h)) = last_nv12.as_ref() else {
+            continue;
+        };
+        let Some(enc) = encoder.as_mut() else {
+            continue;
+        };
+        let force_keyframe = frame_index % keyframe_every == 0;
+        match enc.encode_nv12(nv12, force_keyframe) {
+            Ok(aus) => {
+                err_reported = false;
+                for au in aus {
+                    let _ = media_tx.send(MediaMsg::VideoTx {
+                        ssrc,
+                        data: au.data,
+                        fps,
+                        codec,
+                        keyframe: au.keyframe,
+                    });
+                }
+            }
+            Err(e) => {
+                if !err_reported {
+                    err_reported = true;
+                    let _ = ev_tx.send(EngineEvent::Error(format!("video-kodning: {e}")));
+                }
+            }
+        }
+        frame_index = frame_index.wrapping_add(1);
+        // Microseconds so 60 fps is 16666 µs, not 16 ms (which would send at
+        // 62.5 fps and drift away from the 60 fps RTP timestamps).
+        let target = Duration::from_micros(1_000_000 / fps.max(1) as u64);
+        let elapsed = started.elapsed();
+        if elapsed < target {
+            thread::sleep(target - elapsed);
+        }
+    }
+}
+
+fn camera_thread(
+    stop: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+    media_tx: std_mpsc::Sender<MediaMsg>,
+    ev_tx: UnboundedSender<EngineEvent>,
+    ssrc: u32,
+    device_index: usize,
+    width: u32,
+    height: u32,
+    fps: u32,
+    hardware_acceleration: bool,
+    gpu_name: &str,
+) {
+    let mut camera = match video_codec::CameraCapture::new_with_index(device_index, width, height, fps) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = ev_tx.send(EngineEvent::Error(format!("kamera: {e}")));
+            failed.store(true, Ordering::Relaxed);
+            return;
+        }
+    };
+    let (w, h) = camera.dimensions();
+    let mut encoder = match H264Encoder::new_with_hardware_gpu(
+        w,
+        h,
+        fps.max(1),
+        CAMERA_BITRATE,
+        hardware_acceleration,
+        Some(gpu_name),
+    ) {
+        Ok(e) => e,
+        Err(e) => {
+            let _ = ev_tx.send(EngineEvent::Error(format!("video-koder: {e}")));
+            failed.store(true, Ordering::Relaxed);
+            return;
+        }
+    };
+    let mut frame_index: u32 = 0;
+    let mut err_reported = false;
+    while !stop.load(Ordering::Relaxed) {
+        let started = Instant::now();
+        match camera.read_frame() {
+            Ok(Some((rgba, rw, rh))) => {
+                err_reported = false;
+                let rgba = Arc::new(rgba);
+                let _ = ev_tx.send(EngineEvent::VideoFrame {
+                    key: "own-camera".to_string(),
+                    width: rw,
+                    height: rh,
+                    rgba: rgba.clone(),
+                });
+                let force_keyframe = frame_index % (CAMERA_FPS * 2) == 0;
+                match encoder.encode(&rgba, rw, rh, force_keyframe) {
+                    Ok(aus) => {
+                        for au in aus {
+                            let _ = media_tx.send(MediaMsg::VideoTx {
+                                ssrc,
+                                data: au.data,
+                                fps: CAMERA_FPS,
+                                codec: VideoCodec::H264,
+                                keyframe: au.keyframe,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        if !err_reported {
+                            err_reported = true;
+                            let _ = ev_tx.send(EngineEvent::Error(format!(
+                                "kamera-kodning: {e}"
+                            )));
+                        }
+                    }
+                }
+                frame_index = frame_index.wrapping_add(1);
+            }
+            Ok(None) => {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            Err(e) => {
+                if !err_reported {
+                    let _ = ev_tx.send(EngineEvent::Error(format!("kamera: {e}")));
+                }
+                failed.store(true, Ordering::Relaxed);
+                return;
+            }
+        }
+        let target = Duration::from_millis(1000 / CAMERA_FPS as u64);
+        let elapsed = started.elapsed();
+        if elapsed < target {
+            thread::sleep(target - elapsed);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Signaling / orchestration
+// ---------------------------------------------------------------------------
+
+fn rand_u32(seed: u64) -> u32 {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(seed);
+    let mut x = t ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51afd7ed558ccd);
+    x ^= x >> 33;
+    (x as u32).max(1)
+}
+
+fn rtp_capabilities() -> Value {
+    let fb = json!([
+        {"type": "nack"},
+        {"type": "nack", "parameter": "pli"},
+        {"type": "ccm", "parameter": "fir"},
+        {"type": "goog-remb"}
+    ]);
+    json!({
+        "codecs": [
+            {
+                "kind": "audio",
+                "mimeType": "audio/opus",
+                "preferredPayloadType": 112,
+                "clockRate": 48000,
+                "channels": 2,
+                "parameters": {
+                    "useinbandfec": 1, "usedtx": 1, "stereo": 1, "sprop-stereo": 1,
+                    "maxplaybackrate": 48000, "maxaveragebitrate": 128000
+                },
+                "rtcpFeedback": []
+            },
+            {
+                "kind": "video",
+                "mimeType": "video/H264",
+                "preferredPayloadType": 102,
+                "clockRate": 90000,
+                "parameters": {"packetization-mode": 1, "profile-level-id": "42e033", "level-asymmetry-allowed": 1},
+                "rtcpFeedback": fb
+            },
+            {
+                "kind": "video",
+                "mimeType": "video/H264",
+                "preferredPayloadType": 103,
+                "clockRate": 90000,
+                "parameters": {"packetization-mode": 1, "profile-level-id": "640032", "level-asymmetry-allowed": 1},
+                "rtcpFeedback": fb
+            },
+            {
+                "kind": "video",
+                "mimeType": "video/H264",
+                "preferredPayloadType": 104,
+                "clockRate": 90000,
+                "parameters": {"packetization-mode": 1, "profile-level-id": "4d0032", "level-asymmetry-allowed": 1},
+                "rtcpFeedback": fb
+            },
+            {
+                "kind": "video",
+                "mimeType": "video/AV1",
+                "preferredPayloadType": 105,
+                "clockRate": 90000,
+                "parameters": {},
+                "rtcpFeedback": fb
+            }
+        ],
+        "headerExtensions": []
+    })
+}
+
+fn audio_rtp_parameters(ssrc: u32, mid: &str) -> Value {
+    json!({
+        "mid": mid,
+        "codecs": [{
+            "kind": "audio",
+            "mimeType": "audio/opus",
+            "payloadType": 112,
+            "clockRate": 48000,
+            "channels": 2,
+            "parameters": {
+                "useinbandfec": 1, "usedtx": 1, "stereo": 0, "sprop-stereo": 0,
+                "maxplaybackrate": 48000, "maxaveragebitrate": 128000
+            },
+            "rtcpFeedback": []
+        }],
+        "headerExtensions": [],
+        "encodings": [{ "ssrc": ssrc, "rtcp": { "cname": "sharkord" } }],
+        "rtcp": { "cname": "sharkord", "reducedSize": true, "mux": true }
+    })
+}
+
+fn video_rtp_parameters(ssrc: u32, mid: &str, codec: VideoCodec) -> Value {
+    let fb = json!([
+        {"type": "nack"},
+        {"type": "nack", "parameter": "pli"},
+        {"type": "ccm", "parameter": "fir"},
+        {"type": "goog-remb"}
+    ]);
+    let codec_value = match codec {
+        VideoCodec::H264 => json!({
+            "kind": "video",
+            "mimeType": "video/H264",
+            "payloadType": 102,
+            "clockRate": 90000,
+            "parameters": {
+                "packetization-mode": 1,
+                "profile-level-id": "42e033",
+                "level-asymmetry-allowed": 1
+            },
+            "rtcpFeedback": fb
+        }),
+        VideoCodec::Av1 => json!({
+            "kind": "video",
+            "mimeType": "video/AV1",
+            "payloadType": 105,
+            "clockRate": 90000,
+            "parameters": {},
+            "rtcpFeedback": fb
+        }),
+    };
+    json!({
+        "mid": mid,
+        "codecs": [codec_value],
+        "headerExtensions": [],
+        "encodings": [{ "ssrc": ssrc, "rtcp": { "cname": "sharkord" } }],
+        "rtcp": { "cname": "sharkord", "reducedSize": true, "mux": true }
+    })
+}
+
+struct Consumed {
+    #[allow(dead_code)]
+    remote_id: i64,
+    #[allow(dead_code)]
+    kind: &'static str,
+    failed: bool,
+    retry_at: Instant,
+}
+
+async fn run(
+    trpc: Arc<TrpcClient>,
+    _own_user_id: i64,
+    _channel_id: i64,
+    server_hosts: Vec<std::net::IpAddr>,
+    mic_device: Option<String>,
+    output_device: Option<String>,
+    hardware_acceleration: bool,
+    mic_filters: audio_engine::MicFilterConfig,
+    initial_mic_muted: bool,
+    initial_sound_muted: bool,
+    gpu_name: String,
+    cancel: &AtomicBool,
+    cmd_rx: &mut UnboundedReceiver<EngineCommand>,
+    ev_tx: UnboundedSender<EngineEvent>,
+) -> Result<(), String> {
+    str0m::crypto::from_feature_flags().install_process_default();
+    let _ = ev_tx.send(EngineEvent::Status("Forbinder stemme...".to_string()));
+
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let pparams = trpc
+        .mutate("voice.createProducerTransport", None)
+        .await
+        .map_err(|e| format!("producent-transport: {e}"))?;
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let cparams = trpc
+        .mutate("voice.createConsumerTransport", None)
+        .await
+        .map_err(|e| format!("forbruger-transport: {e}"))?;
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+
+    let (mut producer, dtls_p) = make_peer(&pparams, &server_hosts)?;
+    let (mut consumer, dtls_c) = make_peer(&cparams, &server_hosts)?;
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+
+    let ssrc_audio = rand_u32(0x1111_2222) | 1;
+    let mut ssrc_video = rand_u32(0x3333_4444) | 1;
+    if ssrc_video == ssrc_audio {
+        ssrc_video ^= 0x0001_0000;
+    }
+    let mut ssrc_webcam = rand_u32(0x5555_6666) | 1;
+    while ssrc_webcam == ssrc_audio || ssrc_webcam == ssrc_video {
+        ssrc_webcam ^= 0x0002_0000;
+    }
+    let mut ssrc_screen_audio = rand_u32(0x7777_8888) | 1;
+    while ssrc_screen_audio == ssrc_audio
+        || ssrc_screen_audio == ssrc_video
+        || ssrc_screen_audio == ssrc_webcam
+    {
+        ssrc_screen_audio ^= 0x0004_0000;
+    }
+    {
+        let mut api = producer.rtc.direct_api();
+        api.declare_stream_tx(Ssrc::from(ssrc_audio), None, MID_AUDIO.into(), None);
+        api.declare_stream_tx(Ssrc::from(ssrc_video), None, MID_VIDEO.into(), None);
+        api.declare_stream_tx(Ssrc::from(ssrc_webcam), None, MID_WEBCAM.into(), None);
+        api.declare_stream_tx(
+            Ssrc::from(ssrc_screen_audio),
+            None,
+            MID_SCREEN_AUDIO.into(),
+            None,
+        );
+    }
+
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    trpc.mutate(
+        "voice.connectProducerTransport",
+        Some(json!({ "dtlsParameters": dtls_p })),
+    )
+    .await
+    .map_err(|e| format!("forbind producent-transport: {e}"))?;
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    trpc.mutate(
+        "voice.connectConsumerTransport",
+        Some(json!({ "dtlsParameters": dtls_c })),
+    )
+    .await
+    .map_err(|e| format!("forbind forbruger-transport: {e}"))?;
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+
+    wait_both_connected(&mut producer, &mut consumer, cancel).await?;
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let _ = ev_tx.send(EngineEvent::Status("Stemme forbundet".to_string()));
+
+    // Always publish the microphone stream.
+    match trpc
+        .mutate(
+            "voice.produce",
+            Some(json!({
+                "transportId": pparams["id"],
+                "kind": "audio",
+                "rtpParameters": audio_rtp_parameters(ssrc_audio, MID_AUDIO)
+            })),
+        )
+        .await
+    {
+        Ok(_) => {}
+        Err(e) => {
+            let _ = ev_tx.send(EngineEvent::Error(format!(
+                "kunne ikke sende mikrofon: {e}"
+            )));
+        }
+    }
+
+    let (media_tx, media_rx) = std_mpsc::channel::<MediaMsg>();
+    let (decode_tx, decode_rx) = std_mpsc::channel::<(String, VideoCodec, Vec<u8>, u64)>();
+    let decode_handle = thread::spawn({
+        let ev = ev_tx.clone();
+        let gpu = gpu_name.clone();
+        move || decode_thread(decode_rx, ev, hardware_acceleration, &gpu)
+    });
+    let media_handle = thread::spawn({
+        let ev = ev_tx.clone();
+        let tx = media_tx.clone();
+        let output_device = output_device.clone();
+        move || {
+            media_thread(
+                producer,
+                consumer,
+                media_rx,
+                ev,
+                ssrc_audio,
+                decode_tx,
+                output_device,
+                initial_sound_muted,
+            );
+            drop(tx);
+        }
+    });
+
+    // Microphone capture -> media loop.
+    let (mic_tx, mic_rx) = std_mpsc::channel::<Vec<u8>>();
+    let mic_handle: Option<MicHandle> =
+        match audio_engine::start_mic(mic_tx, mic_device, mic_filters, initial_mic_muted) {
+        Ok(h) => Some(h),
+        Err(e) => {
+            let _ = ev_tx.send(EngineEvent::Error(format!("mikrofon: {e}")));
+            None
+        }
+    };
+    {
+        let tx = media_tx.clone();
+        thread::spawn(move || {
+            while let Ok(payload) = mic_rx.recv() {
+                if tx
+                    .send(MediaMsg::AudioTx {
+                        ssrc: ssrc_audio,
+                        payload,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+
+    let mut consumed: HashMap<String, Consumed> = HashMap::new();
+    let mut sharing_screen = false;
+    let mut webcam = false;
+    let mut screen_flags: Option<(Arc<AtomicBool>, Arc<AtomicBool>)> = None;
+    let mut camera_flags: Option<(Arc<AtomicBool>, Arc<AtomicBool>)> = None;
+    let mut screen_audio_handle: Option<ScreenAudioHandle> = None;
+    let mut tick = tokio::time::interval(Duration::from_millis(1000));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            cmd = cmd_rx.recv() => {
+                let Some(cmd) = cmd else { break; };
+                match cmd {
+                    EngineCommand::StartScreenShare { audio_pid, audio_enabled, quality, target, codec } => {
+                        if sharing_screen {
+                            continue;
+                        }
+                        match trpc
+                            .mutate(
+                                "voice.produce",
+                                Some(json!({
+                                    "transportId": pparams["id"],
+                                    "kind": "screen",
+                                    "rtpParameters": video_rtp_parameters(ssrc_video, MID_VIDEO, codec)
+                                })),
+                            )
+                            .await
+                        {
+                            Ok(_) => {
+                                let stop = Arc::new(AtomicBool::new(false));
+                                let failed = Arc::new(AtomicBool::new(false));
+                                screen_flags = Some((stop.clone(), failed.clone()));
+                                let tx = media_tx.clone();
+                                let ev = ev_tx.clone();
+                                let gpu = gpu_name.clone();
+                                thread::spawn(move || {
+                                    capture_thread(
+                                        stop,
+                                        failed,
+                                        tx,
+                                        ev,
+                                        ssrc_video,
+                                        quality,
+                                        target,
+                                        codec,
+                                        hardware_acceleration,
+                                        &gpu,
+                                    )
+                                });
+                                sharing_screen = true;
+                                // Screen audio: the whole system, or only the
+                                // process tree of the chosen app/game.
+                                if audio_enabled {
+                                match trpc
+                                    .mutate(
+                                        "voice.produce",
+                                        Some(json!({
+                                            "transportId": pparams["id"],
+                                            "kind": "screen_audio",
+                                            "rtpParameters": audio_rtp_parameters(
+                                                ssrc_screen_audio,
+                                                MID_SCREEN_AUDIO
+                                            )
+                                        })),
+                                    )
+                                    .await
+                                {
+                                    Ok(_) => {
+                                        let (audio_tx, audio_rx) =
+                                            std_mpsc::channel::<Vec<u8>>();
+                                        match screen_audio::start_screen_audio(audio_pid, audio_tx)
+                                        {
+                                            Ok(handle) => {
+                                                screen_audio_handle = Some(handle);
+                                                let tx = media_tx.clone();
+                                                thread::spawn(move || {
+                                                    while let Ok(payload) = audio_rx.recv() {
+                                                        if tx
+                                                            .send(MediaMsg::AudioTx {
+                                                                ssrc: ssrc_screen_audio,
+                                                                payload,
+                                                            })
+                                                            .is_err()
+                                                        {
+                                                            break;
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                            Err(e) => {
+                                                let _ = trpc
+                                                    .mutate(
+                                                        "voice.closeProducer",
+                                                        Some(json!({ "kind": "screen_audio" })),
+                                                    )
+                                                    .await;
+                                                let _ = ev_tx.send(EngineEvent::Error(format!(
+                                                    "skærmlyd: {e}"
+                                                )));
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = ev_tx.send(EngineEvent::Error(format!(
+                                            "kunne ikke dele skærmlyd: {e}"
+                                        )));
+                                    }
+                                }
+                                }
+                                let _ = media_tx.send(MediaMsg::SetScreen(true));
+                                let _ = ev_tx.send(EngineEvent::State {
+                                    sharing_screen: true,
+                                    webcam,
+                                });
+                                let _ = ev_tx.send(EngineEvent::Status("Deler skærm".to_string()));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(EngineEvent::Error(format!(
+                                    "kunne ikke starte skærmdeling: {e}"
+                                )));
+                            }
+                        }
+                    }
+                    EngineCommand::StopScreenShare => {
+                        if !sharing_screen {
+                            continue;
+                        }
+                        if let Some((stop, _)) = screen_flags.take() {
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                        if let Some(handle) = screen_audio_handle.take() {
+                            handle.stop();
+                        }
+                        let _ = media_tx.send(MediaMsg::SetScreen(false));
+                        let _ = trpc
+                            .mutate("voice.closeProducer", Some(json!({ "kind": "screen" })))
+                            .await;
+                        let _ = trpc
+                            .mutate("voice.closeProducer", Some(json!({ "kind": "screen_audio" })))
+                            .await;
+                        sharing_screen = false;
+                        let _ = ev_tx.send(EngineEvent::VideoClosed {
+                            key: "own-screen".to_string(),
+                        });
+                        let _ = ev_tx.send(EngineEvent::State {
+                            sharing_screen: false,
+                            webcam,
+                        });
+                        let _ = ev_tx.send(EngineEvent::Status("Stemme forbundet".to_string()));
+                    }
+                    EngineCommand::StartCamera {
+                        device_index,
+                        width,
+                        height,
+                        fps,
+                    } => {
+                        if webcam {
+                            continue;
+                        }
+                        match trpc
+                            .mutate(
+                                "voice.produce",
+                                Some(json!({
+                                    "transportId": pparams["id"],
+                                    "kind": "video",
+                                    "rtpParameters": video_rtp_parameters(ssrc_webcam, MID_WEBCAM, VideoCodec::H264)
+                                })),
+                            )
+                            .await
+                        {
+                            Ok(_) => {
+                                let stop = Arc::new(AtomicBool::new(false));
+                                let failed = Arc::new(AtomicBool::new(false));
+                                camera_flags = Some((stop.clone(), failed.clone()));
+                                let tx = media_tx.clone();
+                                let ev = ev_tx.clone();
+                                let gpu = gpu_name.clone();
+                                thread::spawn(move || {
+                                    camera_thread(
+                                        stop,
+                                        failed,
+                                        tx,
+                                        ev,
+                                        ssrc_webcam,
+                                        device_index,
+                                        width,
+                                        height,
+                                        fps,
+                                        hardware_acceleration,
+                                        &gpu,
+                                    )
+                                });
+                                webcam = true;
+                                let _ = ev_tx.send(EngineEvent::State {
+                                    sharing_screen,
+                                    webcam: true,
+                                });
+                                let _ = ev_tx.send(EngineEvent::Status("Kamera tændt".to_string()));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(EngineEvent::Error(format!(
+                                    "kunne ikke starte kamera: {e}"
+                                )));
+                            }
+                        }
+                    }
+                    EngineCommand::StopCamera => {
+                        if !webcam {
+                            continue;
+                        }
+                        if let Some((stop, _)) = camera_flags.take() {
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                        let _ = trpc
+                            .mutate("voice.closeProducer", Some(json!({ "kind": "video" })))
+                            .await;
+                        webcam = false;
+                        let _ = ev_tx.send(EngineEvent::VideoClosed {
+                            key: "own-camera".to_string(),
+                        });
+                        let _ = ev_tx.send(EngineEvent::State {
+                            sharing_screen,
+                            webcam: false,
+                        });
+                        let _ = ev_tx.send(EngineEvent::Status("Stemme forbundet".to_string()));
+                    }
+                    EngineCommand::SetMicMuted(muted) => {
+                        if let Some(h) = &mic_handle {
+                            h.set_muted(muted);
+                        }
+                    }
+                    EngineCommand::SetSoundMuted(muted) => {
+                        let _ = media_tx.send(MediaMsg::SetSoundMuted(muted));
+                    }
+                    EngineCommand::Shutdown => break,
+                }
+            }
+            _ = tick.tick() => {
+                match trpc.query("voice.getProducers", None).await {
+                    Ok(v) => {
+                        let mut wanted: Vec<(String, &'static str, i64)> = Vec::new();
+                        for (field, kind) in [
+                            ("remoteAudioIds", "audio"),
+                            ("remoteScreenIds", "screen"),
+                            ("remoteScreenAudioIds", "screen_audio"),
+                            ("remoteVideoIds", "video"),
+                        ] {
+                            if let Some(arr) = v[field].as_array() {
+                                for id in arr.iter().filter_map(Value::as_i64) {
+                                    wanted.push((format!("{kind}:{id}"), kind, id));
+                                }
+                            }
+                        }
+                        let wanted_keys: HashSet<String> =
+                            wanted.iter().map(|(k, _, _)| k.clone()).collect();
+                        let gone: Vec<String> = consumed
+                            .keys()
+                            .filter(|k| !wanted_keys.contains(*k))
+                            .cloned()
+                            .collect();
+                        for key in gone {
+                            consumed.remove(&key);
+                            let _ = media_tx.send(MediaMsg::RemoveRx { key });
+                        }
+                        for (key, kind, remote_id) in wanted {
+                            if let Some(c) = consumed.get_mut(&key) {
+                                if c.failed && Instant::now() >= c.retry_at {
+                                    c.failed = false;
+                                } else {
+                                    continue;
+                                }
+                            }
+                            let caps = rtp_capabilities();
+                            match trpc
+                                .mutate(
+                                    "voice.consume",
+                                    Some(json!({
+                                        "kind": kind,
+                                        "remoteId": remote_id,
+                                        "rtpCapabilities": caps,
+                                        "paused": false
+                                    })),
+                                )
+                                .await
+                            {
+                                Ok(res) => {
+                                    let ssrc = res["consumerRtpParameters"]["encodings"][0]["ssrc"]
+                                        .as_u64()
+                                        .unwrap_or(0) as u32;
+                                    if ssrc == 0 {
+                                        let _ = ev_tx.send(EngineEvent::Error(format!(
+                                            "kunne ikke modtage {kind} fra bruger {remote_id}: mangler ssrc"
+                                        )));
+                                        consumed.insert(
+                                            key,
+                                            Consumed {
+                                                remote_id,
+                                                kind,
+                                                failed: true,
+                                                retry_at: Instant::now() + Duration::from_secs(15),
+                                            },
+                                        );
+                                        continue;
+                                    }
+                                    let rx_kind = if kind == "audio" || kind == "screen_audio" {
+                                        RxKind::Audio(key.clone())
+                                    } else {
+                                        let mime = res["consumerRtpParameters"]["codecs"][0]
+                                            ["mimeType"]
+                                            .as_str()
+                                            .unwrap_or("video/H264");
+                                        let Some(vcodec) = VideoCodec::from_mime(mime) else {
+                                            let _ = ev_tx.send(EngineEvent::Error(format!(
+                                                "kan ikke modtage {kind} fra bruger {remote_id}: ukendt videoformat {mime}"
+                                            )));
+                                            consumed.insert(
+                                                key,
+                                                Consumed {
+                                                    remote_id,
+                                                    kind,
+                                                    failed: true,
+                                                    retry_at: Instant::now()
+                                                        + Duration::from_secs(30),
+                                                },
+                                            );
+                                            continue;
+                                        };
+                                        RxKind::Video(key.clone(), vcodec)
+                                    };
+                                    let _ = media_tx.send(MediaMsg::AddRx { ssrc, kind: rx_kind });
+                                    consumed.insert(
+                                        key,
+                                        Consumed {
+                                            remote_id,
+                                            kind,
+                                            failed: false,
+                                            retry_at: Instant::now(),
+                                        },
+                                    );
+                                }
+                                Err(e) => {
+                                    let first = !consumed.contains_key(&key);
+                                    consumed.insert(
+                                        key,
+                                        Consumed {
+                                            remote_id,
+                                            kind,
+                                            failed: true,
+                                            retry_at: Instant::now() + Duration::from_secs(15),
+                                        },
+                                    );
+                                    if first {
+                                        let _ = ev_tx.send(EngineEvent::Error(format!(
+                                            "kunne ikke modtage {kind} fra bruger {remote_id}: {e}"
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+                // Stop screen/camera if its capture thread failed (e.g. no camera).
+                if sharing_screen
+                    && screen_flags
+                        .as_ref()
+                        .map_or(false, |(_, failed)| failed.load(Ordering::Relaxed))
+                {
+                    if let Some((stop, _)) = screen_flags.take() {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    if let Some(handle) = screen_audio_handle.take() {
+                        handle.stop();
+                    }
+                    let _ = trpc
+                        .mutate("voice.closeProducer", Some(json!({ "kind": "screen" })))
+                        .await;
+                    let _ = trpc
+                        .mutate("voice.closeProducer", Some(json!({ "kind": "screen_audio" })))
+                        .await;
+                    sharing_screen = false;
+                    let _ = ev_tx.send(EngineEvent::VideoClosed {
+                        key: "own-screen".to_string(),
+                    });
+                    let _ = ev_tx.send(EngineEvent::State {
+                        sharing_screen: false,
+                        webcam,
+                    });
+                }
+                if webcam
+                    && camera_flags
+                        .as_ref()
+                        .map_or(false, |(_, failed)| failed.load(Ordering::Relaxed))
+                {
+                    if let Some((stop, _)) = camera_flags.take() {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    let _ = trpc
+                        .mutate("voice.closeProducer", Some(json!({ "kind": "video" })))
+                        .await;
+                    webcam = false;
+                    let _ = ev_tx.send(EngineEvent::VideoClosed {
+                        key: "own-camera".to_string(),
+                    });
+                    let _ = ev_tx.send(EngineEvent::State {
+                        sharing_screen,
+                        webcam: false,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some((stop, _)) = screen_flags.take() {
+        stop.store(true, Ordering::Relaxed);
+    }
+    if let Some(handle) = screen_audio_handle.take() {
+        handle.stop();
+    }
+    if let Some((stop, _)) = camera_flags.take() {
+        stop.store(true, Ordering::Relaxed);
+    }
+    if let Some(h) = &mic_handle {
+        h.stop();
+    }
+    let _ = media_tx.send(MediaMsg::Stop);
+    let _ = media_handle.join();
+    let _ = decode_handle.join();
+    Ok(())
+}
+
+#[cfg(test)]
+mod rtp_tests {
+    use super::*;
+
+    fn make_obu(typ: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![(typ << 3) | 0x02];
+        video_codec::av1_write_leb128(&mut out, payload.len());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn run_depacketizer(packets: &[(Vec<u8>, bool)]) -> (Vec<u8>, bool) {
+        let mut dep = Av1Depacketizer::default();
+        let mut out = Vec::new();
+        let mut key = false;
+        for (payload, marker) in packets {
+            if let Some((data, k, _pts)) = dep.push(1000, *marker, payload) {
+                out = data;
+                key = k;
+            }
+        }
+        (out, key)
+    }
+
+    #[test]
+    fn av1_packetize_depacketize_roundtrip() {
+        let seq = make_obu(1, &[1, 2, 3, 4]);
+        let big_payload: Vec<u8> = (0..3000).map(|i| (i % 251) as u8).collect();
+        let big = make_obu(6, &big_payload);
+        let frame2 = make_obu(6, &[7, 8, 9]);
+        let mut au = Vec::new();
+        au.extend_from_slice(&video_codec::AV1_TEMPORAL_DELIMITER);
+        au.extend_from_slice(&seq);
+        au.extend_from_slice(&big);
+        au.extend_from_slice(&frame2);
+        let packets = packetize_av1(&au, true);
+        assert!(packets.len() >= 4, "store OBU skal deles i flere pakker");
+        assert_eq!(packets[0].0[0] & 0x08, 0x08, "N skal være sat på keyframe");
+        assert_eq!(packets[0].0[0] & 0x80, 0, "Z skal være 0 på første pakke");
+        assert!(packets.last().unwrap().1, "marker på sidste pakke");
+        assert!(packets[..packets.len() - 1].iter().all(|(_, m)| !*m));
+        let (data, key) = run_depacketizer(&packets);
+        assert!(key, "keyframe skal bevares");
+        assert_eq!(data, au, "depaketeret AV1-stream skal matche originalen");
+        let delta = packetize_av1(&frame2, false);
+        assert_eq!(delta.len(), 1);
+        assert_eq!(delta[0].0[0] & 0x08, 0, "N skal ikke være sat på delta-frame");
+        let (data, key) = run_depacketizer(&delta);
+        assert!(!key);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&video_codec::AV1_TEMPORAL_DELIMITER);
+        expected.extend_from_slice(&frame2);
+        assert_eq!(data, expected);
+    }
+
+    #[test]
+    fn av1_depacketizes_w0_multi_element() {
+        let seq = make_obu(1, &[1, 2, 3]);
+        let frame = make_obu(6, &[4, 5]);
+        let el1 = video_codec::av1_obu_to_rtp_element(&seq).unwrap();
+        let el2 = video_codec::av1_obu_to_rtp_element(&frame).unwrap();
+        let mut pkt = vec![0x08u8];
+        video_codec::av1_write_leb128(&mut pkt, el1.len());
+        pkt.extend_from_slice(&el1);
+        video_codec::av1_write_leb128(&mut pkt, el2.len());
+        pkt.extend_from_slice(&el2);
+        let mut dep = Av1Depacketizer::default();
+        let (data, key, _) = dep.push(500, true, &pkt).expect("AU");
+        assert!(key);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&video_codec::AV1_TEMPORAL_DELIMITER);
+        expected.extend_from_slice(&seq);
+        expected.extend_from_slice(&frame);
+        assert_eq!(data, expected);
+    }
+}

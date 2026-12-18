@@ -1,0 +1,7 @@
+/target/
+/dist/
+/.freebuff/
+/.cloud-attachments/
+*.exe
+*.pdb
+*.log
