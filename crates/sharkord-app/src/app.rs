@@ -2460,7 +2460,7 @@ impl SharkordApp {
                                 .fill(CARD_DARK)
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    // Green status row like the web client; click it to open the call view.
+                                    // Green status row like the web client; click it to show transport stats.
                                     let (row_rect, row_resp) = ui.allocate_exact_size(
                                         egui::vec2(ui.available_width(), 28.0),
                                         egui::Sense::click(),
@@ -2486,8 +2486,13 @@ impl SharkordApp {
                                         egui::FontId::proportional(12.0),
                                         VOICE_ON,
                                     );
-                                    if row_resp.on_hover_text(format!("Åbn {name}")).clicked() {
-                                        state.voice_view = Some(vc);
+                                    let stats_hint = if state.voice_stats_open {
+                                        format!("Skjul transport-statistik for {name}")
+                                    } else {
+                                        format!("Vis transport-statistik for {name}")
+                                    };
+                                    if row_resp.on_hover_text(stats_hint).clicked() {
+                                        state.voice_stats_open = !state.voice_stats_open;
                                     }
                                     // Disconnect and quick camera/screen buttons, like the web client.
                                     egui::Frame::none()
