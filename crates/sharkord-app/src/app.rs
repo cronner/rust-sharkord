@@ -93,6 +93,38 @@ fn ensure_voice_texture(ctx: &egui::Context, key: &str, frame: &mut VoiceFrame) 
     frame.texture.as_ref().map(|t| t.id())
 }
 
+/// Store a new frame for one stream.
+/// The existing GPU texture is kept so the next draw updates it in place with
+/// `TextureHandle::set` instead of allocating a new texture for every frame.
+fn set_voice_frame(
+    frames: &mut HashMap<String, VoiceFrame>,
+    key: String,
+    width: u32,
+    height: u32,
+    rgba: Arc<Vec<u8>>,
+) {
+    match frames.get_mut(&key) {
+        Some(existing) => {
+            existing.width = width;
+            existing.height = height;
+            existing.rgba = rgba;
+            existing.dirty = true;
+        }
+        None => {
+            frames.insert(
+                key,
+                VoiceFrame {
+                    width,
+                    height,
+                    rgba,
+                    texture: None,
+                    dirty: true,
+                },
+            );
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarMode {
     Channels,
@@ -510,9 +542,101 @@ pub struct SharkordApp {
     search_open: bool,
     search_focus: bool,
     search_query: String,
-    search_results: Option<Value>,
+    search_results: Option<SearchResults>,
     search_loading: bool,
     search_error: Option<String>,
+}
+
+struct SearchMessageHit {
+    id: Option<i64>,
+    channel_id: i64,
+    channel_name: String,
+    user_id: Option<i64>,
+    plain_content: String,
+    created_at: Option<i64>,
+    parent_id: Option<i64>,
+}
+
+struct SearchFileHit {
+    channel_id: i64,
+    channel_name: String,
+    name: String,
+    snippet: String,
+    message_id: Option<i64>,
+}
+
+#[derive(Default)]
+struct SearchResults {
+    messages: Vec<SearchMessageHit>,
+    files: Vec<SearchFileHit>,
+    truncated: bool,
+}
+
+/// Parse a `messages.search` answer once when it arrives instead of cloning the
+/// JSON arrays on every repaint while the search dialog is open.
+fn parse_search_results(value: &Value) -> SearchResults {
+    let messages = value
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|m| SearchMessageHit {
+                    id: m.get("id").and_then(Value::as_i64),
+                    channel_id: m.get("channelId").and_then(Value::as_i64).unwrap_or(0),
+                    channel_name: m
+                        .get("channelName")
+                        .and_then(Value::as_str)
+                        .unwrap_or("kanal")
+                        .to_string(),
+                    user_id: m.get("userId").and_then(Value::as_i64),
+                    plain_content: m
+                        .get("plainContent")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    created_at: m.get("createdAt").and_then(Value::as_i64),
+                    parent_id: m.get("parentMessageId").and_then(Value::as_i64),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let files = value
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|f| {
+                    let file = f.get("file");
+                    SearchFileHit {
+                        channel_id: f.get("channelId").and_then(Value::as_i64).unwrap_or(0),
+                        channel_name: f
+                            .get("channelName")
+                            .and_then(Value::as_str)
+                            .unwrap_or("kanal")
+                            .to_string(),
+                        name: file
+                            .and_then(|v| v.get("originalName").or_else(|| v.get("name")))
+                            .and_then(Value::as_str)
+                            .unwrap_or("fil")
+                            .to_string(),
+                        snippet: f
+                            .get("messageContent")
+                            .and_then(Value::as_str)
+                            .map(sharkord_core::html::html_to_text)
+                            .unwrap_or_default(),
+                        message_id: f.get("messageId").and_then(Value::as_i64),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    SearchResults {
+        messages,
+        files,
+        truncated: value.get("truncated").and_then(Value::as_bool) == Some(true),
+    }
 }
 
 /// Turn technical connection errors into a short, friendly Danish message.
@@ -522,6 +646,10 @@ fn friendly_connect_error(raw: &str) -> String {
     let lower = raw.to_lowercase();
     if lower.contains("ugyldigt svar fra serveren") {
         return "Serveren svarede med noget uventet. Tjek serveradressen, eller prøv igen senere."
+            .to_string();
+    }
+    if lower.contains("timede ud") {
+        return "Serveren svarede ikke i tide. Tjek serveradressen, eller prøv igen senere."
             .to_string();
     }
     let network = lower.contains("connection refused")
@@ -541,11 +669,7 @@ fn friendly_connect_error(raw: &str) -> String {
             .to_string();
     }
     if crate::worker::is_auth_error(raw) {
-        if lower.contains("forbidden")
-            || lower
-                .split(|c: char| !c.is_ascii_digit())
-                .any(|tok| tok == "403")
-        {
+        if lower.contains("forbidden") {
             return "Du har ikke adgang til denne server.".to_string();
         }
         return "Forkert brugernavn eller adgangskode, eller login er udløbet.".to_string();
@@ -615,8 +739,15 @@ impl SharkordApp {
 
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (ev_tx, ev_rx) = mpsc::channel();
-        let pending_frames = crate::voice_engine::new_shared_frames();
-        crate::worker::spawn_worker(cmd_rx, ev_tx, pending_frames.clone());
+        let repaint_ctx = cc.egui_ctx.clone();
+        let wake: crate::voice_engine::FrameWake = Arc::new(move || repaint_ctx.request_repaint());
+        let pending_frames = crate::voice_engine::new_shared_frames(Some(wake));
+        crate::worker::spawn_worker(
+            cmd_rx,
+            ev_tx,
+            pending_frames.clone(),
+            cc.egui_ctx.clone(),
+        );
 
         let config = config::load();
         let base_url = if config.base_url.is_empty() {
@@ -815,11 +946,11 @@ impl SharkordApp {
                         config::save(&self.config);
                         self.reconnect_at = None;
                         self.reconnect_attempts = 0;
-                    } else if self.config.token.is_some() && self.reconnect_attempts < 3 {
+                    } else if self.config.token.is_some() {
                         // Temporary network problem: keep the saved login and
-                        // try again in a few seconds.
+                        // try again with exponential backoff (capped at 30 s).
                         self.reconnect_at =
-                            Some(Instant::now() + std::time::Duration::from_secs(5));
+                            Some(Instant::now() + next_reconnect_delay(self.reconnect_attempts));
                     }
                 }
                 self.connect_error = Some(friendly_connect_error(&message));
@@ -911,16 +1042,7 @@ impl SharkordApp {
                             height,
                             rgba,
                         } => {
-                            state.voice_frames.insert(
-                                key,
-                                VoiceFrame {
-                                    width,
-                                    height,
-                                    rgba,
-                                    texture: None,
-                                    dirty: true,
-                                },
-                            );
+                            set_voice_frame(&mut state.voice_frames, key, width, height, rgba);
                         }
                         EngineEvent::Stats(stats) => {
                             state.voice_stats = Some(stats);
@@ -958,9 +1080,9 @@ impl SharkordApp {
                         self.connect_error =
                             Some("Forbindelsen blev afbrudt. Prøver at genforbinde...".to_string());
                         if self.config.token.is_some() {
-                            self.reconnect_at =
-                                Some(Instant::now() + std::time::Duration::from_secs(5));
                             self.reconnect_attempts = 0;
+                            self.reconnect_at =
+                                Some(Instant::now() + next_reconnect_delay(0));
                         }
                     }
                 }
@@ -982,7 +1104,7 @@ impl SharkordApp {
                 if key == "search.results" {
                     self.search_loading = false;
                     self.search_error = None;
-                    self.search_results = Some(value);
+                    self.search_results = Some(parse_search_results(&value));
                     return;
                 }
                 if let Some(parent) = key.strip_prefix("thread:").and_then(|s| s.parse::<i64>().ok()) {
@@ -1398,6 +1520,16 @@ impl SharkordApp {
                                     .desired_width(f32::INFINITY)
                                     .hint_text("fx https://chat.eksempel.dk"),
                             );
+                            if sharkord_core::url::is_insecure_remote(&self.base_url) {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Advarsel: Forbindelsen er ikke krypteret (http). Brug https, så adgangskode og nøgle ikke sendes i klartekst.",
+                                    )
+                                    .color(egui::Color32::from_rgb(230, 160, 60))
+                                    .size(11.5),
+                                );
+                            }
                             ui.add_space(10.0);
                             field_label(ui, "Brugernavn");
                             ui.add(
@@ -1932,16 +2064,8 @@ impl SharkordApp {
                             );
                             return;
                         };
-                        let messages = results
-                            .get("messages")
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
-                        let files = results
-                            .get("files")
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
+                        let messages = &results.messages;
+                        let files = &results.files;
                         if messages.is_empty() && files.is_empty() {
                             ui.label(
                                 egui::RichText::new("Ingen resultater.").color(MUTED),
@@ -1955,38 +2079,26 @@ impl SharkordApp {
                                     .strong(),
                             );
                         }
-                        for m in &messages {
-                            let channel_id =
-                                m.get("channelId").and_then(Value::as_i64).unwrap_or(0);
-                            let channel_name = m
-                                .get("channelName")
-                                .and_then(Value::as_str)
-                                .unwrap_or("kanal");
+                        for m in messages {
                             let author = m
-                                .get("userId")
-                                .and_then(Value::as_i64)
-                                .and_then(|id| users.get(&id).cloned())
-                                .unwrap_or_else(|| "Ukendt".to_string());
-                            let content = m
-                                .get("plainContent")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
+                                .user_id
+                                .and_then(|id| users.get(&id))
+                                .map(String::as_str)
+                                .unwrap_or("Ukendt");
                             let time = m
-                                .get("createdAt")
-                                .and_then(Value::as_i64)
+                                .created_at
                                 .and_then(|ms| Local.timestamp_millis_opt(ms).single())
                                 .map(|t| t.format("%d-%m-%Y %H:%M").to_string())
                                 .unwrap_or_default();
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
-                                    egui::RichText::new(format!("#{channel_name}"))
+                                    egui::RichText::new(format!("#{}", m.channel_name))
                                         .color(BLURPLE)
                                         .strong()
                                         .size(12.5),
                                 );
                                 ui.label(
-                                    egui::RichText::new(&author)
+                                    egui::RichText::new(author)
                                         .color(TEXT)
                                         .strong()
                                         .size(12.5),
@@ -1996,14 +2108,12 @@ impl SharkordApp {
                                 );
                             });
                             ui.label(
-                                egui::RichText::new(truncate_chars(&content, 180))
+                                egui::RichText::new(truncate_chars(&m.plain_content, 180))
                                     .color(TEXT_SOFT)
                                     .size(13.0),
                             );
                             if ui.small_button("Gå til besked").clicked() {
-                                let message_id = m.get("id").and_then(Value::as_i64);
-                                let parent_id = m.get("parentMessageId").and_then(Value::as_i64);
-                                jump = Some((channel_id, message_id, parent_id));
+                                jump = Some((m.channel_id, m.id, m.parent_id));
                             }
                             ui.separator();
                         }
@@ -2015,50 +2125,33 @@ impl SharkordApp {
                                     .strong(),
                             );
                         }
-                        for f in &files {
-                            let channel_id =
-                                f.get("channelId").and_then(Value::as_i64).unwrap_or(0);
-                            let channel_name = f
-                                .get("channelName")
-                                .and_then(Value::as_str)
-                                .unwrap_or("kanal");
-                            let file = f.get("file");
-                            let name = file
-                                .and_then(|v| v.get("originalName").or_else(|| v.get("name")))
-                                .and_then(Value::as_str)
-                                .unwrap_or("fil");
-                            let snippet = f
-                                .get("messageContent")
-                                .and_then(Value::as_str)
-                                .map(sharkord_core::html::html_to_text)
-                                .unwrap_or_default();
+                        for f in files {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
-                                    egui::RichText::new(format!("#{channel_name}"))
+                                    egui::RichText::new(format!("#{}", f.channel_name))
                                         .color(BLURPLE)
                                         .strong()
                                         .size(12.5),
                                 );
                                 ui.label(
-                                    egui::RichText::new(format!("📎 {name}"))
+                                    egui::RichText::new(format!("📎 {}", f.name))
                                         .color(TEXT)
                                         .size(12.5),
                                 );
                             });
-                            if !snippet.is_empty() {
+                            if !f.snippet.is_empty() {
                                 ui.label(
-                                    egui::RichText::new(truncate_chars(&snippet, 140))
+                                    egui::RichText::new(truncate_chars(&f.snippet, 140))
                                         .color(MUTED)
                                         .size(12.0),
                                 );
                             }
                             if ui.small_button("Gå til fil").clicked() {
-                                let message_id = f.get("messageId").and_then(Value::as_i64);
-                                jump = Some((channel_id, message_id, None));
+                                jump = Some((f.channel_id, f.message_id, None));
                             }
                             ui.separator();
                         }
-                        if results.get("truncated").and_then(Value::as_bool) == Some(true) {
+                        if results.truncated {
                             ui.label(
                                 egui::RichText::new(
                                     "Resultatet er afkortet – skriv en mere præcis søgning.",
@@ -5755,6 +5848,8 @@ fn render_share_picker(
     cmd_tx: &tokio::sync::mpsc::UnboundedSender<UiCommand>,
 ) -> Option<Prefs> {
     if !state.share_picker_open {
+        // Release decoded preview frames once the dialog is closed.
+        state.share_previews.clear();
         return None;
     }
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -5780,13 +5875,16 @@ fn render_share_picker(
     let mut tab = state.share_tab;
     let mut prefs_changed = false;
 
+    // Fit small screens instead of using a size larger than the display.
+    let dialog_w = 780.0_f32.min((ctx.screen_rect().width() - 40.0).max(360.0));
+    let dialog_h = 660.0_f32.min((ctx.screen_rect().height() - 40.0).max(300.0));
     egui::Window::new("share_picker")
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
         .pivot(egui::Align2::CENTER_CENTER)
         .default_pos(ctx.screen_rect().center())
-        .fixed_size([780.0, 660.0])
+        .fixed_size([dialog_w, dialog_h])
         .frame(
             egui::Frame::none()
                 .fill(SIDEBAR)
@@ -8367,29 +8465,38 @@ fn render_message_content(
     });
 }
 
+/// Delay before the next automatic reconnect attempt: 1, 2, 4, 8, 16, 30, 30...
+/// seconds plus up to 20 % jitter (`jitter` in 0.0..=1.0), so many clients do
+/// not reconnect at the same moment.
+fn reconnect_delay(attempts: u8, jitter: f64) -> Duration {
+    let base_ms: u64 = match attempts {
+        0 => 1_000,
+        1 => 2_000,
+        2 => 4_000,
+        3 => 8_000,
+        4 => 16_000,
+        _ => 30_000,
+    };
+    let jitter = jitter.clamp(0.0, 1.0);
+    Duration::from_millis(base_ms + (base_ms as f64 * 0.2 * jitter) as u64)
+}
+
+fn next_reconnect_delay(attempts: u8) -> Duration {
+    let jitter = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.subsec_nanos() % 10_000) as f64 / 10_000.0)
+        .unwrap_or(0.5);
+    reconnect_delay(attempts, jitter)
+}
+
 impl eframe::App for SharkordApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Take the newest video frame per stream. The engine overwrites older
         // frames in this map, so a slow UI never builds up a frame queue.
-        let ready: Vec<(String, crate::voice_engine::SharedFrame)> = {
-            let mut guard = self
-                .pending_frames
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard.drain().collect()
-        };
+        let ready = crate::voice_engine::take_frames(&self.pending_frames);
         if let Some(state) = self.state.as_mut() {
             for (key, f) in ready {
-                state.voice_frames.insert(
-                    key,
-                    VoiceFrame {
-                        width: f.width,
-                        height: f.height,
-                        rgba: f.rgba,
-                        texture: None,
-                        dirty: true,
-                    },
-                );
+                set_voice_frame(&mut state.voice_frames, key, f.width, f.height, f.rgba);
             }
         }
         while let Ok(ev) = self.ev_rx.try_recv() {
@@ -8535,8 +8642,10 @@ impl eframe::App for SharkordApp {
             });
         }
 
-        // Wake up often so events from the network thread show up quickly.
-        ctx.request_repaint_after(Duration::from_millis(80));
+        // The worker and the voice threads ask for a repaint as soon as an
+        // event or video frame arrives. This slow timer only covers local
+        // timers such as the reconnect countdown and the controls auto-hide.
+        ctx.request_repaint_after(Duration::from_millis(500));
     }
 }
 
@@ -8582,3 +8691,88 @@ mod link_tests {
     }
 }
 
+#[cfg(test)]
+mod reconnect_tests {
+    use super::reconnect_delay;
+    use std::time::Duration;
+
+    #[test]
+    fn reconnect_backoff_grows_and_is_capped() {
+        assert_eq!(reconnect_delay(0, 0.0), Duration::from_millis(1_000));
+        assert_eq!(reconnect_delay(1, 0.0), Duration::from_millis(2_000));
+        assert_eq!(reconnect_delay(2, 0.0), Duration::from_millis(4_000));
+        assert_eq!(reconnect_delay(3, 0.0), Duration::from_millis(8_000));
+        assert_eq!(reconnect_delay(4, 0.0), Duration::from_millis(16_000));
+        assert_eq!(reconnect_delay(5, 0.0), Duration::from_millis(30_000));
+        assert_eq!(reconnect_delay(50, 0.0), Duration::from_millis(30_000));
+        for attempts in 0..8u8 {
+            let low = reconnect_delay(attempts, 0.0);
+            let high = reconnect_delay(attempts, 1.0);
+            assert!(high >= low);
+            assert!(high <= low + low / 5 + Duration::from_millis(1));
+        }
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::parse_search_results;
+    use serde_json::json;
+
+    #[test]
+    fn search_results_are_parsed_once() {
+        let value = json!({
+            "messages": [{
+                "id": 12,
+                "channelId": 3,
+                "channelName": "generelt",
+                "userId": 7,
+                "plainContent": "hej verden",
+                "createdAt": 1700,
+                "parentMessageId": 4
+            }, { "id": 13 }],
+            "files": [{
+                "channelId": 3,
+                "channelName": "generelt",
+                "messageId": 12,
+                "messageContent": "<p>fil her</p>",
+                "file": { "originalName": "billede.png" }
+            }],
+            "truncated": true
+        });
+        let r = parse_search_results(&value);
+        assert_eq!(r.messages.len(), 2);
+        assert_eq!(r.messages[0].id, Some(12));
+        assert_eq!(r.messages[0].channel_id, 3);
+        assert_eq!(r.messages[0].channel_name, "generelt");
+        assert_eq!(r.messages[0].user_id, Some(7));
+        assert_eq!(r.messages[0].plain_content, "hej verden");
+        assert_eq!(r.messages[0].created_at, Some(1700));
+        assert_eq!(r.messages[0].parent_id, Some(4));
+        assert_eq!(r.messages[1].channel_name, "kanal");
+        assert_eq!(r.files.len(), 1);
+        assert_eq!(r.files[0].name, "billede.png");
+        assert_eq!(r.files[0].snippet, "fil her");
+        assert_eq!(r.files[0].message_id, Some(12));
+        assert!(r.truncated);
+        assert!(!parse_search_results(&json!({})).truncated);
+    }
+}
+
+#[cfg(test)]
+mod connect_error_tests {
+    use super::friendly_connect_error;
+
+    #[test]
+    fn timeout_has_a_clear_danish_message() {
+        let text = friendly_connect_error("forbindelsen til serveren timede ud");
+        assert!(text.contains("svarede ikke i tide"), "unexpected: {text}");
+    }
+
+    #[test]
+    fn auth_message_does_not_come_from_a_bare_status_number() {
+        let text = friendly_connect_error("channel 403 not found");
+        assert!(!text.contains("adgang"), "unexpected: {text}");
+        assert!(friendly_connect_error("HTTP 403 Forbidden").contains("ikke adgang"));
+    }
+}

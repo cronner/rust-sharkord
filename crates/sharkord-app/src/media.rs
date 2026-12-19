@@ -748,11 +748,17 @@ impl PlayerEntry {
                     [frame.width as usize, frame.height as usize],
                     &frame.rgba,
                 );
-                self.texture = Some(ctx.load_texture(
-                    format!("vid:{key}:{}", frame.pts_ms),
-                    image,
-                    egui::TextureOptions::LINEAR,
-                ));
+                if let Some(tex) = self.texture.as_mut() {
+                    // Reuse the GPU texture instead of allocating a new one for
+                    // every displayed video frame.
+                    tex.set(image, egui::TextureOptions::LINEAR);
+                } else {
+                    self.texture = Some(ctx.load_texture(
+                        format!("vid:{key}"),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
                 self.texture_pts = frame.pts_ms;
                 self.position_ms = frame.pts_ms;
                 if first_frame {

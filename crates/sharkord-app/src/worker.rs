@@ -234,11 +234,35 @@ pub enum UiEvent {
     },
 }
 
+/// Sends UI events to the app and wakes egui so the event is handled right
+/// away instead of waiting for a repaint timer.
+#[derive(Clone)]
+pub struct UiSender {
+    tx: Sender<UiEvent>,
+    ctx: Option<eframe::egui::Context>,
+}
+
+impl UiSender {
+    fn new(tx: Sender<UiEvent>, ctx: Option<eframe::egui::Context>) -> Self {
+        UiSender { tx, ctx }
+    }
+
+    pub fn send(&self, ev: UiEvent) -> Result<(), std::sync::mpsc::SendError<UiEvent>> {
+        let res = self.tx.send(ev);
+        if let Some(ctx) = &self.ctx {
+            ctx.request_repaint();
+        }
+        res
+    }
+}
+
 pub fn spawn_worker(
     mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
     ev_tx: Sender<UiEvent>,
     frames: crate::voice_engine::SharedFrames,
+    ctx: eframe::egui::Context,
 ) {
+    let ev_tx = UiSender::new(ev_tx, Some(ctx));
     std::thread::Builder::new()
         .name("sharkord-core".to_string())
         .spawn(move || {
@@ -267,7 +291,7 @@ type ActiveSession = (
 );
 
 async fn do_connect(
-    ev: &Sender<UiEvent>,
+    ev: &UiSender,
     base_url: String,
     identity: String,
     password: String,
@@ -348,12 +372,19 @@ pub(crate) fn is_auth_error(text: &str) -> bool {
     {
         return true;
     }
-    // Match HTTP status codes as whole numbers so ports and sizes do not
-    // trigger a logout. "ugyldigt svar fra serveren" (malformed response) must
-    // not be treated as an authentication failure.
-    lower
-        .split(|c: char| !c.is_ascii_digit())
-        .any(|tok| tok == "401" || tok == "403")
+    // Only count status codes when the text really describes an HTTP status.
+    // A bare number such as "channel 403 not found" must not log the user out.
+    const STATUS_HINTS: [&str; 8] = [
+        "http 401",
+        "http 403",
+        "status 401",
+        "status 403",
+        "401 unauthorized",
+        "403 forbidden",
+        "(401)",
+        "(403)",
+    ];
+    STATUS_HINTS.iter().any(|hint| lower.contains(hint))
 }
 
 async fn next_session_event(
@@ -392,7 +423,7 @@ async fn wait_closed(closed: &mut Option<watch::Receiver<Option<String>>>) {
 }
 
 async fn admin_mutate(
-    ev: &Sender<UiEvent>,
+    ev: &UiSender,
     session: Option<&Session>,
     path: &str,
     input: Value,
@@ -414,7 +445,7 @@ async fn admin_mutate(
 
 async fn worker_main(
     cmd_rx: &mut mpsc::UnboundedReceiver<UiCommand>,
-    ev_tx: &Sender<UiEvent>,
+    ev_tx: &UiSender,
     frames: crate::voice_engine::SharedFrames,
 ) {
     let mut session: Option<Session> = None;
@@ -427,6 +458,21 @@ async fn worker_main(
     let mut webcam_enabled = false;
     let mut mic_muted = false;
     let mut sound_muted = false;
+    // One task serializes voice.updateState mutations and drops stale snapshots,
+    // so rapid toggles cannot reach the server out of order or block the loop.
+    let (voice_state_tx, mut voice_state_rx) = mpsc::unbounded_channel::<(
+        std::sync::Arc<sharkord_native::trpc::TrpcClient>,
+        Value,
+    )>();
+    tokio::spawn(async move {
+        while let Some((trpc, input)) = voice_state_rx.recv().await {
+            let mut latest = (trpc, input);
+            while let Ok(next) = voice_state_rx.try_recv() {
+                latest = next;
+            }
+            let _ = latest.0.mutate("voice.updateState", Some(latest.1)).await;
+        }
+    });
     // When this client joins while the same user is already in voice on another
     // client, the server first broadcasts an own-user leave for the old session
     // and then the new join. Ignore that transient leave right after our join.
@@ -1134,18 +1180,17 @@ async fn worker_main(
                         sharing_screen = *new_screen;
                         webcam_enabled = *new_cam;
                         if let Some(s) = session.as_ref() {
-                            let _ = s
-                                .trpc()
-                                .mutate(
-                                    "voice.updateState",
-                                    Some(json!({
-                                        "micMuted": mic_muted,
-                                        "soundMuted": sound_muted,
-                                        "webcamEnabled": webcam_enabled,
-                                        "sharingScreen": sharing_screen,
-                                    })),
-                                )
-                                .await;
+                            // Hand the complete snapshot to the serializer task so
+                            // engine events keep flowing while the RPC is in flight.
+                            let _ = voice_state_tx.send((
+                                s.trpc().clone(),
+                                json!({
+                                    "micMuted": mic_muted,
+                                    "soundMuted": sound_muted,
+                                    "webcamEnabled": webcam_enabled,
+                                    "sharingScreen": sharing_screen,
+                                }),
+                            ));
                         }
                     }
                     let _ = ev_tx.send(UiEvent::VoiceEngine(ev));
@@ -1174,5 +1219,13 @@ mod tests {
         assert!(!is_auth_error("HTTP 500 Internal Server Error"));
         assert!(!is_auth_error("timeout after 10s"));
         assert!(!is_auth_error("kunne ikke forbinde til port 4010"));
+        // A number in another context must not delete the saved login.
+        assert!(!is_auth_error("channel 403 not found"));
+        assert!(!is_auth_error("message 401 is pinned"));
+        assert!(!is_auth_error("filen er 1401 bytes"));
+        assert!(is_auth_error("HTTP 403 Forbidden"));
+        assert!(is_auth_error("status 401 fra serveren"));
+        assert!(is_auth_error("UNAUTHORIZED: login required"));
+        assert!(is_auth_error("FORBIDDEN"));
     }
 }

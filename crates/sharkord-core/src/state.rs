@@ -343,6 +343,9 @@ pub struct ClientState {
     pub own_password_set: bool,
     pub direct_messages: Vec<DirectMessage>,
     pub unread: HashMap<i64, i64>,
+    /// Highest message id already counted as unread per channel, so a message
+    /// delivered twice after a reconnect is not counted twice.
+    pub unread_last_id: HashMap<i64, i64>,
     pub selected_channel: Option<i64>,
     pub messages: Vec<Message>,
     pub messages_loading: bool,
@@ -532,11 +535,24 @@ impl ClientState {
 
     pub fn upsert_message(&mut self, message: Message) {
         if let Some(existing) = self.messages.iter_mut().find(|m| m.id == message.id) {
+            let key_changed = existing.created_at != message.created_at;
             *existing = message;
-        } else {
-            self.messages.push(message);
+            if key_changed {
+                self.messages.sort_by_key(|m| (m.created_at, m.id));
+            }
+            return;
         }
-        self.messages.sort_by_key(|m| (m.created_at, m.id));
+        // Messages normally arrive in order; only sort when the new one is not
+        // at the end, so a busy channel does not re-sort the whole list per message.
+        let key = (message.created_at, message.id);
+        let at_end = self
+            .messages
+            .last()
+            .map_or(true, |m| (m.created_at, m.id) <= key);
+        self.messages.push(message);
+        if !at_end {
+            self.messages.sort_by_key(|m| (m.created_at, m.id));
+        }
     }
 
     fn upsert_channel(&mut self, channel: Channel) {
@@ -645,11 +661,17 @@ impl ClientState {
                     }
                     return;
                 }
-                if self.selected_channel == Some(message.channel_id) {
-                    self.unread.insert(message.channel_id, 0);
+                let channel_id = message.channel_id;
+                let last_id = self.unread_last_id.entry(channel_id).or_insert(0);
+                let duplicate = message.id > 0 && message.id <= *last_id;
+                if message.id > *last_id {
+                    *last_id = message.id;
+                }
+                if self.selected_channel == Some(channel_id) {
+                    self.unread.insert(channel_id, 0);
                     self.upsert_message(message);
-                } else {
-                    *self.unread.entry(message.channel_id).or_insert(0) += 1;
+                } else if !duplicate {
+                    *self.unread.entry(channel_id).or_insert(0) += 1;
                 }
             }
             SessionEvent::MessageUpdated(message) => {
@@ -739,6 +761,7 @@ impl ClientState {
                     self.upsert_dm(dm);
                 }
             }
+            // Followed-thread updates are UI-level and handled by the front.
             SessionEvent::ThreadFollowUpdated { .. } => {}
             SessionEvent::ServerSettingsUpdated(settings) => {
                 if let Some(name) = settings.get("name").and_then(Value::as_str) {
@@ -892,6 +915,13 @@ mod tests {
         state.apply(SessionEvent::NewMessage(message(7, 2)));
         assert_eq!(state.messages.len(), 3);
         assert_eq!(state.unread.get(&2), Some(&1));
+        // The same message delivered again after a reconnect must not count twice.
+        state.apply(SessionEvent::NewMessage(message(7, 2)));
+        assert_eq!(state.unread.get(&2), Some(&1));
+        // Out-of-order messages still sort correctly and older ids are ignored.
+        state.apply(SessionEvent::NewMessage(message(9, 2)));
+        state.apply(SessionEvent::NewMessage(message(6, 2)));
+        assert_eq!(state.unread.get(&2), Some(&2));
 
         state.apply(SessionEvent::MessageDeleted {
             message_id: 6,
@@ -899,6 +929,16 @@ mod tests {
             parent_message_id: None,
         });
         assert_eq!(state.messages.len(), 2);
+
+        // Out-of-order updates in the open channel still sort by time and id.
+        state.select_channel(2);
+        state.set_messages(2, vec![message(10, 2), message(7, 2)]);
+        // Older than the last message in the list, so the list must be re-sorted.
+        state.apply(SessionEvent::NewMessage(message(9, 2)));
+        assert_eq!(
+            state.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![7, 9, 10]
+        );
     }
 
     #[test]

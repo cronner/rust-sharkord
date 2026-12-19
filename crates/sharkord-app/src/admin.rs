@@ -5440,15 +5440,67 @@ fn hint(ui: &mut egui::Ui, text: &str) {
     );
 }
 
+/// Only plain web links are handed to the browser. Whitespace, control
+/// characters and quotes could change how Windows parses the URL.
+pub(crate) fn is_safe_external_url(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest.chars().all(|c| {
+            !c.is_control() && !c.is_whitespace() && !matches!(c, '"' | '\'' | '\\' | '<' | '>' | '`')
+        })
+}
+
 pub(crate) fn open_url(url: &str) {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
+    if !is_safe_external_url(url) {
         return;
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", url])
-            .spawn();
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide = |s: &str| -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        };
+        let verb = wide("open");
+        let target = wide(url);
+        unsafe {
+            let _ = ShellExecuteW(
+                HWND(std::ptr::null_mut()),
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(target.as_ptr()),
+                PCWSTR(std::ptr::null()),
+                PCWSTR(std::ptr::null()),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = url;
+    }
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::is_safe_external_url;
+
+    #[test]
+    fn only_plain_web_links_are_opened() {
+        assert!(is_safe_external_url("https://example.com/a?b=1&c=2#x"));
+        assert!(is_safe_external_url("http://localhost:4991/docs"));
+        assert!(!is_safe_external_url("javascript:alert(1)"));
+        assert!(!is_safe_external_url("ftp://example.com/file"));
+        assert!(!is_safe_external_url("https://example.com/a b"));
+        assert!(!is_safe_external_url("https://example.com/\" --arg"));
+        assert!(!is_safe_external_url("https://example.com/\nnext"));
+        assert!(!is_safe_external_url("https://"));
     }
 }
 

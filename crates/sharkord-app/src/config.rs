@@ -298,23 +298,30 @@ pub fn load() -> StoredConfig {
     cfg
 }
 
+/// Prepare the token fields for disk. The token is only kept when it could be
+/// protected; if protection fails it is dropped instead of written in clear text.
+fn seal_token(out: &mut StoredConfig, token: Option<&str>, protected: Option<String>) {
+    match token.filter(|t| !t.is_empty()) {
+        Some(_) => {
+            out.token = None;
+            out.token_protected = protected;
+        }
+        None => {
+            out.token = None;
+            out.token_protected = None;
+        }
+    }
+}
+
 pub fn save(config: &StoredConfig) {
     let path = config_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let mut out = config.clone();
-    match config.token.as_deref().filter(|t| !t.is_empty()) {
-        Some(token) => {
-            if let Some(protected) = protect_token(token) {
-                out.token_protected = Some(protected);
-                out.token = None;
-            }
-        }
-        None => {
-            out.token_protected = None;
-        }
-    }
+    let token = config.token.as_deref().filter(|t| !t.is_empty());
+    let protected = token.and_then(protect_token);
+    seal_token(&mut out, token, protected);
     let Ok(text) = serde_json::to_string_pretty(&out) else {
         return;
     };
@@ -368,6 +375,34 @@ mod compat_tests {
         let cfg: StoredConfig =
             serde_json::from_str(r#"{"base_url": "https://chat.example"}"#).expect("minimal config loads");
         assert_eq!(cfg.prefs, Prefs::default());
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+
+    #[test]
+    fn token_is_never_written_unprotected() {
+        let mut out = StoredConfig {
+            token: Some("secret".to_string()),
+            token_protected: Some("old".to_string()),
+            ..Default::default()
+        };
+        // Protection failed: the clear-text token must be dropped.
+        seal_token(&mut out, Some("secret"), None);
+        assert_eq!(out.token, None);
+        assert_eq!(out.token_protected, None);
+
+        // Protection worked: only the protected value is kept.
+        seal_token(&mut out, Some("secret"), Some("aabb".to_string()));
+        assert_eq!(out.token, None);
+        assert_eq!(out.token_protected.as_deref(), Some("aabb"));
+
+        // No token: both fields are cleared.
+        seal_token(&mut out, None, None);
+        assert_eq!(out.token, None);
+        assert_eq!(out.token_protected, None);
     }
 }
 

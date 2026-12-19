@@ -8,6 +8,8 @@ pub enum NetError {
     Http(String),
     #[error("login failed: {0}")]
     Login(String),
+    #[error("forbindelsen til serveren timede ud")]
+    ConnectTimeout,
     #[error(transparent)]
     Trpc(#[from] TrpcError),
     #[error(transparent)]

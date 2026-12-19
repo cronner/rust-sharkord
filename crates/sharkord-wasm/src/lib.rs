@@ -548,7 +548,8 @@ mod tests {
         assert_eq!(r["view"]["selected_channel"], 5);
         assert_eq!(r["view"]["unread"]["6"], 3);
         let sends = r["send"].as_array().unwrap();
-        assert_eq!(sends.len(), 21);
+        // One subscription frame per kind plus the messages.get query.
+        assert_eq!(sends.len(), SubscriptionKind::ALL.len() + 1);
         let msgs_frame = sends
             .iter()
             .filter_map(|f| f.as_str())

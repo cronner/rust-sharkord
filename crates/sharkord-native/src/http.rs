@@ -26,11 +26,29 @@ pub struct ServerInfo {
     pub oidc_disable_local_login: bool,
 }
 
-fn client() -> Result<reqwest::Client, NetError> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
+/// One shared client per timeout class so connection pooling and TLS sessions
+/// are reused across image loads and API calls.
+fn shared_client(
+    slot: &'static std::sync::OnceLock<reqwest::Client>,
+    timeout: Duration,
+) -> Result<reqwest::Client, NetError> {
+    if let Some(client) = slot.get() {
+        return Ok(client.clone());
+    }
+    let built = reqwest::Client::builder()
+        .timeout(timeout)
         .build()
-        .map_err(|e| NetError::Http(e.to_string()))
+        .map_err(|e| NetError::Http(e.to_string()))?;
+    Ok(slot.get_or_init(|| built).clone())
+}
+
+static API_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+static DOWNLOAD_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+static FETCH_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+static UPLOAD_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+
+fn client() -> Result<reqwest::Client, NetError> {
+    shared_client(&API_CLIENT, Duration::from_secs(15))
 }
 
 pub async fn fetch_info(base: &str) -> Result<ServerInfo, NetError> {
@@ -86,16 +104,17 @@ const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 /// that is moved into place only when the download completes.
 pub async fn download_to(url: &str, dest: &std::path::Path) -> Result<(), NetError> {
     use std::io::Write as _;
-    let mut res = reqwest::Client::builder()
-        .timeout(Duration::from_secs(600))
-        .build()
-        .map_err(|e| NetError::Http(e.to_string()))?
+    let mut res = shared_client(&DOWNLOAD_CLIENT, Duration::from_secs(600))?
         .get(url)
         .send()
         .await
-        .map_err(|e| NetError::Http(e.to_string()))?;
+        .map_err(|e| NetError::Http(e.without_url().to_string()))?;
     if !res.status().is_success() {
-        return Err(NetError::Http(format!("GET {url}: HTTP {}", res.status())));
+        return Err(NetError::Http(format!(
+            "GET {}: HTTP {}",
+            redact_url(url),
+            res.status()
+        )));
     }
     if res.content_length().is_some_and(|n| n > MAX_DOWNLOAD_BYTES) {
         return Err(NetError::Http("filen er for stor".to_string()));
@@ -135,7 +154,7 @@ pub async fn download_to(url: &str, dest: &std::path::Path) -> Result<(), NetErr
             Err(e) => {
                 drop(file);
                 let _ = std::fs::remove_file(&tmp);
-                return Err(NetError::Http(e.to_string()));
+                return Err(NetError::Http(e.without_url().to_string()));
             }
         }
     }
@@ -161,6 +180,35 @@ fn encode_file_name(name: &str) -> String {
         }
     }
     out
+}
+
+/// Upper limit for files uploaded to the server (avatar, banner, emoji, plugin).
+const MAX_UPLOAD_BYTES: u64 = 128 * 1024 * 1024;
+
+fn ensure_upload_size(len: u64) -> Result<(), NetError> {
+    if len > MAX_UPLOAD_BYTES {
+        return Err(NetError::Http(format!(
+            "filen er for stor (maks. {} MB)",
+            MAX_UPLOAD_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
+/// Read an upload file into memory, refusing files above the size limit so a
+/// very large file cannot exhaust memory.
+fn read_upload_file(path: &std::path::Path) -> Result<Vec<u8>, NetError> {
+    let read_err =
+        |e: std::io::Error| NetError::Http(format!("kunne ikke læse {}: {e}", path.display()));
+    let meta = std::fs::metadata(path).map_err(read_err)?;
+    ensure_upload_size(meta.len())?;
+    std::fs::read(path).map_err(read_err)
+}
+
+/// Strip the query string and fragment (which can carry an access token) from
+/// a URL before it is shown in an error message.
+fn redact_url(url: &str) -> &str {
+    url.split(|c| c == '?' || c == '#').next().unwrap_or(url)
 }
 
 fn mime_for(name: &str) -> &'static str {
@@ -190,19 +238,13 @@ pub async fn upload_file(
     purpose: &str,
 ) -> Result<Value, NetError> {
     let base = normalize_base_url(base);
-    let bytes = std::fs::read(path).map_err(|e| NetError::Http(format!(
-        "kunne ikke læse {}: {e}",
-        path.display()
-    )))?;
+    let bytes = read_upload_file(path)?;
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| NetError::Http("ugyldigt filnavn".to_string()))?
         .to_string();
-    let res = reqwest::Client::builder()
-        .timeout(Duration::from_secs(300))
-        .build()
-        .map_err(|e| NetError::Http(e.to_string()))?
+    let res = shared_client(&UPLOAD_CLIENT, Duration::from_secs(300))?
         .post(format!("{base}/upload"))
         .header("Content-Type", "application/octet-stream")
         .header("x-file-type", mime_for(&name))
@@ -232,16 +274,17 @@ pub async fn upload_file(
 /// Fetch raw bytes from an absolute URL (images, marketplace registry, ...).
 /// Stops reading as soon as the response passes the size limit.
 pub async fn fetch_bytes(url: &str) -> Result<Vec<u8>, NetError> {
-    let mut res = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| NetError::Http(e.to_string()))?
+    let mut res = shared_client(&FETCH_CLIENT, Duration::from_secs(30))?
         .get(url)
         .send()
         .await
-        .map_err(|e| NetError::Http(e.to_string()))?;
+        .map_err(|e| NetError::Http(e.without_url().to_string()))?;
     if !res.status().is_success() {
-        return Err(NetError::Http(format!("GET {url}: HTTP {}", res.status())));
+        return Err(NetError::Http(format!(
+            "GET {}: HTTP {}",
+            redact_url(url),
+            res.status()
+        )));
     }
     if res
         .content_length()
@@ -259,7 +302,7 @@ pub async fn fetch_bytes(url: &str) -> Result<Vec<u8>, NetError> {
                 bytes.extend_from_slice(&chunk);
             }
             Ok(None) => break,
-            Err(e) => return Err(NetError::Http(e.to_string())),
+            Err(e) => return Err(NetError::Http(e.without_url().to_string())),
         }
     }
     Ok(bytes)
@@ -304,13 +347,8 @@ pub async fn upload_plugin(
     path: &std::path::Path,
 ) -> Result<Value, NetError> {
     let base = normalize_base_url(base);
-    let bytes = std::fs::read(path).map_err(|e| {
-        NetError::Http(format!("kunne ikke læse {}: {e}", path.display()))
-    })?;
-    let res = reqwest::Client::builder()
-        .timeout(Duration::from_secs(300))
-        .build()
-        .map_err(|e| NetError::Http(e.to_string()))?
+    let bytes = read_upload_file(path)?;
+    let res = shared_client(&UPLOAD_CLIENT, Duration::from_secs(300))?
         .post(format!("{base}/plugin-upload"))
         .header("Content-Type", "application/octet-stream")
         .header("x-token", token)
@@ -331,4 +369,33 @@ pub async fn upload_plugin(
         return Err(NetError::Http(format!("plugin-upload: HTTP {status}: {detail}")));
     }
     serde_json::from_str(&text).map_err(|e| NetError::Http(format!("plugin-upload svar: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_urls_drop_tokens() {
+        assert_eq!(
+            redact_url("https://x.example/public/a.png?accessToken=secret&expires=1"),
+            "https://x.example/public/a.png"
+        );
+        assert_eq!(
+            redact_url("https://x.example/public/a.png#frag"),
+            "https://x.example/public/a.png"
+        );
+        assert_eq!(
+            redact_url("https://x.example/public/a.png"),
+            "https://x.example/public/a.png"
+        );
+    }
+
+    #[test]
+    fn upload_size_limit_is_enforced() {
+        assert!(ensure_upload_size(0).is_ok());
+        assert!(ensure_upload_size(MAX_UPLOAD_BYTES).is_ok());
+        let err = ensure_upload_size(MAX_UPLOAD_BYTES + 1).unwrap_err().to_string();
+        assert!(err.contains("for stor"), "unexpected error: {err}");
+    }
 }

@@ -23,8 +23,8 @@ Contains the parts that do not touch the network:
 
 ## sharkord-native
 
-- `http.rs`: login, invite and token handling over HTTP.
-- `trpc.rs` / `session.rs`: WebSocket tRPC session that emits `SessionEvent`s and accepts mutations/queries.
+- `http.rs`: login, invite and token handling over HTTP, with shared `reqwest` clients per timeout class, upload/download limits and URL redaction in errors.
+- `trpc.rs` / `session.rs`: WebSocket tRPC session that emits `SessionEvent`s and accepts mutations/queries. Keep-alive ping, idle/write timeouts and a shutdown signal close the socket and all tasks together; `Session::connect` has an overall timeout.
 - `examples/`: small probes (`smoke`, `parity`, `voice_probe`) used during development.
 
 ## sharkord-app
@@ -33,7 +33,7 @@ The desktop client is a single binary with an egui front end and worker threads.
 
 ### UI and state
 
-- `app.rs` holds `SharkordApp`, all views (chat, voice, members, media viewer, settings entry points) and UI layout tests.
+- `app.rs` holds `SharkordApp`, all views (chat, voice, members, media viewer, settings entry points), search-result parsing and reconnect backoff. Headless layout tests live in `admin.rs` and `user_settings.rs`.
 - `worker.rs` owns the engine connection and processes `UiCommand`s (send message, join voice, toggle screen share, toggle camera, ...).
 - `config.rs` stores `StoredConfig` and `Prefs` in `%APPDATA%\sharkord-rust\config.json`. Unknown `screen_codec` values are normalized to `h264` on load.
 
@@ -44,10 +44,10 @@ The desktop client is a single binary with an egui front end and worker threads.
 - `build_rtc` registers Opus, H.264 baseline and AV1 codecs.
 - `rtp_capabilities` advertises the client's codecs to the server during transport setup.
 - `EngineCommand::StartScreenShare` carries `ScreenQuality`, `CaptureTarget` and `VideoCodec`.
-- `capture_thread` grabs frames, feeds the encoder and sends `MediaMsg::VideoTx` to the media loop.
-- `media_thread` packetizes H.264 (`packetize_h264`, Annex-B) or AV1 (`packetize_av1`, OBU RTP format) and writes RTP via str0m's direct API.
-- Remote streams are consumed with `voice.consume`; the negotiated mime type picks `VideoCodec`. Each stream gets its own depacketizer and decoder.
-- `decode_thread` decodes to RGBA and emits `EngineEvent::VideoFrame`.
+- `capture_thread` grabs frames, feeds the encoder and sends `MediaMsg::VideoTx` to the media loop. If DXGI reports access loss, it rebuilds the grabber and resets the encoder.
+- `media_thread` packetizes H.264 (`packetize_h264`, Annex-B) or AV1 (`packetize_av1`, OBU RTP format) and writes RTP via str0m's direct API. Incoming RTCP PLI/FIR (`Event::KeyframeRequest`) sets a force-keyframe flag for the screen or camera thread.
+- Remote streams are consumed with `voice.consume`; the negotiated mime type picks `VideoCodec`. Each stream gets its own depacketizer and decoder. The receiver requests a keyframe when a stream is added and repeats it every 2 s until one arrives.
+- `decode_thread` decodes to RGBA and stores the newest frame per stream in `SharedFrames`; `FrameWake` wakes the UI, which reuses one texture per stream and updates it with `TextureHandle::set`. A failed decoder is retried after 3 s.
 
 Audio uses Opus (`PT_OPUS = 112`). Screen audio comes from `screen_audio.rs` (WASAPI loopback, all system audio or one process).
 
@@ -71,7 +71,8 @@ Audio uses Opus (`PT_OPUS = 112`). Screen audio comes from `screen_audio.rs` (WA
 
 ### Known limitations
 
-- H.265 is not available because the server's media router does not support `video/H265`.
+- H.265 is not available because mediasoup removed it (it could not handle keyframes correctly), so the server's media router does not offer `video/H265`.
+- Incoming RTCP PLI/FIR keyframe requests from viewers set a force-keyframe flag for the screen or camera encoder, so recovery does not wait for the 2-second keyframe timer. This is not yet verified against a live server.
 - AV1 has been verified locally (encode, RTP roundtrip, decode) but not against a live Sharkord server and a second viewer. Newer mediasoup versions may need extra keyframe signaling for AV1.
 - Screen sharing at 4K60 needs a raised bitrate and a hardware encoder for smooth results.
 

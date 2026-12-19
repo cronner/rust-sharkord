@@ -765,7 +765,7 @@ impl UserSettingsPanel {
                 );
             });
         ui.label(
-            egui::RichText::new("Ændringer virker med det samme – også mens du er i en stemmekanal.")
+            egui::RichText::new("Støjfiltret virker med det samme – også mens du er i en stemmekanal. Skift af mikrofon eller højttaler bruger du ved at forlade og genindtræde i kanalen.")
                 .color(MUTED)
                 .size(11.0),
         );

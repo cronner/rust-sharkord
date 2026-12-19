@@ -56,6 +56,8 @@ copy target\wasm32-unknown-unknown\release\sharkord_wasm.wasm web\
 
 Serve the `web` folder with any static web server and open `index.html`.
 
+The web client is a small supplement to the desktop client: it supports login, the channel list, messages, the member list and mark-as-read. It has no voice, video, attachments, uploads, threads, reactions or settings.
+
 ## Tests
 
 ```bash
@@ -72,7 +74,8 @@ Some tests need a screen, camera, audio device or a connected server and skip th
 
 - **H.264** works with every Sharkord client and is the default.
 - **AV1** is supported by the client and allowed by the server's media router, but every viewer must be able to decode AV1. AV1 encoding needs a working AV1 encoder on the sending PC (hardware on AMD/Intel GPUs, or a software encoder if Windows provides one). Live AV1 forwarding has not been verified against a real server yet.
-- **H.265/HEVC** is not supported. The Sharkord server's mediasoup router does not offer `video/H265`, so it rejects such a stream. This cannot be fixed in the client alone.
+- **H.265/HEVC** is not supported. mediasoup has removed H.265 because it could not handle keyframes correctly, so the Sharkord server's router does not offer `video/H265`. This cannot be enabled in the client or by configuration.
+- Viewers can ask for a new keyframe (RTCP PLI/FIR). The client then forces the next encoded frame from the screen or camera encoder to be a keyframe instead of waiting for the next periodic keyframe. This is not yet verified against a live server.
 - 4K screen sharing at 60 fps needs a higher bitrate than the default 4500 kbit/s for good quality; raise "Maks. internetbrug" when needed.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the video pipeline and [AGENT.md](AGENT.md) for notes for coding agents.

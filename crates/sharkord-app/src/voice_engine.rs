@@ -113,9 +113,6 @@ impl Default for ScreenQuality {
     }
 }
 
-const CAMERA_W: u32 = 640;
-const CAMERA_H: u32 = 360;
-const CAMERA_FPS: u32 = 30;
 const CAMERA_BITRATE: u32 = 1_500_000;
 const VIDEO_MTU_PAYLOAD: usize = 1150;
 
@@ -140,10 +137,29 @@ pub struct SharedFrame {
     pub rgba: Arc<Vec<u8>>,
 }
 
-pub type SharedFrames = Arc<Mutex<HashMap<String, SharedFrame>>>;
+/// Called after a frame arrives so the UI can draw right away instead of
+/// waiting for a repaint timer. Keeps this module independent of the UI crate.
+pub type FrameWake = Arc<dyn Fn() + Send + Sync>;
 
-pub fn new_shared_frames() -> SharedFrames {
-    Arc::new(Mutex::new(HashMap::new()))
+/// Newest frame per stream key, shared between the voice threads and the UI.
+pub struct SharedFramesInner {
+    frames: Mutex<HashMap<String, SharedFrame>>,
+    wake: Option<FrameWake>,
+}
+
+pub type SharedFrames = Arc<SharedFramesInner>;
+
+pub fn new_shared_frames(wake: Option<FrameWake>) -> SharedFrames {
+    Arc::new(SharedFramesInner {
+        frames: Mutex::new(HashMap::new()),
+        wake,
+    })
+}
+
+fn wake_ui(frames: &SharedFrames) {
+    if let Some(wake) = &frames.wake {
+        wake();
+    }
 }
 
 pub fn store_frame(
@@ -153,25 +169,66 @@ pub fn store_frame(
     height: u32,
     rgba: Arc<Vec<u8>>,
 ) {
-    let mut guard = frames.lock().unwrap_or_else(|e| e.into_inner());
-    guard.insert(
-        key,
-        SharedFrame {
-            width,
-            height,
-            rgba,
-        },
-    );
+    {
+        let mut guard = frames.frames.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            key,
+            SharedFrame {
+                width,
+                height,
+                rgba,
+            },
+        );
+    }
+    wake_ui(frames);
 }
 
 pub fn remove_frame(frames: &SharedFrames, key: &str) {
-    let mut guard = frames.lock().unwrap_or_else(|e| e.into_inner());
-    guard.remove(key);
+    {
+        let mut guard = frames.frames.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(key);
+    }
+    wake_ui(frames);
 }
 
 pub fn clear_frames(frames: &SharedFrames) {
-    let mut guard = frames.lock().unwrap_or_else(|e| e.into_inner());
-    guard.clear();
+    {
+        let mut guard = frames.frames.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+    }
+    wake_ui(frames);
+}
+
+/// Take the newest frame per stream for drawing in the UI.
+pub fn take_frames(frames: &SharedFrames) -> Vec<(String, SharedFrame)> {
+    let mut guard = frames.frames.lock().unwrap_or_else(|e| e.into_inner());
+    guard.drain().collect()
+}
+
+#[cfg(test)]
+mod shared_frame_tests {
+    use super::*;
+
+    #[test]
+    fn newest_frame_per_stream_is_kept() {
+        let frames = new_shared_frames(None);
+        store_frame(&frames, "audio:1".to_string(), 2, 2, Arc::new(vec![1; 16]));
+        store_frame(&frames, "screen:2".to_string(), 4, 4, Arc::new(vec![2; 64]));
+        store_frame(&frames, "audio:1".to_string(), 2, 2, Arc::new(vec![3; 16]));
+        let mut taken = take_frames(&frames);
+        taken.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(taken.len(), 2);
+        assert_eq!(*taken[0].1.rgba, vec![3; 16]);
+        assert_eq!(taken[1].1.width, 4);
+        // Taking drains the map; removal and clear stay safe on other keys.
+        assert!(take_frames(&frames).is_empty());
+        store_frame(&frames, "k".to_string(), 1, 1, Arc::new(vec![0; 4]));
+        remove_frame(&frames, "k");
+        assert!(take_frames(&frames).is_empty());
+        store_frame(&frames, "k".to_string(), 1, 1, Arc::new(vec![0; 4]));
+        clear_frames(&frames);
+        assert!(take_frames(&frames).is_empty());
+    }
 }
 
 pub enum EngineCommand {
@@ -745,7 +802,6 @@ enum MediaMsg {
     RemoveRx {
         key: String,
     },
-    SetScreen(bool),
     SetSoundMuted(bool),
     SetStreamVolume { stream: String, volume: f32 },
     Stop,
@@ -1375,6 +1431,8 @@ fn media_thread(
     decode_tx: std_mpsc::SyncSender<DecodeMsg>,
     output_device: Option<String>,
     initial_sound_muted: bool,
+    force_screen_key: Arc<AtomicBool>,
+    force_camera_key: Arc<AtomicBool>,
 ) {
     let player: Option<AudioPlayer> = match AudioPlayer::new(output_device) {
         Ok(p) => {
@@ -1399,6 +1457,9 @@ fn media_thread(
     let mut stats_dirty = false;
     let mut last_stats_emit: Option<Instant> = None;
     let mut stop = false;
+    let mut events: Vec<Event> = Vec::new();
+    let mut producer_pump_failed = false;
+    let mut consumer_pump_failed = false;
 
     while !stop {
         if let Some(p) = &player {
@@ -1515,7 +1576,6 @@ fn media_thread(
                             let _ = ev_tx.try_send(EngineEvent::VideoClosed { key });
                         }
                     }
-                    MediaMsg::SetScreen(_active) => {}
                     MediaMsg::SetSoundMuted(muted) => {
                         if let Some(p) = &player {
                             p.set_muted(muted);
@@ -1537,9 +1597,13 @@ fn media_thread(
         }
 
         let now = Instant::now();
-        let mut events = Vec::new();
         if let Err(e) = pump(&mut producer, now, &mut events) {
-            let _ = ev_tx.try_send(EngineEvent::Error(format!("producent-transport: {e}")));
+            if !producer_pump_failed {
+                producer_pump_failed = true;
+                let _ = ev_tx.try_send(EngineEvent::Error(format!("producent-transport: {e}")));
+            }
+        } else {
+            producer_pump_failed = false;
         }
         for ev in events.drain(..) {
             match ev {
@@ -1563,11 +1627,24 @@ fn media_thread(
                     producer_acc.stats.state = "lukket".to_string();
                     producer_acc.stats.dtls = "lukket".to_string();
                 }
+                Event::KeyframeRequest(req) => {
+                    // A viewer asked for a fresh keyframe (RTCP PLI/FIR).
+                    if req.mid == Mid::from(MID_VIDEO) {
+                        force_screen_key.store(true, Ordering::Relaxed);
+                    } else if req.mid == Mid::from(MID_WEBCAM) {
+                        force_camera_key.store(true, Ordering::Relaxed);
+                    }
+                }
                 _ => {}
             }
         }
         if let Err(e) = pump(&mut consumer, now, &mut events) {
-            let _ = ev_tx.try_send(EngineEvent::Error(format!("forbruger-transport: {e}")));
+            if !consumer_pump_failed {
+                consumer_pump_failed = true;
+                let _ = ev_tx.try_send(EngineEvent::Error(format!("forbruger-transport: {e}")));
+            }
+        } else {
+            consumer_pump_failed = false;
         }
         for ev in events.drain(..) {
             match ev {
@@ -1676,12 +1753,16 @@ fn decode_thread(
 ) {
     // One decoder per remote stream (e.g. screen and camera from the same
     // user must not share decoder state).
-    let mut decoders: HashMap<String, Option<H264Decoder>> = HashMap::new();
+    let mut decoders: HashMap<String, H264Decoder> = HashMap::new();
+    // A failed decoder is retried after a short pause instead of being cached
+    // as permanently broken for the rest of the stream.
+    let mut retry_at: HashMap<String, Instant> = HashMap::new();
     let mut err_reported = false;
     while let Ok(msg) = rx.recv() {
         let (key, codec, data, pts) = match msg {
             DecodeMsg::Close { key } => {
                 decoders.remove(&key);
+                retry_at.remove(&key);
                 continue;
             }
             DecodeMsg::Frame {
@@ -1691,19 +1772,29 @@ fn decode_thread(
                 pts,
             } => (key, codec, data, pts),
         };
-        let entry = decoders.entry(key.clone()).or_insert_with(|| {
+        if !decoders.contains_key(&key) {
+            if retry_at.get(&key).is_some_and(|t| Instant::now() < *t) {
+                continue;
+            }
             match H264Decoder::new_with_codec(codec, hardware_acceleration, Some(gpu_name)) {
-                Ok(d) => Some(d),
+                Ok(dec) => {
+                    decoders.insert(key.clone(), dec);
+                    retry_at.remove(&key);
+                }
                 Err(e) => {
-                    let _ = ev_tx.try_send(EngineEvent::Error(format!(
-                        "video-afkoder ({}): {e}",
-                        codec.label()
-                    )));
-                    None
+                    retry_at.insert(key.clone(), Instant::now() + Duration::from_secs(3));
+                    if !err_reported {
+                        err_reported = true;
+                        let _ = ev_tx.try_send(EngineEvent::Error(format!(
+                            "video-afkoder ({}): {e}",
+                            codec.label()
+                        )));
+                    }
+                    continue;
                 }
             }
-        });
-        if let Some(dec) = entry.as_mut() {
+        }
+        if let Some(dec) = decoders.get_mut(&key) {
             match dec.decode(&data, pts) {
                 Ok(decoded) => {
                     err_reported = false;
@@ -1746,6 +1837,7 @@ fn capture_thread(
     codec: VideoCodec,
     hardware_acceleration: bool,
     gpu_name: &str,
+    force_key: Arc<AtomicBool>,
     shared_frames: Option<SharedFrames>,
 ) {
     let (max_w, max_h) = quality.max_size();
@@ -1825,17 +1917,29 @@ fn capture_thread(
                     let _ = ev_tx.try_send(EngineEvent::Error(format!("skærmoptagelse: {e}")));
                 }
                 thread::sleep(Duration::from_millis(200));
+                // DXGI loses access when the screen locks, UAC opens, the
+                // resolution changes or the PC wakes from sleep. The old
+                // grabber cannot be reused, so rebuild it and keep sharing.
+                if e.contains("mistet") {
+                    if let Ok(g) = video_codec::CaptureGrabber::new_for_target(target) {
+                        grabber = g;
+                        encoder = None;
+                        last_nv12 = None;
+                    }
+                }
                 continue;
             }
         }
         // Only encode when the screen changed. A static screen still gets a
         // periodic keyframe so new viewers can start watching.
-        let key_due = last_key.map_or(true, |t| t.elapsed() >= keyframe_interval);
+        let ready = last_nv12.is_some() && encoder.is_some();
+        let forced_key = ready && force_key.swap(false, Ordering::Relaxed);
+        let key_due = forced_key || last_key.map_or(true, |t| t.elapsed() >= keyframe_interval);
         if new_frame || key_due {
             if let Some((nv12, _w, _h)) = last_nv12.as_ref() {
                 if let Some(enc) = encoder.as_mut() {
                     let force_keyframe =
-                        (new_frame && frame_index % keyframe_every == 0) || key_due;
+                        forced_key || (new_frame && frame_index % keyframe_every == 0) || key_due;
                     match enc.encode_nv12(nv12, force_keyframe) {
                         Ok(aus) => {
                             err_reported = false;
@@ -1887,8 +1991,10 @@ fn camera_thread(
     fps: u32,
     hardware_acceleration: bool,
     gpu_name: &str,
+    force_key: Arc<AtomicBool>,
     shared_frames: Option<SharedFrames>,
 ) {
+    let fps = fps.max(1);
     let mut camera = match video_codec::CameraCapture::new_with_index(device_index, width, height, fps) {
         Ok(c) => c,
         Err(e) => {
@@ -1931,14 +2037,15 @@ fn camera_thread(
                         rgba: rgba.clone(),
                     });
                 }
-                let force_keyframe = frame_index % (CAMERA_FPS * 2) == 0;
+                let force_keyframe =
+                    force_key.swap(false, Ordering::Relaxed) || frame_index % (fps * 2) == 0;
                 match encoder.encode(&rgba, rw, rh, force_keyframe) {
                     Ok(aus) => {
                         for au in aus {
                             let _ = media_tx.send(MediaMsg::VideoTx {
                                 ssrc,
                                 data: au.data,
-                                fps: CAMERA_FPS,
+                                fps,
                                 codec: VideoCodec::H264,
                                 keyframe: au.keyframe,
                             });
@@ -1967,7 +2074,7 @@ fn camera_thread(
                 return;
             }
         }
-        let target = Duration::from_millis(1000 / CAMERA_FPS as u64);
+        let target = Duration::from_micros(1_000_000 / fps as u64);
         let elapsed = started.elapsed();
         if elapsed < target {
             thread::sleep(target - elapsed);
@@ -2246,10 +2353,14 @@ async fn run(
         let shared = frames.clone();
         move || decode_thread(decode_rx, ev, hardware_acceleration, &gpu, shared)
     });
+    let force_screen_key = Arc::new(AtomicBool::new(false));
+    let force_camera_key = Arc::new(AtomicBool::new(false));
     let media_handle = thread::spawn({
         let ev = ev_tx.clone();
         let tx = media_tx.clone();
         let output_device = output_device.clone();
+        let screen_key = force_screen_key.clone();
+        let camera_key = force_camera_key.clone();
         move || {
             media_thread(
                 producer,
@@ -2260,6 +2371,8 @@ async fn run(
                 decode_tx,
                 output_device,
                 initial_sound_muted,
+                screen_key,
+                camera_key,
             );
             drop(tx);
         }
@@ -2329,6 +2442,7 @@ async fn run(
                                 let ev = ev_tx.clone();
                                 let gpu = gpu_name.clone();
                                 let shared = frames.clone();
+                                let force_key = force_screen_key.clone();
                                 thread::spawn(move || {
                                     capture_thread(
                                         stop,
@@ -2341,6 +2455,7 @@ async fn run(
                                         codec,
                                         hardware_acceleration,
                                         &gpu,
+                                        force_key,
                                         shared,
                                     )
                                 });
@@ -2404,7 +2519,6 @@ async fn run(
                                     }
                                 }
                                 }
-                                let _ = media_tx.send(MediaMsg::SetScreen(true));
                                 let _ = ev_tx.try_send(EngineEvent::State {
                                     sharing_screen: true,
                                     webcam,
@@ -2428,7 +2542,6 @@ async fn run(
                         if let Some(handle) = screen_audio_handle.take() {
                             handle.stop();
                         }
-                        let _ = media_tx.send(MediaMsg::SetScreen(false));
                         let _ = trpc
                             .mutate("voice.closeProducer", Some(json!({ "kind": "screen" })))
                             .await;
@@ -2473,6 +2586,7 @@ async fn run(
                                 let ev = ev_tx.clone();
                                 let gpu = gpu_name.clone();
                                 let shared = frames.clone();
+                                let force_key = force_camera_key.clone();
                                 thread::spawn(move || {
                                     camera_thread(
                                         stop,
@@ -2486,6 +2600,7 @@ async fn run(
                                         fps,
                                         hardware_acceleration,
                                         &gpu,
+                                        force_key,
                                         shared,
                                     )
                                 });

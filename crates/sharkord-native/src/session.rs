@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use sharkord_core::model::*;
@@ -10,6 +11,10 @@ use tokio::sync::{mpsc, watch};
 use crate::error::NetError;
 use crate::http::{self, ServerInfo};
 use crate::trpc::TrpcClient;
+
+/// Upper limit for the whole login sequence (HTTP /info, WebSocket connect,
+/// handshake and join) so a hanging server fails with a clear error.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
 
 pub use sharkord_core::protocol::{Handshake, CLIENT_VERSION};
 
@@ -65,8 +70,33 @@ impl Session {
         ),
         NetError,
     > {
+        tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            Self::connect_inner(base_url, token, server_password, locale),
+        )
+        .await
+        .map_err(|_| NetError::ConnectTimeout)?
+    }
+
+    async fn connect_inner(
+        base_url: &str,
+        token: &str,
+        server_password: Option<&str>,
+        locale: &str,
+    ) -> Result<
+        (
+            Session,
+            mpsc::UnboundedReceiver<SessionEvent>,
+            watch::Receiver<Option<String>>,
+        ),
+        NetError,
+    > {
         let base = url::normalize_base_url(base_url);
-        let info = http::fetch_info(&base).await.ok();
+        // /info is optional and must not hold up the login when it is slow.
+        let info = tokio::time::timeout(Duration::from_secs(3), http::fetch_info(&base))
+            .await
+            .ok()
+            .and_then(|r| r.ok());
         let ws = url::ws_url(&base);
         let trpc = TrpcClient::connect(&ws, token).await?;
 

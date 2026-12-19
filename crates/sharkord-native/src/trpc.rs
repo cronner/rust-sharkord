@@ -7,8 +7,18 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use sharkord_core::protocol::{self, TrpcIncoming};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::interval;
+use tokio::time::{interval, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+/// Client keep-alive ping interval.
+const PING_INTERVAL: Duration = Duration::from_secs(25);
+/// Close the connection when nothing has been received from the server for
+/// this long. This catches sleep/resume and dropped network links, where the
+/// TCP connection can stay half-open for minutes. The client pings every 25 s,
+/// so 90 s allows several missed replies before the link is declared dead.
+const SERVER_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Give up on a WebSocket write that blocks this long.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum TrpcError {
@@ -32,11 +42,21 @@ pub struct TrpcClient {
     pending: PendingMap,
     subs: SubMap,
     closed: watch::Receiver<Option<String>>,
+    /// Keeps the shutdown sender alive; dropping the client stops all tasks.
+    _shutdown: Arc<watch::Sender<bool>>,
 }
 
 impl TrpcClient {
     /// Connect, send the connection params (JWT), and start reader/writer tasks.
     pub async fn connect(url: &str, token: &str) -> Result<Arc<TrpcClient>, TrpcError> {
+        Self::connect_with_idle_timeout(url, token, SERVER_IDLE_TIMEOUT).await
+    }
+
+    async fn connect_with_idle_timeout(
+        url: &str,
+        token: &str,
+        idle_timeout: Duration,
+    ) -> Result<Arc<TrpcClient>, TrpcError> {
         let (ws, _) = tokio_tungstenite::connect_async(url)
             .await
             .map_err(|e| TrpcError::Disconnected(e.to_string()))?;
@@ -52,44 +72,79 @@ impl TrpcClient {
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let subs: SubMap = Arc::new(Mutex::new(HashMap::new()));
         let (closed_tx, closed_rx) = watch::channel::<Option<String>>(None);
+        // One shutdown signal shared by the tasks. The reader sets it when the
+        // connection ends; dropping the client sets it as well, so a timed-out
+        // or replaced connection never leaves a socket or ping task behind.
+        let (shutdown_tx, _) = watch::channel(false);
+        let shutdown_tx = Arc::new(shutdown_tx);
 
-        // Writer
+        // Writer. A blocked write closes the socket so the reader can report
+        // the disconnect instead of queueing frames forever.
+        let mut shutdown_writer = shutdown_tx.subscribe();
         tokio::spawn(async move {
-            while let Some(msg) = out_rx.recv().await {
-                if sink.send(msg).await.is_err() {
-                    break;
+            loop {
+                tokio::select! {
+                    msg = out_rx.recv() => {
+                        let Some(msg) = msg else { break };
+                        match tokio::time::timeout(WRITE_TIMEOUT, sink.send(msg)).await {
+                            Ok(Ok(())) => {}
+                            _ => break,
+                        }
+                    }
+                    _ = shutdown_writer.changed() => break,
                 }
             }
             let _ = sink.close().await;
         });
 
-        // Keep-alive ping (the server also pings us)
+        // Keep-alive ping (the server also pings us). Delay instead of Burst so
+        // a sleep/resume does not send a burst of pings.
         let out_keep = out_tx.clone();
+        let mut shutdown_ping = shutdown_tx.subscribe();
         tokio::spawn(async move {
-            let mut tick = interval(Duration::from_secs(25));
+            let mut tick = interval(PING_INTERVAL);
+            tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
             tick.tick().await;
             loop {
-                tick.tick().await;
-                if out_keep.send(WsMessage::Text("PING".into())).is_err() {
-                    break;
+                tokio::select! {
+                    _ = tick.tick() => {
+                        if out_keep.send(WsMessage::Text("PING".into())).is_err() {
+                            break;
+                        }
+                    }
+                    _ = shutdown_ping.changed() => break,
                 }
             }
         });
 
         // Reader
         let out_reader = out_tx.clone();
+        let shutdown_reader = shutdown_tx.clone();
         let pending_r = pending.clone();
         let subs_r = subs.clone();
         tokio::spawn(async move {
             let mut reason = "forbindelsen blev lukket".to_string();
-            while let Some(item) = stream.next().await {
+            loop {
+                let item = match tokio::time::timeout(idle_timeout, stream.next()).await {
+                    Ok(Some(item)) => item,
+                    Ok(None) => break,
+                    Err(_) => {
+                        reason = "ingen svar fra serveren".to_string();
+                        break;
+                    }
+                };
                 match item {
                     Ok(WsMessage::Text(text)) => match protocol::parse_incoming(text.as_str()) {
                         TrpcIncoming::Ping => {
                             let _ = out_reader.send(WsMessage::Text("PONG".into()));
                         }
+                        TrpcIncoming::Reconnect => {
+                            // The server asks clients to reconnect (for example
+                            // before a restart). Closing makes the UI reconnect.
+                            reason = "serveren bad om genforbindelse".to_string();
+                            break;
+                        }
                         TrpcIncoming::Pong
-                        | TrpcIncoming::Reconnect
                         | TrpcIncoming::Ignore
                         | TrpcIncoming::Started { .. } => {}
                         TrpcIncoming::Data { id, data } => {
@@ -135,6 +190,8 @@ impl TrpcClient {
                 }
             }
 
+            // Stop the writer and ping task; the writer closes the socket.
+            shutdown_reader.send_replace(true);
             let mut p = pending_r.lock().unwrap_or_else(|e| e.into_inner());
             for (_, tx) in p.drain() {
                 let _ = tx.send(Err(TrpcError::Disconnected(reason.clone())));
@@ -150,6 +207,7 @@ impl TrpcClient {
             pending,
             subs,
             closed: closed_rx,
+            _shutdown: shutdown_tx,
         }))
     }
 
@@ -229,5 +287,82 @@ impl TrpcClient {
             return Err(TrpcError::Disconnected("writer stopped".to_string()));
         }
         Ok(rx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::net::TcpListener;
+
+    /// Local WebSocket server. It reads the connection params frame, sends
+    /// `reply` if set, and then stays open without sending anything else. The
+    /// returned receiver fires when the client closes the socket.
+    async fn start_server(
+        reply: Option<&'static str>,
+    ) -> (String, tokio::sync::oneshot::Receiver<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            let (mut sink, mut rx) = ws.split();
+            let _ = rx.next().await;
+            if let Some(text) = reply {
+                let _ = sink.send(WsMessage::Text(text.into())).await;
+            }
+            while let Some(Ok(_)) = rx.next().await {}
+            let _ = closed_tx.send(());
+        });
+        (format!("ws://{addr}/?connectionParams=1"), closed_rx)
+    }
+
+    #[tokio::test]
+    async fn silent_server_triggers_idle_timeout() {
+        let (url, server_closed) = start_server(None).await;
+        let client = TrpcClient::connect_with_idle_timeout(&url, "tok", Duration::from_millis(150))
+            .await
+            .expect("connect");
+        let mut closed = client.closed_receiver();
+        tokio::time::timeout(Duration::from_secs(2), closed.changed())
+            .await
+            .expect("closed within 2 s")
+            .expect("watch changed");
+        assert_eq!(closed.borrow().as_deref(), Some("ingen svar fra serveren"));
+        assert!(client.is_closed());
+        let err = client.query("messages.get", None).await;
+        assert!(matches!(err, Err(TrpcError::Disconnected(_))));
+        // The socket must really close, not just the client-side state.
+        tokio::time::timeout(Duration::from_secs(2), server_closed)
+            .await
+            .expect("server saw the close within 2 s")
+            .expect("server close signal");
+    }
+
+    #[tokio::test]
+    async fn server_reconnect_frame_closes_connection() {
+        let (url, server_closed) = start_server(Some(r#"{"method":"reconnect"}"#)).await;
+        let client = TrpcClient::connect_with_idle_timeout(&url, "tok", Duration::from_secs(5))
+            .await
+            .expect("connect");
+        let mut closed = client.closed_receiver();
+        tokio::time::timeout(Duration::from_secs(2), closed.changed())
+            .await
+            .expect("closed within 2 s")
+            .expect("watch changed");
+        assert!(closed
+            .borrow()
+            .as_deref()
+            .is_some_and(|r| r.contains("genforbindelse")));
+        tokio::time::timeout(Duration::from_secs(2), server_closed)
+            .await
+            .expect("server saw the close within 2 s")
+            .expect("server close signal");
     }
 }

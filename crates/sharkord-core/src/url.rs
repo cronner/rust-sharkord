@@ -54,6 +54,16 @@ pub fn normalize_base_url(input: &str) -> String {
     s
 }
 
+/// True when the address uses unencrypted `http://` to a host that is not
+/// loopback. Such a login sends the password and token in clear text.
+pub fn is_insecure_remote(input: &str) -> bool {
+    let normalized = normalize_base_url(input);
+    let Some(rest) = normalized.strip_prefix("http://") else {
+        return false;
+    };
+    !rest.is_empty() && !is_loopback_host(host_of(&normalized))
+}
+
 /// WebSocket URL used by the tRPC client.
 pub fn ws_url(base: &str) -> String {
     let ws = if let Some(rest) = base.strip_prefix("https://") {
@@ -97,5 +107,16 @@ mod tests {
     fn builds_ws_urls() {
         assert_eq!(ws_url("http://localhost:4991"), "ws://localhost:4991/?connectionParams=1");
         assert_eq!(ws_url("https://chat.example"), "wss://chat.example/?connectionParams=1");
+    }
+
+    #[test]
+    fn flags_plain_http_only_for_remote_hosts() {
+        assert!(is_insecure_remote("http://chat.example"));
+        assert!(is_insecure_remote("http://192.168.1.10:4991"));
+        assert!(!is_insecure_remote("https://chat.example"));
+        assert!(!is_insecure_remote("chat.example"));
+        assert!(!is_insecure_remote("http://localhost:4991"));
+        assert!(!is_insecure_remote("http://127.0.0.1:4992"));
+        assert!(!is_insecure_remote("[::1]:4992"));
     }
 }
