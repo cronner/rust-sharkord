@@ -726,6 +726,88 @@ unsafe fn read_sample_bytes(sample: &IMFSample) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
+/// Lock a sample's buffer and run `f` on the bytes directly, without copying
+/// them into a new Vec first.
+unsafe fn with_sample_bytes<T>(
+    sample: &IMFSample,
+    f: impl FnOnce(&[u8]) -> T,
+) -> Result<T, String> {
+    let buffer = sample
+        .ConvertToContiguousBuffer()
+        .map_err(|e| format!("ConvertToContiguousBuffer: {e}"))?;
+    let mut ptr: *mut u8 = ptr::null_mut();
+    let mut len: u32 = 0;
+    buffer
+        .Lock(&mut ptr, None, Some(&mut len))
+        .map_err(|e| format!("Lock: {e}"))?;
+    let data: &[u8] = if ptr.is_null() || len == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(ptr, len as usize)
+    };
+    let result = f(data);
+    let _ = buffer.Unlock();
+    Ok(result)
+}
+
+unsafe fn make_empty_sample(cap: usize) -> Result<IMFSample, String> {
+    let buffer: IMFMediaBuffer = MFCreateMemoryBuffer(cap.max(1) as u32)
+        .map_err(|e| format!("MFCreateMemoryBuffer: {e}"))?;
+    let sample: IMFSample = MFCreateSample().map_err(|e| format!("MFCreateSample: {e}"))?;
+    sample
+        .AddBuffer(&buffer)
+        .map_err(|e| format!("AddBuffer: {e}"))?;
+    Ok(sample)
+}
+
+unsafe fn fill_sample(
+    sample: &IMFSample,
+    data: &[u8],
+    time_100ns: Option<i64>,
+    duration_100ns: Option<i64>,
+) -> Result<(), String> {
+    let buffer = sample
+        .GetBufferByIndex(0)
+        .map_err(|e| format!("GetBufferByIndex: {e}"))?;
+    let mut ptr: *mut u8 = ptr::null_mut();
+    buffer
+        .Lock(&mut ptr, None, None)
+        .map_err(|e| format!("Lock: {e}"))?;
+    if !ptr.is_null() && !data.is_empty() {
+        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+    }
+    let _ = buffer.Unlock();
+    buffer
+        .SetCurrentLength(data.len() as u32)
+        .map_err(|e| format!("SetCurrentLength: {e}"))?;
+    if let Some(t) = time_100ns {
+        let _ = sample.SetSampleTime(t);
+    }
+    if let Some(d) = duration_100ns {
+        let _ = sample.SetSampleDuration(d);
+    }
+    Ok(())
+}
+
+/// Return a reusable sample with room for `len` bytes, creating it once.
+unsafe fn ensure_cached_sample(
+    slot: &mut Option<IMFSample>,
+    cap: &mut usize,
+    len: usize,
+) -> Result<IMFSample, String> {
+    if slot.is_none() || *cap < len {
+        let new_cap = len.max(4096);
+        *slot = Some(make_empty_sample(new_cap)?);
+        *cap = new_cap;
+    }
+    let sample = slot.as_ref().unwrap().clone();
+    // A reused output buffer must start empty; some MFTs reject stale data.
+    if let Ok(buffer) = sample.GetBufferByIndex(0) {
+        let _ = buffer.SetCurrentLength(0);
+    }
+    Ok(sample)
+}
+
 unsafe fn make_sample(data: &[u8], time_100ns: i64, duration_100ns: i64) -> Result<IMFSample, String> {
     let buffer: IMFMediaBuffer =
         MFCreateMemoryBuffer(data.len().max(1) as u32).map_err(|e| format!("MFCreateMemoryBuffer: {e}"))?;
@@ -784,8 +866,9 @@ unsafe fn set_codec_bool(transform: &IMFTransform, api: &GUID, value: bool) {
     }
 }
 
-/// Hardware MFTs are asynchronous and must be unlocked before their media
-/// types can be configured. Returns true when the transform is asynchronous.
+/// Asynchronous MFTs (hardware codecs and some software codecs) must be
+/// unlocked before their media types can be configured. Returns true when the
+/// transform is asynchronous.
 unsafe fn unlock_async_mft(transform: &IMFTransform) -> bool {
     if let Ok(attrs) = transform.GetAttributes() {
         if attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0 {
@@ -849,12 +932,25 @@ pub struct H264Encoder {
     width: u32,
     height: u32,
     fps: u32,
+    bitrate_bps: u32,
     frame_index: u64,
     sps_pps_annexb: Vec<u8>,
     codec: VideoCodec,
     /// Latest AV1 sequence-header OBU, re-inserted on keyframes.
     av1_seq_header: Option<Vec<u8>>,
     backend: String,
+    in_sample: Option<IMFSample>,
+    in_cap: usize,
+    out_sample: Option<IMFSample>,
+    out_cap: usize,
+    /// Encoder candidates, tried in order if the active encoder turns out to
+    /// produce unusable video on the first real frame.
+    candidates: Vec<(IMFActivate, bool)>,
+    candidate_idx: usize,
+    /// True once the first real keyframe passed validation.
+    validated: bool,
+    /// Frames encoded while waiting for the first output of an encoder.
+    pending_frames: usize,
 }
 
 impl H264Encoder {
@@ -956,57 +1052,95 @@ impl H264Encoder {
                 candidates.push((a, false));
             }
             let mut last_err = format!("ingen {}-encoder fundet", codec.label());
-            for (idx, (activate, hardware)) in candidates.iter().enumerate() {
-                let transform: IMFTransform = match activate.ActivateObject() {
-                    Ok(t) => t,
-                    Err(e) => {
-                        last_err = format!("ActivateObject: {e}");
-                        continue;
+            // Open the first candidate that accepts the media types. Its
+            // output is validated on the first real frame (see `encode_nv12`),
+            // so no synthetic frame is consumed here: encoders that only make
+            // their very first frame an IDR keep that keyframe for the stream.
+            for idx in 0..candidates.len() {
+                let hardware = candidates[idx].1;
+                let label = if hardware { "hardware" } else { "software" };
+                match open_encoder_candidate(
+                    &candidates[idx].0,
+                    hardware,
+                    idx,
+                    width,
+                    height,
+                    fps,
+                    bitrate_bps,
+                    codec,
+                ) {
+                    Ok(mut encoder) => {
+                        encoder.candidates = candidates;
+                        return Ok(encoder);
                     }
-                };
-                let is_async = if *hardware {
-                    unlock_async_mft(&transform)
-                } else {
-                    false
-                };
-                match configure_encoder(&transform, width, height, fps, bitrate_bps, codec) {
-                    Ok(sps_pps) => {
-                        let events = if is_async {
-                            transform.cast::<IMFMediaEventGenerator>().ok()
-                        } else {
-                            None
-                        };
-                        let backend = format!(
-                            "{} MFT #{}",
-                            if *hardware { "hardware" } else { "software" },
-                            idx
-                        );
-                        return Ok(H264Encoder {
-                            transform,
-                            events,
-                            width,
-                            height,
-                            fps,
-                            frame_index: 0,
-                            sps_pps_annexb: sps_pps,
-                            codec,
-                            av1_seq_header: None,
-                            backend,
-                        });
-                    }
-                    Err(e) => {
-                        last_err = format!(
-                            "{} MFT #{}: {e}",
-                            if *hardware { "hardware" } else { "software" },
-                            idx
-                        );
-                    }
+                    Err(e) => last_err = format!("{label} MFT #{idx}: {e}"),
                 }
             }
             Err(format!(
                 "kunne ikke åbne {}-encoder: {last_err}",
                 codec.label()
             ))
+        }
+    }
+
+    /// Check the first access units: the first AU must be a keyframe that
+    /// carries everything a decoder needs to start.
+    fn first_keyframe_ok(&self, aus: &[EncodedAu]) -> bool {
+        let Some(first) = aus.first() else {
+            return false;
+        };
+        if !first.keyframe {
+            return false;
+        }
+        match self.codec {
+            VideoCodec::H264 => {
+                let mut sps = false;
+                let mut pps = false;
+                let mut idr = false;
+                let first_nals = nals_from_annexb(&first.data);
+                if first_nals.is_empty() {
+                    return false;
+                }
+                for nal in &first_nals {
+                    match nal_type(nal) {
+                        5 => idr = true,
+                        7 => sps = true,
+                        8 => pps = true,
+                        _ => {}
+                    }
+                }
+                for au in &aus[1..] {
+                    if nals_from_annexb(&au.data).is_empty() {
+                        return false;
+                    }
+                }
+                sps && pps && idr
+            }
+            VideoCodec::Av1 => {
+                let mut dims_ok = false;
+                let mut first_has_seq = false;
+                for au in aus {
+                    let obus = av1_parse_obus(&au.data);
+                    if obus.is_empty() {
+                        return false;
+                    }
+                    for obu in &obus {
+                        if av1_obu_type(obu) == 1 {
+                            if let Some((sw, sh)) = av1_seq_header_dims(obu) {
+                                if sw == self.width && sh == self.height {
+                                    dims_ok = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                for obu in &av1_parse_obus(&first.data) {
+                    if av1_obu_type(obu) == 1 {
+                        first_has_seq = true;
+                    }
+                }
+                dims_ok && first_has_seq
+            }
         }
     }
 
@@ -1028,7 +1162,29 @@ impl H264Encoder {
         self.encode_nv12(&nv12, force_keyframe)
     }
 
+    /// Build the input sample for one frame. Synchronous encoders reuse the
+    /// same sample buffer between frames; asynchronous (hardware) encoders get
+    /// a fresh sample because they may still hold the previous one.
+    unsafe fn input_sample(
+        &mut self,
+        nv12: &[u8],
+        pts: i64,
+        dur: i64,
+    ) -> Result<IMFSample, String> {
+        if self.events.is_some() {
+            return make_sample(nv12, pts, dur);
+        }
+        let sample = ensure_cached_sample(&mut self.in_sample, &mut self.in_cap, nv12.len())?;
+        fill_sample(&sample, nv12, Some(pts), Some(dur))?;
+        Ok(sample)
+    }
+
     /// Encode one NV12 frame (already at the encoder's size).
+    ///
+    /// The first real frame is also the validation frame: if the active
+    /// encoder produces no usable keyframe, the next candidate is opened and
+    /// the same frame is encoded again. This keeps the first real keyframe
+    /// intact for encoders that only make their very first frame an IDR.
     pub fn encode_nv12(
         &mut self,
         nv12: &[u8],
@@ -1041,6 +1197,72 @@ impl H264Encoder {
                 nv12.len()
             ));
         }
+        loop {
+            let out = self.encode_nv12_once(nv12, force_keyframe)?;
+            if self.validated {
+                return Ok(out);
+            }
+            if out.is_empty() {
+                self.pending_frames += 1;
+                if self.pending_frames <= 8 {
+                    return Ok(out);
+                }
+                self.reject_active("encoderen gav ingen billeder")?;
+                continue;
+            }
+            if self.first_keyframe_ok(&out) {
+                self.validated = true;
+                return Ok(out);
+            }
+            // Garbage output or no keyframe: try the next candidate and
+            // encode this same frame on it.
+            self.reject_active("encoderen gav ugyldig video eller intet keyframe")?;
+        }
+    }
+
+    /// Switch to the next encoder candidate after the active one failed
+    /// validation.
+    fn reject_active(&mut self, reason: &str) -> Result<(), String> {
+        let mut last_err = format!("{}: {reason}", self.backend);
+        while self.candidate_idx + 1 < self.candidates.len() {
+            self.candidate_idx += 1;
+            let idx = self.candidate_idx;
+            let activate = self.candidates[idx].0.clone();
+            let hardware = self.candidates[idx].1;
+            let label = if hardware { "hardware" } else { "software" };
+            let opened = unsafe {
+                open_encoder_candidate(
+                    &activate,
+                    hardware,
+                    idx,
+                    self.width,
+                    self.height,
+                    self.fps,
+                    self.bitrate_bps,
+                    self.codec,
+                )
+            };
+            match opened {
+                Ok(mut enc) => {
+                    enc.candidates = std::mem::take(&mut self.candidates);
+                    enc.candidate_idx = idx;
+                    *self = enc;
+                    return Ok(());
+                }
+                Err(e) => last_err = format!("{label} MFT #{idx}: {e}"),
+            }
+        }
+        Err(format!(
+            "ingen brugbar {}-encoder ({last_err})",
+            self.codec.label()
+        ))
+    }
+
+    fn encode_nv12_once(
+        &mut self,
+        nv12: &[u8],
+        force_keyframe: bool,
+    ) -> Result<Vec<EncodedAu>, String> {
         let force_keyframe = force_keyframe || self.frame_index == 0;
         unsafe {
             if force_keyframe {
@@ -1053,7 +1275,7 @@ impl H264Encoder {
             let frame_dur = 10_000_000i64 / self.fps as i64;
             let pts = (self.frame_index as i64) * frame_dur;
             self.frame_index += 1;
-            let sample = make_sample(nv12, pts, frame_dur)?;
+            let sample = self.input_sample(nv12, pts, frame_dur)?;
             let mut input_res = self.transform.ProcessInput(0, &sample, 0);
             if let Err(e) = &input_res {
                 if e.code() == MF_E_NOTACCEPTING {
@@ -1070,13 +1292,9 @@ impl H264Encoder {
             }
             input_res.map_err(|e| format!("ProcessInput: {e}"))?;
             let mut out = self.drain()?;
-            if force_keyframe {
-                set_codec_bool(
-                    &self.transform,
-                    &CODECAPI_AVEncVideoForceKeyFrame,
-                    false,
-                );
-            }
+            // CODECAPI_AVEncVideoForceKeyFrame is a one-shot request per frame.
+            // Do not reset it here: some hardware encoders ignore later force
+            // requests once this property has been toggled back to false.
             if out.is_empty() {
                 return Ok(out);
             }
@@ -1162,12 +1380,12 @@ impl H264Encoder {
             let sample = if provides_samples {
                 None
             } else {
-                let size = info.cbSize.max(2_000_000);
-                let buffer = MFCreateMemoryBuffer(size)
-                    .map_err(|e| format!("MFCreateMemoryBuffer: {e}"))?;
-                let s: IMFSample = MFCreateSample().map_err(|e| format!("MFCreateSample: {e}"))?;
-                s.AddBuffer(&buffer).map_err(|e| format!("AddBuffer: {e}"))?;
-                Some(s)
+                let size = info.cbSize.max(2_000_000) as usize;
+                Some(ensure_cached_sample(
+                    &mut self.out_sample,
+                    &mut self.out_cap,
+                    size,
+                )?)
             };
             let mut out_buf = MFT_OUTPUT_DATA_BUFFER {
                 dwStreamID: 0,
@@ -1214,6 +1432,8 @@ impl H264Encoder {
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                     if let Ok(mt) = self.transform.GetOutputAvailableType(0, 0) {
                         if self.transform.SetOutputType(0, Some(&mt), 0).is_ok() {
+                            self.out_sample = None;
+                            self.out_cap = 0;
                             continue;
                         }
                     }
@@ -1360,6 +1580,54 @@ unsafe fn configure_encoder(
     Ok(sps_pps)
 }
 
+/// Activate and configure one encoder candidate MFT.
+#[allow(clippy::too_many_arguments)]
+unsafe fn open_encoder_candidate(
+    activate: &IMFActivate,
+    hardware: bool,
+    idx: usize,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_bps: u32,
+    codec: VideoCodec,
+) -> Result<H264Encoder, String> {
+    let transform: IMFTransform = activate
+        .ActivateObject()
+        .map_err(|e| format!("ActivateObject: {e}"))?;
+    // Software AV1 codecs can be asynchronous too; unlock every asynchronous
+    // MFT before configuring it.
+    let is_async = unlock_async_mft(&transform);
+    let sps_pps = configure_encoder(&transform, width, height, fps, bitrate_bps, codec)?;
+    let events = if is_async {
+        transform.cast::<IMFMediaEventGenerator>().ok()
+    } else {
+        None
+    };
+    let label = if hardware { "hardware" } else { "software" };
+    Ok(H264Encoder {
+        transform,
+        events,
+        width,
+        height,
+        fps,
+        bitrate_bps,
+        frame_index: 0,
+        sps_pps_annexb: sps_pps,
+        codec,
+        av1_seq_header: None,
+        backend: format!("{label} MFT #{idx}"),
+        in_sample: None,
+        in_cap: 0,
+        out_sample: None,
+        out_cap: 0,
+        candidates: Vec::new(),
+        candidate_idx: idx,
+        validated: false,
+        pending_frames: 0,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // H.264 decoder
 // ---------------------------------------------------------------------------
@@ -1385,6 +1653,8 @@ pub struct H264Decoder {
     codec: VideoCodec,
     allow_hardware: bool,
     adapter_luid: Option<u64>,
+    out_sample: Option<IMFSample>,
+    out_cap: usize,
 }
 
 impl H264Decoder {
@@ -1433,6 +1703,8 @@ impl H264Decoder {
             codec,
             allow_hardware,
             adapter_luid,
+            out_sample: None,
+            out_cap: 0,
         })
     }
 
@@ -1486,6 +1758,8 @@ impl H264Decoder {
                         self.events = None;
                         self.streaming = false;
                         self.sample_size = 0;
+                        self.out_sample = None;
+                        self.out_cap = 0;
                     }
                 } else if !self.configured {
                     // Wait for a keyframe that carries the sequence header.
@@ -1500,6 +1774,8 @@ impl H264Decoder {
         unsafe {
             let transform = self.transform.as_ref().unwrap().clone();
             let _ = pts_90k;
+            // The decoder gets a fresh input sample every time: some hardware
+            // decoders keep the sample until the next frame is processed.
             let sample = make_sample_dec(&annexb)?;
             let mut input_res = transform.ProcessInput(0, &sample, 0);
             if let Err(e) = &input_res {
@@ -1560,11 +1836,8 @@ impl H264Decoder {
             for (act, hw) in &candidates {
                 match act.ActivateObject::<IMFTransform>() {
                     Ok(t) => {
-                        let is_async = if *hw {
-                            unlock_async_mft(&t)
-                        } else {
-                            false
-                        };
+                        // Software codecs (for example AV1) can be asynchronous too.
+                        let is_async = unlock_async_mft(&t);
                         match configure_decoder_transform(&t, codec, width, height) {
                             Ok(fmt) => {
                                 chosen = Some((t, fmt, *hw, is_async));
@@ -1610,6 +1883,8 @@ impl H264Decoder {
             self.out_format = fmt;
             self.width = width;
             self.height = height;
+            self.out_sample = None;
+            self.out_cap = 0;
             self.configured = true;
             self.streaming = false;
             self.sample_size = 0;
@@ -1652,19 +1927,20 @@ impl H264Decoder {
             }
             let sample = if provides {
                 None
-            } else if self.streaming && self.sample_size > 0 {
-                let buffer = MFCreateMemoryBuffer(self.sample_size)
-                    .map_err(|e| format!("MFCreateMemoryBuffer: {e}"))?;
-                let s: IMFSample = MFCreateSample().map_err(|e| format!("MFCreateSample: {e}"))?;
-                s.AddBuffer(&buffer).map_err(|e| format!("AddBuffer: {e}"))?;
-                Some(s)
             } else {
-                let info = transform.GetOutputStreamInfo(0).map_err(|e| format!("out info: {e}"))?;
-                let size = info.cbSize.max(2_000_000);
-                let buffer = MFCreateMemoryBuffer(size).map_err(|e| format!("MFCreateMemoryBuffer: {e}"))?;
-                let s: IMFSample = MFCreateSample().map_err(|e| format!("MFCreateSample: {e}"))?;
-                s.AddBuffer(&buffer).map_err(|e| format!("AddBuffer: {e}"))?;
-                Some(s)
+                let size = if self.streaming && self.sample_size > 0 {
+                    self.sample_size as usize
+                } else {
+                    transform
+                        .GetOutputStreamInfo(0)
+                        .map(|i| i.cbSize.max(2_000_000) as usize)
+                        .unwrap_or(2_000_000)
+                };
+                Some(ensure_cached_sample(
+                    &mut self.out_sample,
+                    &mut self.out_cap,
+                    size,
+                )?)
             };
             let mut out_buf = MFT_OUTPUT_DATA_BUFFER {
                 dwStreamID: 0,
@@ -1681,18 +1957,24 @@ impl H264Decoder {
                     let Some(s) = out_sample else {
                         continue;
                     };
-                    let data = read_sample_bytes(&s)?;
-                    if data.is_empty() {
-                        continue;
-                    }
                     let w = self.width as usize;
                     let h = self.height as usize;
                     if w == 0 || h == 0 {
                         continue;
                     }
-                    let rgba = match self.out_format {
-                        DecodeOut::Nv12 => nv12_to_rgba(&data, w, h)?,
-                        DecodeOut::Rgb32 => rgb32_to_rgba(&data, w, h)?,
+                    let out_format = self.out_format;
+                    let rgba = with_sample_bytes(&s, |data| -> Result<Option<Vec<u8>>, String> {
+                        if data.is_empty() {
+                            return Ok(None);
+                        }
+                        let rgba = match out_format {
+                            DecodeOut::Nv12 => nv12_to_rgba(data, w, h)?,
+                            DecodeOut::Rgb32 => rgb32_to_rgba(data, w, h)?,
+                        };
+                        Ok(Some(rgba))
+                    })??;
+                    let Some(rgba) = rgba else {
+                        continue;
                     };
                     frames.push(DecodedFrame {
                         width: self.width,
@@ -1724,6 +2006,8 @@ impl H264Decoder {
                             / 2)
                             .max(4096) as u32;
                     }
+                    self.out_sample = None;
+                    self.out_cap = 0;
                     self.streaming = true;
                     continue;
                 }
@@ -2448,6 +2732,123 @@ fn bgra_to_nv12(bgra: &[u8], pitch: usize, w: usize, h: usize) -> Result<Vec<u8>
     Ok(out)
 }
 
+/// BGRA with row pitch -> NV12, scaled to fit max_w x max_h in one pass
+/// (bilinear sample straight into Y and UV, no intermediate RGBA frame).
+fn bgra_to_nv12_scaled_pitch(
+    bgra: &[u8],
+    pitch: usize,
+    sw: u32,
+    sh: u32,
+    max_w: u32,
+    max_h: u32,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    if sw == 0 || sh == 0 {
+        return Err("ugyldig video-størrelse".to_string());
+    }
+    let sw_u = sw as usize;
+    let sh_u = sh as usize;
+    let row_bytes = sw_u * 4;
+    let pitch = pitch.max(row_bytes);
+    if bgra.len() < pitch.saturating_mul(sh_u - 1) + row_bytes {
+        return Err("BGRA-buffer for lille".to_string());
+    }
+    let (out_w, out_h) = fit_capture_dims(sw, sh, max_w, max_h);
+    let ow = out_w as usize;
+    let oh = out_h as usize;
+    if ow == sw_u && oh == sh_u {
+        return bgra_to_nv12(bgra, pitch, sw_u, sh_u).map(|v| (v, out_w, out_h));
+    }
+    let pairs = oh / 2;
+    let mut out = vec![0u8; ow * oh + ow * pairs];
+    let (y_plane, uv_plane) = out.split_at_mut(ow * oh);
+    let mut xmap: Vec<(usize, usize, f32)> = Vec::with_capacity(ow);
+    for x in 0..ow {
+        let fx = ((x as f32 + 0.5) * sw as f32 / out_w as f32 - 0.5)
+            .clamp(0.0, (sw_u - 1) as f32);
+        let x0 = fx.floor() as usize;
+        let x1 = (x0 + 1).min(sw_u - 1);
+        xmap.push((x0, x1, fx - x0 as f32));
+    }
+    let threads = conversion_threads(pairs.max(1));
+    let pairs_per = (pairs.max(1) + threads - 1) / threads;
+    std::thread::scope(|scope| {
+        let mut y_rest: &mut [u8] = y_plane;
+        let mut uv_rest: &mut [u8] = uv_plane;
+        let xmap = &xmap;
+        for t in 0..threads {
+            let p0 = t * pairs_per;
+            if p0 >= pairs {
+                break;
+            }
+            let p1 = (p0 + pairs_per).min(pairs);
+            let row_pairs = p1 - p0;
+            let (y_chunk, y_next) = y_rest.split_at_mut(row_pairs * 2 * ow);
+            y_rest = y_next;
+            let (uv_chunk, uv_next) = uv_rest.split_at_mut(row_pairs * ow);
+            uv_rest = uv_next;
+            scope.spawn(move || {
+                let mut top_rgb = vec![0f32; ow * 3];
+                let mut bot_rgb = vec![0f32; ow * 3];
+                for pair in 0..row_pairs {
+                    let y = (p0 + pair) * 2;
+                    for r in 0..2 {
+                        let fy = (((y + r) as f32 + 0.5) * sh as f32 / out_h as f32 - 0.5)
+                            .clamp(0.0, (sh_u - 1) as f32);
+                        let sy0 = fy.floor() as usize;
+                        let sy1 = (sy0 + 1).min(sh_u - 1);
+                        let wy = fy - sy0 as f32;
+                        let row0 = sy0 * pitch;
+                        let row1 = sy1 * pitch;
+                        let rgb = if r == 0 { &mut top_rgb } else { &mut bot_rgb };
+                        let dst_start = (pair * 2 + r) * ow;
+                        let dst = &mut y_chunk[dst_start..dst_start + ow];
+                        for x in 0..ow {
+                            let (x0, x1, wx) = xmap[x];
+                            let a = row0 + x0 * 4;
+                            let b = row0 + x1 * 4;
+                            let c = row1 + x0 * 4;
+                            let d = row1 + x1 * 4;
+                            let r_top = bgra[a + 2] as f32 * (1.0 - wx) + bgra[b + 2] as f32 * wx;
+                            let g_top = bgra[a + 1] as f32 * (1.0 - wx) + bgra[b + 1] as f32 * wx;
+                            let b_top = bgra[a] as f32 * (1.0 - wx) + bgra[b] as f32 * wx;
+                            let r_bot = bgra[c + 2] as f32 * (1.0 - wx) + bgra[d + 2] as f32 * wx;
+                            let g_bot = bgra[c + 1] as f32 * (1.0 - wx) + bgra[d + 1] as f32 * wx;
+                            let b_bot = bgra[c] as f32 * (1.0 - wx) + bgra[d] as f32 * wx;
+                            let rv = r_top * (1.0 - wy) + r_bot * wy;
+                            let gv = g_top * (1.0 - wy) + g_bot * wy;
+                            let bv = b_top * (1.0 - wy) + b_bot * wy;
+                            let p = x * 3;
+                            rgb[p] = rv;
+                            rgb[p + 1] = gv;
+                            rgb[p + 2] = bv;
+                            let yv =
+                                ((66.0 * rv + 129.0 * gv + 25.0 * bv + 128.0) / 256.0) + 16.0;
+                            dst[x] = yv.clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                    let dst_uv = &mut uv_chunk[pair * ow..pair * ow + ow];
+                    let mut x = 0usize;
+                    while x < ow {
+                        let x1 = if x + 1 < ow { x + 1 } else { x };
+                        let a = x * 3;
+                        let b = x1 * 3;
+                        let r = top_rgb[a] + top_rgb[b] + bot_rgb[a] + bot_rgb[b];
+                        let g = top_rgb[a + 1] + top_rgb[b + 1] + bot_rgb[a + 1] + bot_rgb[b + 1];
+                        let bl = top_rgb[a + 2] + top_rgb[b + 2] + bot_rgb[a + 2] + bot_rgb[b + 2];
+                        let u = ((-38.0 * r - 74.0 * g + 112.0 * bl + 512.0) / 1024.0) + 128.0;
+                        let v = ((112.0 * r - 94.0 * g - 18.0 * bl + 512.0) / 1024.0) + 128.0;
+                        let o = (x / 2) * 2;
+                        dst_uv[o] = u.clamp(0.0, 255.0) as u8;
+                        dst_uv[o + 1] = v.clamp(0.0, 255.0) as u8;
+                        x += 2;
+                    }
+                }
+            });
+        }
+    });
+    Ok((out, out_w, out_h))
+}
+
 fn downscale_rgba(rgba: &[u8], sw: u32, sh: u32, max_w: u32, max_h: u32) -> (Vec<u8>, u32, u32) {
     // Reuse the pitched BGRA path by swapping channels is not possible; do a
     // simple bilinear RGBA downscale for previews coming from RGBA sources.
@@ -2511,11 +2912,7 @@ fn make_captured_from_bgra(
     let nv12 = if out_w == sw && out_h == sh {
         bgra_to_nv12(bgra, pitch, sw as usize, sh as usize)?
     } else {
-        let (rgba, rw, rh) = bgra_to_rgba_scaled_pitch(bgra, pitch, sw, sh, max_w, max_h);
-        if rgba.is_empty() {
-            return Err("kunne ikke skalere skærmbilledet".to_string());
-        }
-        rgba_to_nv12(&rgba, rw as usize, rh as usize)?
+        bgra_to_nv12_scaled_pitch(bgra, pitch, sw, sh, max_w, max_h)?.0
     };
     let preview = if preview {
         let (pv, pw, ph) = bgra_to_rgba_scaled_pitch(
@@ -4017,6 +4414,25 @@ mod tests {
         let (pv, pw, ph) = cap.preview.expect("preview");
         assert_eq!(pv.len(), pw as usize * ph as usize * 4);
         assert!(pw <= PREVIEW_MAX_W && ph <= PREVIEW_MAX_H);
+        let scaled = make_captured_from_bgra(&bgra, w * 4, w as u32, h as u32, 32, 24, true)
+            .expect("scaled captured");
+        assert_eq!((scaled.width, scaled.height), (32, 24));
+        assert_eq!(scaled.nv12.len(), 32 * 24 * 3 / 2);
+        let (ref_rgba, rw, rh) =
+            bgra_to_rgba_scaled_pitch(&bgra, w * 4, w as u32, h as u32, 32, 24);
+        let reference =
+            rgba_to_nv12(&ref_rgba, rw as usize, rh as usize).expect("reference NV12");
+        let max_diff = scaled
+            .nv12
+            .iter()
+            .zip(&reference)
+            .map(|(a, b)| (*a as i32 - *b as i32).abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 6,
+            "skaleret NV12 afviger fra referencen: {max_diff}"
+        );
     }
 
     #[test]

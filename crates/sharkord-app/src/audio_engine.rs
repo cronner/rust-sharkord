@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -42,6 +42,8 @@ pub(crate) struct MicFilter {
     hp_prev_y: f32,
     noise_floor: f32,
     gate_gain: f32,
+    expander_open: bool,
+    manual_gate_open: bool,
     agc_gain: f32,
 }
 
@@ -53,12 +55,24 @@ impl MicFilter {
             hp_prev_y: 0.0,
             noise_floor: 0.004,
             gate_gain: 1.0,
+            expander_open: false,
+            manual_gate_open: false,
             agc_gain: 1.0,
         }
     }
 
+    pub(crate) fn set_config(&mut self, config: MicFilterConfig) {
+        self.config = config;
+    }
+
     pub(crate) fn process(&mut self, frame: &mut [f32]) {
         if frame.is_empty() {
+            return;
+        }
+        if !self.config.noise_suppression
+            && !self.config.noise_gate_enabled
+            && !self.config.auto_gain_control
+        {
             return;
         }
         if self.config.noise_suppression {
@@ -73,48 +87,76 @@ impl MicFilter {
             }
         }
         let mut sum = 0.0f32;
+        let mut peak = 0.0f32;
         for sample in frame.iter() {
             sum += *sample * *sample;
+            peak = peak.max(sample.abs());
         }
         let rms = (sum / frame.len() as f32).sqrt();
 
-        // Track the background noise floor slowly.
-        if rms < self.noise_floor {
-            self.noise_floor = self.noise_floor * 0.995 + rms * 0.005;
-        } else {
-            self.noise_floor = self.noise_floor * 0.9999 + rms * 0.0001;
-        }
+        // Track the background noise floor: follow drops quickly and rise
+        // very slowly, so steady background noise raises it but speech does not.
+        let floor_coeff = if rms < self.noise_floor { 0.03 } else { 0.0008 };
+        self.noise_floor += (rms - self.noise_floor) * floor_coeff;
         self.noise_floor = self.noise_floor.clamp(0.0002, 0.05);
 
+        // Gate with hysteresis so speech starts are not cut off and quiet
+        // noise between words stays closed.
         let mut target = 1.0f32;
         if self.config.noise_suppression {
             let floor = self.noise_floor.max(0.0005);
-            let closed = floor * 1.4;
-            let open = floor * 3.5;
-            let g = ((rms - closed) / (open - closed).max(1e-6)).clamp(0.0, 1.0);
-            target *= g;
-        }
-        if self.config.noise_gate_enabled {
-            let threshold = 10.0f32.powf(self.config.noise_gate_threshold_db / 20.0);
-            if rms < threshold {
+            let close_at = floor * 1.8;
+            let open_at = floor * 3.5;
+            if rms > open_at {
+                self.expander_open = true;
+            } else if rms < close_at {
+                self.expander_open = false;
+            }
+            if !self.expander_open {
                 target = 0.0;
             }
         }
-        let coeff = if target > self.gate_gain { 0.35 } else { 0.08 };
+        if self.config.noise_gate_enabled {
+            let threshold = 10.0f32.powf(self.config.noise_gate_threshold_db / 20.0);
+            // 6 dB hysteresis around the chosen threshold. This state is kept
+            // separate from the expander, so the two filters do not fight each
+            // other when both are enabled.
+            if rms >= threshold {
+                self.manual_gate_open = true;
+            } else if rms < threshold * 0.5 {
+                self.manual_gate_open = false;
+            }
+            if !self.manual_gate_open {
+                target = 0.0;
+            }
+        }
+        // Fast attack (open) and slower release (close).
+        let coeff = if target > self.gate_gain { 0.5 } else { 0.12 };
         self.gate_gain += (target - self.gate_gain) * coeff;
+        if target == 0.0 && self.gate_gain < 0.0005 {
+            self.gate_gain = 0.0;
+        }
 
         if self.config.auto_gain_control {
-            let desired = if rms > 0.001 {
-                (0.08 / rms).clamp(0.5, 4.0)
+            // Only adjust the gain on audible, gated speech, so silence and
+            // background noise do not pump the level up.
+            let gated = rms * self.gate_gain;
+            if self.gate_gain > 0.5 && gated > 0.002 {
+                let desired = (0.12 / gated).clamp(0.5, 4.0);
+                let agc_coeff = if desired < self.agc_gain { 0.08 } else { 0.015 };
+                self.agc_gain += (desired - self.agc_gain) * agc_coeff;
             } else {
-                1.0
-            };
-            self.agc_gain += (desired - self.agc_gain) * 0.02;
+                self.agc_gain += (1.0 - self.agc_gain) * 0.01;
+            }
         } else {
             self.agc_gain += (1.0 - self.agc_gain) * 0.1;
         }
 
-        let total = self.gate_gain * self.agc_gain;
+        // Simple peak limiter: turn the frame down instead of clipping it.
+        let mut total = self.gate_gain * self.agc_gain;
+        if peak > 1e-6 && peak * total > 0.98 {
+            total = 0.98 / peak;
+        }
         for sample in frame.iter_mut() {
             *sample = (*sample * total).clamp(-1.0, 1.0);
         }
@@ -124,11 +166,25 @@ impl MicFilter {
 pub struct MicHandle {
     muted: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    filters: Arc<Mutex<MicFilterConfig>>,
+    last_error: Arc<Mutex<Option<String>>>,
 }
 
 impl MicHandle {
     pub fn set_muted(&self, muted: bool) {
         self.muted.store(muted, Ordering::Relaxed);
+    }
+
+    /// Change the microphone filters while a call is running.
+    pub fn set_filters(&self, config: MicFilterConfig) {
+        if let Ok(mut current) = self.filters.lock() {
+            *current = config;
+        }
+    }
+
+    /// Take a device error reported by the audio driver, if any.
+    pub fn take_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|mut e| e.take())
     }
 
     pub fn stop(&self) {
@@ -221,9 +277,13 @@ pub fn start_mic(
 ) -> Result<MicHandle, String> {
     let muted = Arc::new(AtomicBool::new(initial_muted));
     let stop = Arc::new(AtomicBool::new(false));
+    let filters_shared = Arc::new(Mutex::new(filters));
+    let last_error = Arc::new(Mutex::new(None::<String>));
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
     let muted_clone = muted.clone();
     let stop_clone = stop.clone();
+    let filters_cb = filters_shared.clone();
+    let error_shared = last_error.clone();
 
     thread::Builder::new()
         .name("sharkord-mic".to_string())
@@ -281,15 +341,21 @@ pub fn start_mic(
             let tx_cb = tx.clone();
             let muted_cb = muted_clone.clone();
             let mut filter = MicFilter::new(filters);
+            let mut frame = vec![0.0f32; FRAME_SAMPLES];
 
             let mut push_samples = move |samples: &[f32]| {
                 mono48.clear();
                 resampler.process(samples, &mut mono48);
                 frame_buf.extend_from_slice(&mono48);
                 while frame_buf.len() >= FRAME_SAMPLES {
-                    let mut frame: Vec<f32> = frame_buf.drain(..FRAME_SAMPLES).collect();
+                    frame.copy_from_slice(&frame_buf[..FRAME_SAMPLES]);
+                    frame_buf.drain(..FRAME_SAMPLES);
                     if muted_cb.load(Ordering::Relaxed) {
                         continue;
+                    }
+                    // UI settings apply live, also during a call.
+                    if let Ok(cfg) = filters_cb.lock() {
+                        filter.set_config(*cfg);
                     }
                     filter.process(&mut frame);
                     let mut out = [0u8; 400];
@@ -316,14 +382,22 @@ pub fn start_mic(
             };
 
             let stream = match format {
-                SampleFormat::F32 => device.build_input_stream(
-                    &config,
-                    move |data: &[f32], _: &cpal::InputCallbackInfo| downmix(data),
-                    |_| {},
-                    None,
-                ),
+                SampleFormat::F32 => {
+                    let err_cb = error_shared.clone();
+                    device.build_input_stream(
+                        &config,
+                        move |data: &[f32], _: &cpal::InputCallbackInfo| downmix(data),
+                        move |err: cpal::StreamError| {
+                            if let Ok(mut slot) = err_cb.lock() {
+                                *slot = Some(err.to_string());
+                            }
+                        },
+                        None,
+                    )
+                }
                 SampleFormat::I16 => {
                     let mut scratch: Vec<f32> = Vec::new();
+                    let err_cb = error_shared.clone();
                     device.build_input_stream(
                         &config,
                         move |data: &[i16], _: &cpal::InputCallbackInfo| {
@@ -331,12 +405,17 @@ pub fn start_mic(
                             scratch.extend(data.iter().map(|s| *s as f32 / 32768.0));
                             downmix(&scratch);
                         },
-                        |_| {},
+                        move |err: cpal::StreamError| {
+                            if let Ok(mut slot) = err_cb.lock() {
+                                *slot = Some(err.to_string());
+                            }
+                        },
                         None,
                     )
                 }
                 SampleFormat::U16 => {
                     let mut scratch: Vec<f32> = Vec::new();
+                    let err_cb = error_shared.clone();
                     device.build_input_stream(
                         &config,
                         move |data: &[u16], _: &cpal::InputCallbackInfo| {
@@ -346,7 +425,67 @@ pub fn start_mic(
                             );
                             downmix(&scratch);
                         },
-                        |_| {},
+                        move |err: cpal::StreamError| {
+                            if let Ok(mut slot) = err_cb.lock() {
+                                *slot = Some(err.to_string());
+                            }
+                        },
+                        None,
+                    )
+                }
+                SampleFormat::F64 => {
+                    let mut scratch: Vec<f32> = Vec::new();
+                    let err_cb = error_shared.clone();
+                    device.build_input_stream(
+                        &config,
+                        move |data: &[f64], _: &cpal::InputCallbackInfo| {
+                            scratch.clear();
+                            scratch.extend(data.iter().map(|s| *s as f32));
+                            downmix(&scratch);
+                        },
+                        move |err: cpal::StreamError| {
+                            if let Ok(mut slot) = err_cb.lock() {
+                                *slot = Some(err.to_string());
+                            }
+                        },
+                        None,
+                    )
+                }
+                SampleFormat::I32 => {
+                    let mut scratch: Vec<f32> = Vec::new();
+                    let err_cb = error_shared.clone();
+                    device.build_input_stream(
+                        &config,
+                        move |data: &[i32], _: &cpal::InputCallbackInfo| {
+                            scratch.clear();
+                            scratch.extend(data.iter().map(|s| *s as f32 / 2_147_483_648.0));
+                            downmix(&scratch);
+                        },
+                        move |err: cpal::StreamError| {
+                            if let Ok(mut slot) = err_cb.lock() {
+                                *slot = Some(err.to_string());
+                            }
+                        },
+                        None,
+                    )
+                }
+                SampleFormat::U32 => {
+                    let mut scratch: Vec<f32> = Vec::new();
+                    let err_cb = error_shared.clone();
+                    device.build_input_stream(
+                        &config,
+                        move |data: &[u32], _: &cpal::InputCallbackInfo| {
+                            scratch.clear();
+                            scratch.extend(data.iter().map(|s| {
+                                (*s as f64 - 2_147_483_648.0) as f32 / 2_147_483_648.0
+                            }));
+                            downmix(&scratch);
+                        },
+                        move |err: cpal::StreamError| {
+                            if let Ok(mut slot) = err_cb.lock() {
+                                *slot = Some(err.to_string());
+                            }
+                        },
                         None,
                     )
                 }
@@ -378,7 +517,12 @@ pub fn start_mic(
         .map_err(|e| format!("kunne ikke starte mikrofontråd: {e}"))?;
 
     match ready_rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(Ok(())) => Ok(MicHandle { muted, stop }),
+        Ok(Ok(())) => Ok(MicHandle {
+            muted,
+            stop,
+            filters: filters_shared,
+            last_error,
+        }),
         Ok(Err(e)) => Err(e),
         Err(_) => Err("mikrofonen svarede ikke".to_string()),
     }
@@ -561,21 +705,44 @@ impl PcmPlayer {
     }
 }
 
+/// Playback gain for one stream key; streams without a stored gain play at 1.0.
+fn stream_gain(gains: &HashMap<String, f32>, stream: &str) -> f32 {
+    gains.get(stream).copied().unwrap_or(1.0)
+}
+
+/// Store the playback gain for one stream key, clamped to 0.0-2.0.
+/// A gain of 1.0 removes the entry so the stream uses the default.
+fn apply_stream_volume(gains: &mut HashMap<String, f32>, stream: &str, volume: f32) {
+    let volume = volume.clamp(0.0, 2.0);
+    if (volume - 1.0).abs() < 0.005 {
+        gains.remove(stream);
+    } else {
+        gains.insert(stream.to_string(), volume);
+    }
+}
+
 /// Speaker playback. Decodes Opus packets per remote stream and mixes them.
 pub struct AudioPlayer {
-    payload_tx: Sender<(String, Vec<u8>)>,
+    payload_tx: SyncSender<(String, Vec<u8>)>,
     muted: Arc<AtomicBool>,
+    /// Per-stream playback gain, keyed like the stream keys in the ring map.
+    gains: Arc<Mutex<HashMap<String, f32>>>,
+    last_error: Arc<Mutex<Option<String>>>,
     _stop_tx: Sender<()>,
 }
 
 impl AudioPlayer {
     pub fn new(device_name: Option<String>) -> Result<Self, String> {
         let muted = Arc::new(AtomicBool::new(false));
+        let last_error = Arc::new(Mutex::new(None::<String>));
         let ring: Arc<Mutex<HashMap<String, StreamBuf>>> = Arc::new(Mutex::new(HashMap::new()));
+        let gains: Arc<Mutex<HashMap<String, f32>>> = Arc::new(Mutex::new(HashMap::new()));
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         let muted_out = muted.clone();
         let ring_out = ring.clone();
+        let gains_out = gains.clone();
+        let error_out = last_error.clone();
 
         thread::Builder::new()
             .name("sharkord-speaker".to_string())
@@ -634,7 +801,9 @@ impl AudioPlayer {
                 let channels_usize = channels as usize;
                 let step = rate as f64 / SAMPLE_RATE as f64;
 
-                let mix = move |out: &mut [f32]| {
+                // Reused between callbacks so the realtime thread does not allocate.
+                let mut mixed: Vec<f32> = Vec::new();
+                let mut mix = move |out: &mut [f32]| {
                     let frames = out.len() / channels_usize.max(1);
                     if muted_out.load(Ordering::Relaxed) {
                         // Still consume a bit so latency does not grow while muted.
@@ -649,13 +818,16 @@ impl AudioPlayer {
                         }
                         return;
                     }
-                    let mut mixed = vec![0.0f32; frames];
+                    mixed.clear();
+                    mixed.resize(frames, 0.0);
                     if let Ok(mut map) = ring_out.lock() {
-                        for b in map.values_mut() {
+                        let gains = gains_out.lock().unwrap_or_else(|e| e.into_inner());
+                        for (key, b) in map.iter_mut() {
+                            let gain = stream_gain(&gains, key);
                             if step == 1.0 {
                                 for dst in mixed.iter_mut() {
                                     if let Some(v) = b.q.pop_front() {
-                                        *dst += v;
+                                        *dst += v * gain;
                                     }
                                 }
                             } else {
@@ -670,7 +842,7 @@ impl AudioPlayer {
                                     let frac = (b.pos - idx as f64) as f32;
                                     let a = b.q.get(idx).copied().unwrap_or(0.0);
                                     let next = b.q.get(idx + 1).copied().unwrap_or(a);
-                                    *dst += a + (next - a) * frac;
+                                    *dst += (a + (next - a) * frac) * gain;
                                     b.pos += step;
                                     let consume = b.pos.floor() as usize;
                                     if consume > 0 {
@@ -693,7 +865,12 @@ impl AudioPlayer {
                     }
                 };
 
-                let err_fn = |err| eprintln!("højttalerfejl: {err}");
+                let err_fn = move |err: cpal::StreamError| {
+                    eprintln!("højttalerfejl: {err}");
+                    if let Ok(mut slot) = error_out.lock() {
+                        *slot = Some(err.to_string());
+                    }
+                };
                 let stream: Result<cpal::Stream, String> = match format {
                     SampleFormat::F32 => device
                         .build_output_stream(
@@ -765,7 +942,7 @@ impl AudioPlayer {
             Err(_) => return Err("højttaleren svarede ikke".to_string()),
         }
 
-        let (payload_tx, payload_rx) = mpsc::channel::<(String, Vec<u8>)>();
+        let (payload_tx, payload_rx) = mpsc::sync_channel::<(String, Vec<u8>)>(256);
         let ring_dec = ring;
         thread::Builder::new()
             .name("sharkord-opus-decode".to_string())
@@ -808,6 +985,7 @@ impl AudioPlayer {
                             let _ = buf.q.drain(..excess);
                         }
                         map.retain(|_, b| now.duration_since(b.last) < Duration::from_secs(15));
+                        decoders.retain(|stream_key, _| map.contains_key(stream_key));
                     }
                 }
             })
@@ -816,6 +994,8 @@ impl AudioPlayer {
         Ok(AudioPlayer {
             payload_tx,
             muted,
+            gains,
+            last_error,
             _stop_tx: stop_tx,
         })
     }
@@ -831,11 +1011,25 @@ impl AudioPlayer {
         if payload.is_empty() {
             return;
         }
-        let _ = self.payload_tx.send((stream.to_string(), payload.to_vec()));
+        // Never block the network thread: if the decoder falls behind, drop
+        // the newest packet instead of growing memory without limit.
+        let _ = self.payload_tx.try_send((stream.to_string(), payload.to_vec()));
     }
 
     pub fn set_muted(&self, muted: bool) {
         self.muted.store(muted, Ordering::Relaxed);
+    }
+
+    /// Set the playback gain (0.0-2.0) for one remote stream key.
+    pub fn set_stream_volume(&self, stream: &str, volume: f32) {
+        if let Ok(mut map) = self.gains.lock() {
+            apply_stream_volume(&mut map, stream, volume);
+        }
+    }
+
+    /// Take a speaker device error reported by the audio driver, if any.
+    pub fn take_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|mut e| e.take())
     }
 }
 
@@ -876,6 +1070,29 @@ mod tests {
         }
         let rms = (sum_sq / total_samples as f64).sqrt();
         assert!(rms > 0.05, "rms too low: {rms}");
+    }
+
+    #[test]
+    fn stream_gain_is_per_stream_and_clamped() {
+        let mut gains = HashMap::new();
+        assert_eq!(stream_gain(&gains, "audio:1"), 1.0);
+
+        apply_stream_volume(&mut gains, "audio:1", 0.5);
+        apply_stream_volume(&mut gains, "audio:2", 1.5);
+        assert_eq!(stream_gain(&gains, "audio:1"), 0.5);
+        assert_eq!(stream_gain(&gains, "audio:2"), 1.5);
+        assert_eq!(stream_gain(&gains, "audio:3"), 1.0);
+
+        apply_stream_volume(&mut gains, "audio:4", 9.0);
+        apply_stream_volume(&mut gains, "audio:5", -3.0);
+        assert_eq!(stream_gain(&gains, "audio:4"), 2.0);
+        assert_eq!(stream_gain(&gains, "audio:5"), 0.0);
+
+        // Setting 100 % removes the entry; other streams keep their gain.
+        apply_stream_volume(&mut gains, "audio:1", 1.0);
+        assert!(!gains.contains_key("audio:1"));
+        assert_eq!(stream_gain(&gains, "audio:1"), 1.0);
+        assert_eq!(stream_gain(&gains, "audio:2"), 1.5);
     }
 
     #[test]
@@ -976,5 +1193,31 @@ mod filter_tests {
             gate.process(&mut out);
         }
         assert!(rms(&out) > 0.1, "loud signal should pass gate: {}", rms(&out));
+    }
+
+    #[test]
+    fn mic_filter_agc_limiter_avoids_clipping() {
+        let mut f = MicFilter::new(MicFilterConfig {
+            noise_suppression: false,
+            noise_gate_enabled: false,
+            noise_gate_threshold_db: -45.0,
+            auto_gain_control: true,
+        });
+        // Let the AGC boost a quiet voice, so its gain is well above 1.
+        let quiet: Vec<f32> = (0..960).map(|i| (i as f32 * 0.12).sin() * 0.02).collect();
+        for _ in 0..120 {
+            let mut q = quiet.clone();
+            f.process(&mut q);
+        }
+        // A sudden loud frame must be turned down smoothly by the limiter,
+        // not hard-clipped at 1.0 (which the final clamp would do without it).
+        let loud: Vec<f32> = (0..960).map(|i| (i as f32 * 0.12).sin() * 0.9).collect();
+        let mut out = loud.clone();
+        f.process(&mut out);
+        let peak = out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(
+            peak > 0.9 && peak <= 0.981,
+            "limiter should hold the peak just below clipping: {peak}"
+        );
     }
 }

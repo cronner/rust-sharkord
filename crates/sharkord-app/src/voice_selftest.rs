@@ -135,7 +135,18 @@ async fn pump(
     done(w)
 }
 
+/// The self-test creates fixed test accounts, so it may only talk to a
+/// server on this computer.
+fn is_local_base(base: &str) -> bool {
+    sharkord_core::url::is_loopback_host(sharkord_core::url::host_of(base))
+}
+
 pub async fn run(base: &str) -> Result<(), String> {
+    if !is_local_base(base) {
+        return Err(
+            "--voice-test virker kun mod localhost (brug fx http://127.0.0.1:4992)".to_string(),
+        );
+    }
     let token_a = http::login(base, "probea", PASSWORD, None)
         .await
         .map_err(|e| format!("login probea: {e}"))?;
@@ -426,7 +437,7 @@ fn drain(a: &mut VoiceEngine, b: &mut VoiceEngine, w: &mut Watch) {
 
 fn dummy_engine() -> VoiceEngine {
     let (cmd_tx, _) = tokio::sync::mpsc::unbounded_channel();
-    let (_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_tx, ev_rx) = tokio::sync::mpsc::channel(1);
     VoiceEngine {
         cmd_tx,
         ev_rx,

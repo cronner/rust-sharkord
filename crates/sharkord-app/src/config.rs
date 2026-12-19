@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,13 @@ pub struct Prefs {
     pub auto_join_last_channel: bool,
     pub voice_chat_follows_voice: bool,
     pub close_voice_chat_on_leave: bool,
+    // Voice call header options (the top icons of the web client).
+    pub hide_non_video_participants: bool,
+    pub display_user_banners: bool,
+    pub always_show_voice_controls: bool,
+    pub hide_own_screen_share: bool,
+    /// Per-user playback gain (0.0-2.0), keyed by user id as text.
+    pub user_volumes: HashMap<String, f32>,
     pub freeze_animated_avatars: bool,
     pub auto_load_youtube_embeds: bool,
     pub always_show_all_embeds: bool,
@@ -104,6 +112,11 @@ impl Default for Prefs {
             auto_join_last_channel: false,
             voice_chat_follows_voice: true,
             close_voice_chat_on_leave: false,
+            hide_non_video_participants: false,
+            display_user_banners: true,
+            always_show_voice_controls: true,
+            hide_own_screen_share: false,
+            user_volumes: HashMap::new(),
             freeze_animated_avatars: false,
             auto_load_youtube_embeds: true,
             always_show_all_embeds: false,
@@ -125,8 +138,15 @@ pub struct StoredConfig {
     pub base_url: String,
     #[serde(default)]
     pub identity: String,
-    #[serde(default)]
+    /// Login token for `base_url`; only written protected (see `token_protected`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    /// Normalized server URL that the saved token belongs to.
+    #[serde(default)]
+    pub token_base_url: String,
+    /// The saved token encrypted for the current Windows user (DPAPI), as hex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_protected: Option<String>,
     #[serde(default)]
     pub prefs: Prefs,
 }
@@ -139,11 +159,136 @@ fn config_path() -> PathBuf {
     dir.join("sharkord-rust").join("config.json")
 }
 
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim();
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    let bytes = text.as_bytes();
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    for pair in bytes.chunks_exact(2) {
+        out.push((val(pair[0])? << 4) | val(pair[1])?);
+    }
+    Some(out)
+}
+
+/// Encrypt a token for the current Windows user with DPAPI, so another user
+/// on the same computer cannot read it from config.json.
+#[cfg(windows)]
+fn protect_token(token: &str) -> Option<String> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN,
+    };
+    unsafe {
+        let bytes = token.as_bytes();
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: bytes.len() as u32,
+            pbData: bytes.as_ptr() as *mut u8,
+        };
+        let mut output = CRYPT_INTEGER_BLOB::default();
+        CryptProtectData(
+            &input,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+        .ok()?;
+        if output.pbData.is_null() {
+            return None;
+        }
+        let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize);
+        let hex = hex_encode(slice);
+        let _ = LocalFree(HLOCAL(output.pbData as *mut core::ffi::c_void));
+        Some(hex)
+    }
+}
+
+#[cfg(windows)]
+fn unprotect_token(hex: &str) -> Option<String> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN,
+    };
+    let raw = hex_decode(hex)?;
+    if raw.is_empty() {
+        return None;
+    }
+    unsafe {
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: raw.len() as u32,
+            pbData: raw.as_ptr() as *mut u8,
+        };
+        let mut output = CRYPT_INTEGER_BLOB::default();
+        CryptUnprotectData(
+            &input,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+        .ok()?;
+        if output.pbData.is_null() {
+            return None;
+        }
+        let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize);
+        let text = String::from_utf8(slice.to_vec()).ok();
+        let _ = LocalFree(HLOCAL(output.pbData as *mut core::ffi::c_void));
+        text
+    }
+}
+
+#[cfg(not(windows))]
+fn protect_token(_token: &str) -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+fn unprotect_token(_hex: &str) -> Option<String> {
+    None
+}
+
 pub fn load() -> StoredConfig {
     let mut cfg: StoredConfig = std::fs::read_to_string(config_path())
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
+    if cfg.token.as_deref().map_or(true, |t| t.is_empty()) {
+        if let Some(protected) = cfg.token_protected.as_deref() {
+            cfg.token = unprotect_token(protected);
+        }
+    }
+    if cfg.token.as_deref().is_some_and(|t| !t.is_empty()) {
+        // Legacy configs had a plaintext token without a bound server URL.
+        // Bind it to the stored URL and migrate it to protected storage now.
+        if cfg.token_base_url.is_empty() && !cfg.base_url.is_empty() {
+            cfg.token_base_url = cfg.base_url.trim().to_string();
+        }
+        if cfg.token_protected.is_none() {
+            save(&cfg);
+        }
+    }
     let codec = cfg.prefs.screen_codec.trim().to_ascii_lowercase();
     cfg.prefs.screen_codec = if codec == "av1" {
         "av1".to_string()
@@ -158,7 +303,91 @@ pub fn save(config: &StoredConfig) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(text) = serde_json::to_string_pretty(config) {
-        let _ = std::fs::write(path, text);
+    let mut out = config.clone();
+    match config.token.as_deref().filter(|t| !t.is_empty()) {
+        Some(token) => {
+            if let Some(protected) = protect_token(token) {
+                out.token_protected = Some(protected);
+                out.token = None;
+            }
+        }
+        None => {
+            out.token_protected = None;
+        }
+    }
+    let Ok(text) = serde_json::to_string_pretty(&out) else {
+        return;
+    };
+    // Write to a temporary file first so a crash cannot leave a half config.
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, text).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod compat_tests {
+    use super::*;
+
+    #[test]
+    fn old_config_without_new_prefs_still_loads() {
+        // Older config files have no voice-header fields and no user_volumes.
+        let json = r#"{
+            "base_url": "https://chat.example",
+            "identity": "user",
+            "prefs": {
+                "microphone_id": "mic-1",
+                "noise_suppression": "strong",
+                "last_channel_id": 5
+            }
+        }"#;
+        let cfg: StoredConfig = serde_json::from_str(json).expect("old config loads");
+        assert_eq!(cfg.base_url, "https://chat.example");
+        assert_eq!(cfg.identity, "user");
+        assert_eq!(cfg.prefs.microphone_id, "mic-1");
+        assert_eq!(cfg.prefs.noise_suppression, "strong");
+        assert_eq!(cfg.prefs.last_channel_id, Some(5));
+        assert!(cfg.prefs.user_volumes.is_empty());
+        assert!(!cfg.prefs.hide_non_video_participants);
+        assert!(cfg.prefs.display_user_banners);
+        assert!(cfg.prefs.always_show_voice_controls);
+        assert!(!cfg.prefs.hide_own_screen_share);
+        // Existing values are kept; everything else falls back to defaults.
+        let mut expected = Prefs::default();
+        expected.microphone_id = "mic-1".to_string();
+        expected.noise_suppression = "strong".to_string();
+        expected.last_channel_id = Some(5);
+        assert_eq!(cfg.prefs, expected);
+    }
+
+    #[test]
+    fn config_without_prefs_uses_defaults() {
+        let cfg: StoredConfig =
+            serde_json::from_str(r#"{"base_url": "https://chat.example"}"#).expect("minimal config loads");
+        assert_eq!(cfg.prefs, Prefs::default());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_is_protected_for_current_user() {
+        let token = "test-token-123.abc.def";
+        let protected = protect_token(token).expect("DPAPI protect");
+        assert_ne!(protected, token);
+        assert!(!protected.contains(token));
+        assert_eq!(unprotect_token(&protected).as_deref(), Some(token));
+    }
+
+    #[test]
+    fn hex_roundtrip() {
+        let bytes = [0u8, 1, 15, 16, 127, 128, 255];
+        assert_eq!(hex_decode(&hex_encode(&bytes)).as_deref(), Some(&bytes[..]));
+        assert!(hex_decode("xyz").is_none());
     }
 }

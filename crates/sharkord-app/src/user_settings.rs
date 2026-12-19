@@ -765,7 +765,7 @@ impl UserSettingsPanel {
                 );
             });
         ui.label(
-            egui::RichText::new("Filtret bruges næste gang, du går ind i en stemmekanal.")
+            egui::RichText::new("Ændringer virker med det samme – også mens du er i en stemmekanal.")
                 .color(MUTED)
                 .size(11.0),
         );

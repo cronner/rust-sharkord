@@ -6,7 +6,7 @@
 //! support DXVA (H.264, HEVC, VP9, AV1, ...) decode on the GPU. Frames are then
 //! copied to system memory and uploaded to an egui texture.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -17,6 +17,10 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::worker::UiCommand;
 
 const ERROR_COLOR: egui::Color32 = egui::Color32::from_rgb(230, 90, 90);
+/// Upper bounds so attachment caches cannot grow without limit.
+const MAX_IMAGE_TEXTURES: usize = 256;
+const MAX_FULL_TEXTURES: usize = 16;
+const MAX_VIDEO_PLAYERS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKind {
@@ -170,6 +174,9 @@ pub struct MediaStore {
     full_textures: HashMap<String, egui::TextureHandle>,
     full_image_errors: HashMap<String, String>,
     players: HashMap<String, PlayerEntry>,
+    texture_order: VecDeque<String>,
+    full_order: VecDeque<String>,
+    player_order: VecDeque<String>,
     /// When false, video playback uses software decoding only.
     pub hardware_acceleration: bool,
     /// Selected graphics adapter name; empty lets Windows choose.
@@ -185,6 +192,9 @@ impl Default for MediaStore {
             full_textures: HashMap::new(),
             full_image_errors: HashMap::new(),
             players: HashMap::new(),
+            texture_order: VecDeque::new(),
+            full_order: VecDeque::new(),
+            player_order: VecDeque::new(),
             hardware_acceleration: true,
             gpu_name: String::new(),
         }
@@ -299,6 +309,18 @@ impl MediaStore {
                         egui::TextureOptions::LINEAR,
                     );
                     self.textures.insert(key.clone(), tex);
+                    self.texture_order.push_back(key.clone());
+                    while self.textures.len() > MAX_IMAGE_TEXTURES {
+                        let Some(old) = self.texture_order.pop_front() else {
+                            break;
+                        };
+                        if old == key {
+                            self.texture_order.push_back(old);
+                            break;
+                        }
+                        self.textures.remove(&old);
+                        self.image_errors.remove(&old);
+                    }
                 }
                 Err(e) => {
                     self.image_errors.insert(key.clone(), e);
@@ -364,6 +386,18 @@ impl MediaStore {
                 let id = tex.id();
                 let dims = egui::vec2(size[0] as f32, size[1] as f32);
                 self.full_textures.insert(path.to_string(), tex);
+                self.full_order.push_back(path.to_string());
+                while self.full_textures.len() > MAX_FULL_TEXTURES {
+                    let Some(old) = self.full_order.pop_front() else {
+                        break;
+                    };
+                    if old == path {
+                        self.full_order.push_back(old);
+                        break;
+                    }
+                    self.full_textures.remove(&old);
+                    self.full_image_errors.remove(&old);
+                }
                 Ok((id, dims))
             }
             Err(e) => {
@@ -485,6 +519,19 @@ impl MediaStore {
         let key = path.to_string_lossy().to_string();
         let allow_hw = self.hardware_acceleration;
         let gpu_name = self.gpu_name.clone();
+        if !self.players.contains_key(&key) {
+            self.player_order.push_back(key.clone());
+            while self.players.len() >= MAX_VIDEO_PLAYERS {
+                let Some(old) = self.player_order.pop_front() else {
+                    break;
+                };
+                if old == key {
+                    self.player_order.push_back(old);
+                    break;
+                }
+                self.players.remove(&old);
+            }
+        }
         let entry = self.players.entry(key.clone()).or_default();
         ui.horizontal(|ui| {
             ui.label("🎬");
@@ -544,6 +591,19 @@ fn load_image_scaled(
     max_w: u32,
     max_h: u32,
 ) -> Result<([usize; 2], Vec<u8>), String> {
+    // Read only the header first and reject huge images before decoding them.
+    let dims = image::ImageReader::open(path)
+        .map_err(|e| e.to_string())?
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?
+        .into_dimensions()
+        .map_err(|e| e.to_string())?;
+    if !crate::images::image_within_limits(dims.0, dims.1) {
+        return Err(format!(
+            "billedet er for stort ({}x{} pixel)",
+            dims.0, dims.1
+        ));
+    }
     let img = image::open(path).map_err(|e| e.to_string())?;
     let img = if img.width() > max_w || img.height() > max_h {
         img.thumbnail(max_w, max_h)
@@ -1065,6 +1125,10 @@ mod win {
                     buffer
                         .Lock(&mut ptr, None, Some(&mut len))
                         .map_err(|e| format!("Lock: {e}"))?;
+                    if ptr.is_null() || len == 0 {
+                        let _ = buffer.Unlock();
+                        continue;
+                    }
                     let data = std::slice::from_raw_parts(ptr, len as usize);
                     let converted = match self.format {
                         DecodeFormat::Rgb32 => convert_rgb32(data, self.width, self.height),
@@ -1204,6 +1268,10 @@ mod win {
                     buffer
                         .Lock(&mut ptr, None, Some(&mut len))
                         .map_err(|e| format!("lyd lock: {e}"))?;
+                    if ptr.is_null() || len == 0 {
+                        let _ = buffer.Unlock();
+                        continue;
+                    }
                     let data = std::slice::from_raw_parts(ptr, len as usize);
                     let mut out = Vec::with_capacity(data.len() / 2);
                     for chunk in data.chunks_exact(2) {

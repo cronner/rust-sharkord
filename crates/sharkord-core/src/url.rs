@@ -1,11 +1,52 @@
+/// Host part of a URL or `host[:port][/path]` input (without scheme, brackets
+/// or port).
+pub fn host_of(input: &str) -> &str {
+    let trimmed = input.trim();
+    let rest = trimmed
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(trimmed);
+    let authority = rest.split('/').next().unwrap_or("");
+    if let Some(stripped) = authority.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or("")
+    } else if let Some((h, port)) = authority.rsplit_once(':') {
+        if port.chars().all(|c| c.is_ascii_digit()) {
+            h
+        } else {
+            authority
+        }
+    } else {
+        authority
+    }
+}
+
+/// True for `localhost` and loopback IP addresses (127.0.0.0/8, ::1).
+pub fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let trimmed = host.trim_matches(|c| c == '[' || c == ']');
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
 /// Add a scheme if missing and drop trailing slashes.
+/// Missing schemes become `https://`, except for loopback hosts (localhost,
+/// 127.0.0.1, ::1) where the local default is plain HTTP.
 pub fn normalize_base_url(input: &str) -> String {
     let mut s = input.trim().to_string();
     if s.is_empty() {
         s = "http://localhost:4991".to_string();
     }
     if !s.starts_with("http://") && !s.starts_with("https://") {
-        s = format!("http://{s}");
+        let scheme = if is_loopback_host(host_of(&s)) {
+            "http"
+        } else {
+            "https"
+        };
+        s = format!("{scheme}://{s}");
     }
     while s.ends_with('/') {
         s.pop();
@@ -32,8 +73,24 @@ mod tests {
     #[test]
     fn normalizes_urls() {
         assert_eq!(normalize_base_url(""), "http://localhost:4991");
-        assert_eq!(normalize_base_url("example.com/"), "http://example.com");
+        assert_eq!(normalize_base_url("example.com/"), "https://example.com");
+        assert_eq!(normalize_base_url("localhost:4991"), "http://localhost:4991");
+        assert_eq!(normalize_base_url("127.0.0.1:4992"), "http://127.0.0.1:4992");
+        assert_eq!(normalize_base_url("[::1]:4992"), "http://[::1]:4992");
+        assert_eq!(normalize_base_url("127.evil.com"), "https://127.evil.com");
         assert_eq!(normalize_base_url("https://a.b//"), "https://a.b");
+    }
+
+    #[test]
+    fn parses_hosts_and_loopback() {
+        assert_eq!(host_of("https://chat.example:8443/x"), "chat.example");
+        assert_eq!(host_of("localhost:4991"), "localhost");
+        assert_eq!(host_of("[::1]:4992"), "::1");
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("::1"));
+        assert!(!is_loopback_host("127.evil.com"));
+        assert!(!is_loopback_host("chat.example"));
     }
 
     #[test]

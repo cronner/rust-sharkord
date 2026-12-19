@@ -38,6 +38,10 @@ pub enum UiCommand {
         sound_muted: bool,
     },
     LeaveVoice,
+    /// Live update of the microphone noise filters while in voice.
+    SetMicFilters(crate::audio_engine::MicFilterConfig),
+    /// Live update of one remote user's playback volume.
+    SetUserVolume { user_id: i64, volume: f32 },
     UpdateVoiceState {
         channel_id: i64,
         mic_muted: bool,
@@ -51,8 +55,14 @@ pub enum UiCommand {
         audio_enabled: bool,
         quality: ScreenQuality,
         target: crate::video_codec::CaptureTarget,
+        codec: crate::video_codec::VideoCodec,
     },
-    ToggleCamera,
+    ToggleCamera {
+        webcam_id: String,
+        width: u32,
+        height: u32,
+        fps: u32,
+    },
     Disconnect,
     /// Generic tRPC query whose result is routed back by `key` (settings panels).
     RpcQuery {
@@ -158,7 +168,11 @@ pub enum UiEvent {
         token: String,
         logo: Option<Value>,
     },
-    ConnectError(String),
+    ConnectError {
+        message: String,
+        /// True when the saved login is no longer valid (HTTP 401/403).
+        auth_failed: bool,
+    },
     NeedsServerPassword {
         base_url: String,
         token: String,
@@ -220,7 +234,11 @@ pub enum UiEvent {
     },
 }
 
-pub fn spawn_worker(mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>, ev_tx: Sender<UiEvent>) {
+pub fn spawn_worker(
+    mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
+    ev_tx: Sender<UiEvent>,
+    frames: crate::voice_engine::SharedFrames,
+) {
     std::thread::Builder::new()
         .name("sharkord-core".to_string())
         .spawn(move || {
@@ -230,13 +248,14 @@ pub fn spawn_worker(mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>, ev_tx: Sende
             {
                 Ok(rt) => rt,
                 Err(e) => {
-                    let _ = ev_tx.send(UiEvent::ConnectError(format!(
-                        "kunne ikke starte netværkstråd: {e}"
-                    )));
+                    let _ = ev_tx.send(UiEvent::ConnectError {
+                        message: format!("kunne ikke starte netværkstråd: {e}"),
+                        auth_failed: false,
+                    });
                     return;
                 }
             };
-            rt.block_on(worker_main(&mut cmd_rx, &ev_tx));
+            rt.block_on(worker_main(&mut cmd_rx, &ev_tx, frames));
         })
         .expect("spawn network thread");
 }
@@ -259,11 +278,29 @@ async fn do_connect(
     let base = sharkord_core::url::normalize_base_url(&base_url);
 
     let token = match saved_token {
-        Some(t) if !t.is_empty() => t,
+        Some(t) if !t.is_empty() => {
+            // A stored token is bound to the server it was issued for.
+            let cfg = crate::config::load();
+            if !cfg.token_base_url.is_empty()
+                && sharkord_core::url::normalize_base_url(&cfg.token_base_url) != base
+            {
+                let _ = ev.send(UiEvent::ConnectError {
+                    message: "den gemte adgangsnøgle hører til en anden server – log ind igen."
+                        .to_string(),
+                    auth_failed: true,
+                });
+                return None;
+            }
+            t
+        }
         _ => match http::login(&base, &identity, &password, Some(&invite)).await {
             Ok(t) => t,
             Err(e) => {
-                let _ = ev.send(UiEvent::ConnectError(e.to_string()));
+                let text = e.to_string();
+                let _ = ev.send(UiEvent::ConnectError {
+                    auth_failed: is_auth_error(&text),
+                    message: text,
+                });
                 return None;
             }
         },
@@ -286,10 +323,37 @@ async fn do_connect(
             None
         }
         Err(e) => {
-            let _ = ev.send(UiEvent::ConnectError(e.to_string()));
+            let text = e.to_string();
+            let _ = ev.send(UiEvent::ConnectError {
+                auth_failed: is_auth_error(&text),
+                message: text,
+            });
             None
         }
     }
+}
+
+/// True when an error means the saved login is no longer valid (so it should be
+/// deleted). Network errors, timeouts and malformed server responses keep the
+/// saved login for a retry.
+pub(crate) fn is_auth_error(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    if lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("login failed")
+        || lower.contains("invalid credentials")
+        || lower.contains("invalid token")
+        || lower.contains("token expired")
+        || lower.contains("not authenticated")
+    {
+        return true;
+    }
+    // Match HTTP status codes as whole numbers so ports and sizes do not
+    // trigger a logout. "ugyldigt svar fra serveren" (malformed response) must
+    // not be treated as an authentication failure.
+    lower
+        .split(|c: char| !c.is_ascii_digit())
+        .any(|tok| tok == "401" || tok == "403")
 }
 
 async fn next_session_event(
@@ -351,6 +415,7 @@ async fn admin_mutate(
 async fn worker_main(
     cmd_rx: &mut mpsc::UnboundedReceiver<UiCommand>,
     ev_tx: &Sender<UiEvent>,
+    frames: crate::voice_engine::SharedFrames,
 ) {
     let mut session: Option<Session> = None;
     let mut events: Option<mpsc::UnboundedReceiver<SessionEvent>> = None;
@@ -453,6 +518,7 @@ async fn worker_main(
                         if let Some(eng) = engine.take() {
                             eng.shutdown().await;
                         }
+                        crate::voice_engine::clear_frames(&frames);
                         sharing_screen = false;
                         webcam_enabled = false;
                         if let Some(s) = session.as_ref() {
@@ -490,6 +556,7 @@ async fn worker_main(
                                         mic_muted,
                                         sound_muted,
                                         &prefs.gpu_name,
+                                        frames.clone(),
                                     ) {
                                         Ok(eng) => engine = Some(eng),
                                         Err(e) => {
@@ -574,18 +641,17 @@ async fn worker_main(
                             }
                         }
                     }
-                    UiCommand::ToggleScreenShare { audio_pid, audio_enabled, quality, target } => match engine.as_ref() {
+                    UiCommand::ToggleScreenShare { audio_pid, audio_enabled, quality, target, codec } => match engine.as_ref() {
                         Some(eng) => {
                             let _ = if sharing_screen {
                                 eng.cmd_tx.send(EngineCommand::StopScreenShare)
                             } else {
-                                let prefs = crate::config::load().prefs;
                                 eng.cmd_tx.send(EngineCommand::StartScreenShare {
                                     audio_pid,
                                     audio_enabled,
                                     quality,
                                     target,
-                                    codec: crate::video_codec::VideoCodec::from_pref(&prefs.screen_codec),
+                                    codec,
                                 })
                             };
                         }
@@ -595,22 +661,21 @@ async fn worker_main(
                             ));
                         }
                     },
-                    UiCommand::ToggleCamera => match engine.as_ref() {
+                    UiCommand::ToggleCamera { webcam_id, width, height, fps } => match engine.as_ref() {
                         Some(eng) => {
                             let _ = if webcam_enabled {
                                 eng.cmd_tx.send(EngineCommand::StopCamera)
                             } else {
-                                let prefs = crate::config::load().prefs;
                                 let cameras = crate::video_codec::list_cameras();
                                 let device_index = cameras
                                     .iter()
-                                    .position(|c| c == &prefs.webcam_id)
+                                    .position(|c| c == &webcam_id)
                                     .unwrap_or(0);
                                 eng.cmd_tx.send(EngineCommand::StartCamera {
                                     device_index,
-                                    width: prefs.webcam_width,
-                                    height: prefs.webcam_height,
-                                    fps: prefs.webcam_fps,
+                                    width,
+                                    height,
+                                    fps,
                                 })
                             };
                         }
@@ -624,6 +689,7 @@ async fn worker_main(
                         if let Some(eng) = engine.take() {
                             eng.shutdown().await;
                         }
+                        crate::voice_engine::clear_frames(&frames);
                         joined_channel = None;
                         sharing_screen = false;
                         webcam_enabled = false;
@@ -649,10 +715,23 @@ async fn worker_main(
                             }
                         }
                     }
+                    UiCommand::SetMicFilters(filters) => {
+                        if let Some(eng) = engine.as_ref() {
+                            let _ = eng.cmd_tx.send(EngineCommand::SetMicFilters(filters));
+                        }
+                    }
+                    UiCommand::SetUserVolume { user_id, volume } => {
+                        if let Some(eng) = engine.as_ref() {
+                            let _ = eng
+                                .cmd_tx
+                                .send(EngineCommand::SetUserVolume { user_id, volume });
+                        }
+                    }
                     UiCommand::Disconnect => {
                         if let Some(eng) = engine.take() {
                             eng.shutdown().await;
                         }
+                        crate::voice_engine::clear_frames(&frames);
                         joined_channel = None;
                         sharing_screen = false;
                         webcam_enabled = false;
@@ -1010,6 +1089,7 @@ async fn worker_main(
                         if let Some(eng) = engine.take() {
                             eng.shutdown().await;
                         }
+                        crate::voice_engine::clear_frames(&frames);
                         joined_channel = None;
                         sharing_screen = false;
                         webcam_enabled = false;
@@ -1026,6 +1106,7 @@ async fn worker_main(
                     // spin on the closed channel, and tell the UI if the engine did
                     // not already report why it stopped.
                     engine = None;
+                    crate::voice_engine::clear_frames(&frames);
                     sharing_screen = false;
                     webcam_enabled = false;
                     let _ = ev_tx.send(UiEvent::VoiceEngine(EngineEvent::State {
@@ -1041,6 +1122,9 @@ async fn worker_main(
                 if let Some(ev) = ev {
                     if matches!(ev, EngineEvent::Error(_)) {
                         engine_reported_error = true;
+                    }
+                    if let EngineEvent::VideoClosed { key } = &ev {
+                        crate::voice_engine::remove_frame(&frames, key);
                     }
                     if let EngineEvent::State {
                         sharing_screen: new_screen,
@@ -1071,5 +1155,24 @@ async fn worker_main(
                 // handled at the top of the loop
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_auth_error;
+
+    #[test]
+    fn auth_error_classification() {
+        assert!(is_auth_error("HTTP 401 Unauthorized"));
+        assert!(is_auth_error("login failed: forkert kode"));
+        assert!(is_auth_error("UNAUTHORIZED"));
+        assert!(!is_auth_error("ugyldigt svar fra serveren: expected value"));
+        assert!(!is_auth_error(
+            "tcp connect error: Connection refused (os error 10061)"
+        ));
+        assert!(!is_auth_error("HTTP 500 Internal Server Error"));
+        assert!(!is_auth_error("timeout after 10s"));
+        assert!(!is_auth_error("kunne ikke forbinde til port 4010"));
     }
 }

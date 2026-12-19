@@ -76,9 +76,17 @@ pub async fn login(
     protocol::parse_login_response(status, &text).map_err(NetError::Login)
 }
 
+/// Upper limit for files fetched into memory (images, registry JSON, ...).
+const MAX_FETCH_BYTES: usize = 16 * 1024 * 1024;
+/// Upper limit for a file downloaded to disk (attachments).
+const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Download a file (for example an attachment from `/public/<name>`) to `dest`.
+/// The size is capped and the data is written streamed to a temporary file
+/// that is moved into place only when the download completes.
 pub async fn download_to(url: &str, dest: &std::path::Path) -> Result<(), NetError> {
-    let res = reqwest::Client::builder()
+    use std::io::Write as _;
+    let mut res = reqwest::Client::builder()
         .timeout(Duration::from_secs(600))
         .build()
         .map_err(|e| NetError::Http(e.to_string()))?
@@ -89,14 +97,56 @@ pub async fn download_to(url: &str, dest: &std::path::Path) -> Result<(), NetErr
     if !res.status().is_success() {
         return Err(NetError::Http(format!("GET {url}: HTTP {}", res.status())));
     }
-    let bytes = res
-        .bytes()
-        .await
-        .map_err(|e| NetError::Http(e.to_string()))?;
+    if res.content_length().is_some_and(|n| n > MAX_DOWNLOAD_BYTES) {
+        return Err(NetError::Http("filen er for stor".to_string()));
+    }
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| NetError::Http(e.to_string()))?;
     }
-    std::fs::write(dest, &bytes).map_err(|e| NetError::Http(e.to_string()))?;
+    static PART_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = PART_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.{}.{}.part",
+        dest.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "download".to_string()),
+        std::process::id(),
+        seq
+    );
+    let tmp = dest.with_file_name(tmp_name);
+    let mut file = std::fs::File::create(&tmp).map_err(|e| NetError::Http(e.to_string()))?;
+    let mut total: u64 = 0;
+    loop {
+        match res.chunk().await {
+            Ok(Some(chunk)) => {
+                total += chunk.len() as u64;
+                if total > MAX_DOWNLOAD_BYTES {
+                    drop(file);
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(NetError::Http("filen er for stor".to_string()));
+                }
+                if let Err(e) = file.write_all(&chunk) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(NetError::Http(e.to_string()));
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(NetError::Http(e.to_string()));
+            }
+        }
+    }
+    drop(file);
+    // `rename` replaces an existing file on Windows (MoveFileEx with
+    // MOVEFILE_REPLACE_EXISTING), so a complete old file stays intact if the
+    // move itself fails.
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(NetError::Http(e.to_string()));
+    }
     Ok(())
 }
 
@@ -180,8 +230,9 @@ pub async fn upload_file(
 
 
 /// Fetch raw bytes from an absolute URL (images, marketplace registry, ...).
+/// Stops reading as soon as the response passes the size limit.
 pub async fn fetch_bytes(url: &str) -> Result<Vec<u8>, NetError> {
-    let res = reqwest::Client::builder()
+    let mut res = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| NetError::Http(e.to_string()))?
@@ -192,14 +243,26 @@ pub async fn fetch_bytes(url: &str) -> Result<Vec<u8>, NetError> {
     if !res.status().is_success() {
         return Err(NetError::Http(format!("GET {url}: HTTP {}", res.status())));
     }
-    let bytes = res
-        .bytes()
-        .await
-        .map_err(|e| NetError::Http(e.to_string()))?;
-    if bytes.len() > 16 * 1024 * 1024 {
+    if res
+        .content_length()
+        .is_some_and(|n| n > MAX_FETCH_BYTES as u64)
+    {
         return Err(NetError::Http("filen er for stor".to_string()));
     }
-    Ok(bytes.to_vec())
+    let mut bytes: Vec<u8> = Vec::new();
+    loop {
+        match res.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len() + chunk.len() > MAX_FETCH_BYTES {
+                    return Err(NetError::Http("filen er for stor".to_string()));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(e) => return Err(NetError::Http(e.to_string())),
+        }
+    }
+    Ok(bytes)
 }
 
 /// Build the public URL for a server file object (`{ name, _accessToken?, _accessTokenExpiresAt? }`).
@@ -212,7 +275,7 @@ pub fn public_file_url(base: &str, file: &Value) -> Option<String> {
     let mut url = format!("{base}/public/{}", encode_file_name(name));
     if let Some(token) = file.get("_accessToken").and_then(Value::as_str) {
         url.push_str("?accessToken=");
-        url.push_str(token);
+        url.push_str(&encode_file_name(token));
         if let Some(expires) = file.get("_accessTokenExpiresAt").and_then(Value::as_i64) {
             url.push_str(&format!("&expires={expires}"));
         }

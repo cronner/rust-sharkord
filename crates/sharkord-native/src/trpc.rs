@@ -93,22 +93,22 @@ impl TrpcClient {
                         | TrpcIncoming::Ignore
                         | TrpcIncoming::Started { .. } => {}
                         TrpcIncoming::Data { id, data } => {
-                            let sub_tx = subs_r.lock().unwrap().get(&id).cloned();
+                            let sub_tx = subs_r.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned();
                             if let Some(tx) = sub_tx {
                                 let _ = tx.send(Ok(data));
-                            } else if let Some(tx) = pending_r.lock().unwrap().remove(&id) {
+                            } else if let Some(tx) = pending_r.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
                                 let _ = tx.send(Ok(data));
                             }
                         }
                         TrpcIncoming::Stopped { id } => {
-                            subs_r.lock().unwrap().remove(&id);
+                            subs_r.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
                         }
                         TrpcIncoming::Error { id: Some(id), code, message } => {
                             let err = TrpcError::Server { code, message };
-                            let sub_tx = subs_r.lock().unwrap().remove(&id);
+                            let sub_tx = subs_r.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
                             if let Some(tx) = sub_tx {
                                 let _ = tx.send(Err(err));
-                            } else if let Some(tx) = pending_r.lock().unwrap().remove(&id) {
+                            } else if let Some(tx) = pending_r.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
                                 let _ = tx.send(Err(err));
                             }
                         }
@@ -135,12 +135,12 @@ impl TrpcClient {
                 }
             }
 
-            let mut p = pending_r.lock().unwrap();
+            let mut p = pending_r.lock().unwrap_or_else(|e| e.into_inner());
             for (_, tx) in p.drain() {
                 let _ = tx.send(Err(TrpcError::Disconnected(reason.clone())));
             }
             drop(p);
-            subs_r.lock().unwrap().clear();
+            subs_r.lock().unwrap_or_else(|e| e.into_inner()).clear();
             let _ = closed_tx.send(Some(reason));
         });
 
@@ -187,7 +187,7 @@ impl TrpcClient {
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
 
         let frame = if method == "mutation" {
             protocol::mutation_frame(id, path, input)
@@ -195,7 +195,7 @@ impl TrpcClient {
             protocol::query_frame(id, path, input)
         };
         if self.out_tx.send(WsMessage::Text(frame.into())).is_err() {
-            self.pending.lock().unwrap().remove(&id);
+            self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             return Err(TrpcError::Disconnected("writer stopped".to_string()));
         }
 
@@ -203,7 +203,7 @@ impl TrpcClient {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(TrpcError::Disconnected("forbindelsen blev lukket".to_string())),
             Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
+                self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
                 Err(TrpcError::Timeout)
             }
         }
@@ -221,11 +221,11 @@ impl TrpcClient {
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::unbounded_channel();
-        self.subs.lock().unwrap().insert(id, tx);
+        self.subs.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
 
         let frame = protocol::subscription_frame(id, path, input);
         if self.out_tx.send(WsMessage::Text(frame.into())).is_err() {
-            self.subs.lock().unwrap().remove(&id);
+            self.subs.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             return Err(TrpcError::Disconnected("writer stopped".to_string()));
         }
         Ok(rx)

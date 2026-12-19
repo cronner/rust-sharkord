@@ -1,6 +1,8 @@
 //! Native emoji categories and helpers (same standard set as the Sharkord web
 //! client / Discord).
 
+use std::sync::OnceLock;
+
 use crate::emojis_data::EMOJIS;
 
 pub struct EmojiCategory {
@@ -40,8 +42,21 @@ pub fn all() -> impl Iterator<Item = EmojiEntry> {
     })
 }
 
-pub fn in_category(category: usize) -> Vec<EmojiEntry> {
-    all().filter(|e| e.category as usize == category).collect()
+/// Emojis in one category. The lists are built once and reused, so opening
+/// the emoji picker does not scan and allocate the full emoji table every frame.
+pub fn in_category(category: usize) -> &'static [EmojiEntry] {
+    static CACHE: OnceLock<Vec<Vec<EmojiEntry>>> = OnceLock::new();
+    let cats = CACHE.get_or_init(|| {
+        let mut cats: Vec<Vec<EmojiEntry>> =
+            (0..=CUSTOM_CATEGORY).map(|_| Vec::new()).collect();
+        for e in all() {
+            if let Some(slot) = cats.get_mut(e.category as usize) {
+                slot.push(e);
+            }
+        }
+        cats
+    });
+    cats.get(category).map(Vec::as_slice).unwrap_or(&[])
 }
 
 pub fn search(query: &str) -> Vec<EmojiEntry> {

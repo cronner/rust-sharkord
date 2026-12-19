@@ -534,7 +534,7 @@ mod tests {
             &mut client,
             json!({ "cmd": "login_body", "base_url": "example.com/", "identity": " Alice ", "password": "pw", "invite": "" }),
         );
-        assert_eq!(r["http"]["url"], "http://example.com/login");
+        assert_eq!(r["http"]["url"], "https://example.com/login");
         assert_eq!(r["http"]["body"]["identity"], "alice");
         assert_eq!(r["http"]["body"]["password"], "pw");
         assert!(r["http"]["body"].get("invite").is_none());

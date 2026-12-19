@@ -12,6 +12,12 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::worker::UiCommand;
 
+/// Upper bound for cached image textures; the least recently used are dropped.
+const MAX_CACHE_ENTRIES: usize = 512;
+/// Limits checked before an image is decoded, to stop decompression bombs.
+const MAX_IMAGE_SIDE: u32 = 16_384;
+const MAX_IMAGE_PIXELS: u64 = 40_000_000;
+
 enum Entry {
     Loading,
     Ready(egui::TextureHandle),
@@ -21,11 +27,40 @@ enum Entry {
 #[derive(Default)]
 pub struct ImageCache {
     entries: HashMap<String, Entry>,
+    /// Last-used tick per key, used for eviction.
+    stamps: HashMap<String, u64>,
+    tick: u64,
 }
 
 impl ImageCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn touch(&mut self, url: &str) {
+        self.tick = self.tick.wrapping_add(1);
+        if let Some(stamp) = self.stamps.get_mut(url) {
+            *stamp = self.tick;
+        } else {
+            self.stamps.insert(url.to_string(), self.tick);
+        }
+    }
+
+    fn evict(&mut self) {
+        if self.entries.len() <= MAX_CACHE_ENTRIES {
+            return;
+        }
+        let mut keys: Vec<(String, u64)> = self
+            .stamps
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        keys.sort_by_key(|(_, stamp)| *stamp);
+        let remove = self.entries.len() - MAX_CACHE_ENTRIES;
+        for (key, _) in keys.into_iter().take(remove) {
+            self.entries.remove(&key);
+            self.stamps.remove(&key);
+        }
     }
 
     /// Return the texture for `url`, starting a background fetch the first time.
@@ -38,12 +73,22 @@ impl ImageCache {
         if url.is_empty() {
             return None;
         }
-        if !self.entries.contains_key(url) {
+        let state = match self.entries.get(url) {
+            Some(Entry::Ready(_)) => 1u8,
+            Some(Entry::Loading) => 2,
+            Some(Entry::Failed) => 3,
+            None => 0,
+        };
+        if state == 0 {
             self.entries.insert(url.to_string(), Entry::Loading);
+            self.touch(url);
             let _ = cmd_tx.send(UiCommand::FetchUrl {
                 key: format!("img:{url}"),
                 url: url.to_string(),
             });
+            self.evict();
+        } else if state != 2 {
+            self.touch(url);
         }
         match self.entries.get(url) {
             Some(Entry::Ready(tex)) => Some(tex.id()),
@@ -64,6 +109,8 @@ impl ImageCache {
                 self.entries.insert(url.to_string(), Entry::Failed);
             }
         }
+        self.touch(url);
+        self.evict();
         true
     }
 
@@ -72,15 +119,37 @@ impl ImageCache {
             return false;
         };
         self.entries.insert(url.to_string(), Entry::Failed);
+        self.touch(url);
+        self.evict();
         true
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.stamps.clear();
     }
 }
 
+/// True when the image dimensions are safe to decode into memory.
+pub(crate) fn image_within_limits(w: u32, h: u32) -> bool {
+    w > 0
+        && h > 0
+        && w <= MAX_IMAGE_SIDE
+        && h <= MAX_IMAGE_SIDE
+        && (w as u64) * (h as u64) <= MAX_IMAGE_PIXELS
+}
+
 fn decode_texture(ctx: &egui::Context, url: &str, bytes: &[u8]) -> Option<egui::TextureHandle> {
+    // Read only the header first, so a decompression bomb cannot allocate
+    // gigabytes before it is rejected.
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    if !image_within_limits(w, h) {
+        return None;
+    }
     let img = image::load_from_memory(bytes).ok()?;
     // Keep textures small: avatars/emojis/logos never need more than 512 px.
     let img = img.thumbnail(512, 512);

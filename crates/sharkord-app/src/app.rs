@@ -23,7 +23,6 @@ use crate::worker::{UiCommand, UiEvent};
 // Discord-inspired dark palette.
 const BG: egui::Color32 = egui::Color32::from_rgb(49, 51, 56); // #313338 chat
 const SIDEBAR: egui::Color32 = egui::Color32::from_rgb(43, 45, 49); // #2b2d31 kanalliste
-const RAIL: egui::Color32 = egui::Color32::from_rgb(30, 31, 34); // #1e1f22
 const CARD: egui::Color32 = egui::Color32::from_rgb(56, 58, 64); // #383a40 knapper/input
 const CARD_DARK: egui::Color32 = egui::Color32::from_rgb(35, 36, 40); // #232428 bund/bokse
 const BORDER: egui::Color32 = egui::Color32::from_rgb(63, 65, 71);
@@ -32,13 +31,27 @@ const TEXT_SOFT: egui::Color32 = egui::Color32::from_rgb(219, 222, 225);
 const MUTED: egui::Color32 = egui::Color32::from_rgb(148, 155, 164);
 const GREEN: egui::Color32 = egui::Color32::from_rgb(35, 165, 90);
 const RED: egui::Color32 = egui::Color32::from_rgb(218, 55, 60);
-const GREEN_BG: egui::Color32 = egui::Color32::from_rgb(36, 74, 54);
 const RED_BG: egui::Color32 = egui::Color32::from_rgb(74, 40, 42);
 const BLURPLE: egui::Color32 = egui::Color32::from_rgb(88, 101, 242);
 const SEL_BG: egui::Color32 = egui::Color32::from_rgb(64, 66, 73);
 const HOVER: egui::Color32 = egui::Color32::from_rgb(53, 55, 60);
 const REACTED_BG: egui::Color32 = egui::Color32::from_rgb(58, 68, 145);
 const WHITE: egui::Color32 = egui::Color32::from_rgb(255, 255, 255);
+// Voice status colours, matching the Sharkord web UI.
+const VOICE_ON: egui::Color32 = egui::Color32::from_rgb(74, 222, 128);
+const SHARE_PURPLE: egui::Color32 = egui::Color32::from_rgb(167, 139, 250);
+// Neutral dark palette for the voice call screen, copied from the web client.
+const WEB_BG: egui::Color32 = egui::Color32::from_rgb(10, 10, 10); // #0a0a0a
+const WEB_CARD: egui::Color32 = egui::Color32::from_rgb(23, 23, 23); // #171717
+const WEB_TEXT: egui::Color32 = egui::Color32::from_rgb(250, 250, 250);
+const WEB_MUTED: egui::Color32 = egui::Color32::from_rgb(163, 163, 163);
+const WEB_GREEN: egui::Color32 = egui::Color32::from_rgb(34, 197, 94); // #22c55e
+const WEB_RED: egui::Color32 = egui::Color32::from_rgb(236, 66, 69); // #ec4245
+const WEB_LINE: egui::Color32 = egui::Color32::from_rgb(46, 46, 46);
+// White at ~10 % (premultiplied), for borders on the dark cards.
+const WEB_BORDER: egui::Color32 = egui::Color32::from_rgba_premultiplied(26, 26, 26, 26);
+// White at ~8 %, for hover backgrounds.
+const WEB_HOVER: egui::Color32 = egui::Color32::from_rgba_premultiplied(22, 22, 22, 22);
 
 struct ServerPrompt {
     base_url: String,
@@ -154,6 +167,9 @@ struct SessionState {
     media: MediaStore,
     input: String,
     input_focus: bool,
+    /// Cached plain text per message (key = id + content hash), so HTML is not
+    /// re-parsed on every repaint.
+    plain_text_cache: HashMap<(i64, u64), String>,
     error: Option<String>,
     /// Voice channel shown in the main panel, if any.
     voice_view: Option<i64>,
@@ -165,6 +181,16 @@ struct SessionState {
     voice_stats: Option<VoiceStats>,
     /// Whether the transport statistics window is open.
     voice_stats_open: bool,
+    /// Open popovers in the voice call header (voice options, volume).
+    voice_options_open: bool,
+    voice_options_anchor: Option<egui::Rect>,
+    audio_controls_open: bool,
+    audio_controls_anchor: Option<egui::Rect>,
+    /// Whether the right-hand member list is visible.
+    show_members: bool,
+    /// Last pointer activity, used to auto-hide the floating call controls.
+    voice_controls_last_active: f64,
+    voice_controls_pointer: Option<egui::Pos2>,
     /// Screen-share audio source: `None` = whole system, `Some(pid)` = one app/game.
     share_audio_pid: Option<u32>,
     share_audio_apps: Vec<crate::screen_audio::AudioApp>,
@@ -382,6 +408,7 @@ impl SessionState {
             media: MediaStore::default(),
             input: String::new(),
             input_focus: false,
+            plain_text_cache: HashMap::new(),
             error: None,
             voice_view: None,
             local_voice_channel: None,
@@ -389,6 +416,13 @@ impl SessionState {
             voice_frames: HashMap::new(),
             voice_stats: None,
             voice_stats_open: false,
+            voice_options_open: false,
+            voice_options_anchor: None,
+            audio_controls_open: false,
+            audio_controls_anchor: None,
+            show_members: true,
+            voice_controls_last_active: 0.0,
+            voice_controls_pointer: None,
             share_audio_pid: None,
             share_audio_apps: Vec::new(),
             share_audio_apps_at: None,
@@ -452,13 +486,18 @@ impl SessionState {
 pub struct SharkordApp {
     cmd_tx: tokio::sync::mpsc::UnboundedSender<UiCommand>,
     ev_rx: mpsc::Receiver<UiEvent>,
+    pending_frames: crate::voice_engine::SharedFrames,
     config: StoredConfig,
     base_url: String,
     identity: String,
     password: String,
+    show_password: bool,
     invite: String,
     loading: bool,
     auto_trying: bool,
+    /// When to try the saved login again after a dropped connection.
+    reconnect_at: Option<Instant>,
+    reconnect_attempts: u8,
     connect_error: Option<String>,
     server_prompt: Option<ServerPrompt>,
     server_password: String,
@@ -474,6 +513,65 @@ pub struct SharkordApp {
     search_results: Option<Value>,
     search_loading: bool,
     search_error: Option<String>,
+}
+
+/// Turn technical connection errors into a short, friendly Danish message.
+/// The authentication check uses the same classifier as the worker, so the
+/// displayed message and the saved-token handling always agree.
+fn friendly_connect_error(raw: &str) -> String {
+    let lower = raw.to_lowercase();
+    if lower.contains("ugyldigt svar fra serveren") {
+        return "Serveren svarede med noget uventet. Tjek serveradressen, eller prøv igen senere."
+            .to_string();
+    }
+    let network = lower.contains("connection refused")
+        || lower.contains("tcp connect")
+        || lower.contains("failed to connect")
+        || lower.contains("dns")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("network")
+        || lower.contains("unreachable")
+        || lower.contains("os error 100")
+        || lower.contains("os error 1100")
+        || lower.contains("error sending request")
+        || lower.contains("connect error");
+    if network {
+        return "Kan ikke få forbindelse til serveren. Tjek internettet og serveradressen."
+            .to_string();
+    }
+    if crate::worker::is_auth_error(raw) {
+        if lower.contains("forbidden")
+            || lower
+                .split(|c: char| !c.is_ascii_digit())
+                .any(|tok| tok == "403")
+        {
+            return "Du har ikke adgang til denne server.".to_string();
+        }
+        return "Forkert brugernavn eller adgangskode, eller login er udløbet.".to_string();
+    }
+    if lower.contains("adgangsnøgle") {
+        return "Den gemte adgang hører til en anden server. Log ind igen.".to_string();
+    }
+    raw.to_string()
+}
+
+fn mic_filters_from_prefs(prefs: &Prefs) -> crate::audio_engine::MicFilterConfig {
+    crate::audio_engine::MicFilterConfig {
+        noise_suppression: prefs.noise_suppression != "none",
+        noise_gate_enabled: prefs.noise_gate_enabled,
+        noise_gate_threshold_db: prefs.noise_gate_threshold_db as f32,
+        auto_gain_control: prefs.auto_gain_control,
+    }
+}
+
+fn fnv_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 impl SharkordApp {
@@ -517,7 +615,8 @@ impl SharkordApp {
 
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (ev_tx, ev_rx) = mpsc::channel();
-        crate::worker::spawn_worker(cmd_rx, ev_tx);
+        let pending_frames = crate::voice_engine::new_shared_frames();
+        crate::worker::spawn_worker(cmd_rx, ev_tx, pending_frames.clone());
 
         let config = config::load();
         let base_url = if config.base_url.is_empty() {
@@ -529,13 +628,17 @@ impl SharkordApp {
         let mut app = SharkordApp {
             cmd_tx,
             ev_rx,
+            pending_frames,
             config: config.clone(),
             base_url,
             identity: config.identity.clone(),
             password: String::new(),
+            show_password: false,
             invite: String::new(),
             loading: false,
             auto_trying: false,
+            reconnect_at: None,
+            reconnect_attempts: 0,
             connect_error: None,
             server_prompt: None,
             server_password: String::new(),
@@ -554,7 +657,12 @@ impl SharkordApp {
         };
 
         if let Some(token) = config.token.as_ref().filter(|t| !t.is_empty()) {
-            if !config.base_url.is_empty() {
+            // Auto-login only with the server the token was issued for.
+            let url_matches = !config.base_url.is_empty()
+                && (config.token_base_url.is_empty()
+                    || sharkord_core::url::normalize_base_url(&config.token_base_url)
+                        == sharkord_core::url::normalize_base_url(&config.base_url));
+            if url_matches {
                 app.loading = true;
                 app.auto_trying = true;
                 let _ = app.cmd_tx.send(UiCommand::Connect {
@@ -571,6 +679,36 @@ impl SharkordApp {
         app
     }
 
+    /// Try to connect again with the saved login token.
+    fn retry_saved_login(&mut self) {
+        let Some(token) = self.config.token.clone().filter(|t| !t.is_empty()) else {
+            return;
+        };
+        if self.loading || self.state.is_some() {
+            return;
+        }
+        // Prefer the saved (normalized) server address; fall back to the field.
+        let base_url = if self.config.base_url.trim().is_empty() {
+            self.base_url.trim().to_string()
+        } else {
+            self.config.base_url.trim().to_string()
+        };
+        if base_url.is_empty() {
+            return;
+        }
+        self.loading = true;
+        self.auto_trying = true;
+        self.connect_error = None;
+        let _ = self.cmd_tx.send(UiCommand::Connect {
+            base_url,
+            identity: String::new(),
+            password: String::new(),
+            invite: String::new(),
+            server_password: None,
+            saved_token: Some(token),
+        });
+    }
+
     fn submit_connect(&mut self) {
         if self.loading {
             return;
@@ -583,9 +721,15 @@ impl SharkordApp {
         }
         self.loading = true;
         self.auto_trying = false;
+        self.reconnect_at = None;
+        self.reconnect_attempts = 0;
         self.connect_error = None;
         self.config.identity = identity.clone();
         self.config.base_url = self.base_url.trim().to_string();
+        // A fresh login always replaces the old token; never reuse it for a
+        // possibly different server URL.
+        self.config.token = None;
+        self.config.token_base_url.clear();
         config::save(&self.config);
         let _ = self.cmd_tx.send(UiCommand::Connect {
             base_url: self.base_url.clone(),
@@ -607,6 +751,8 @@ impl SharkordApp {
             } => {
                 self.loading = false;
                 self.auto_trying = false;
+                self.reconnect_at = None;
+                self.reconnect_attempts = 0;
                 self.connect_error = None;
                 self.server_prompt = None;
                 self.admin.reset();
@@ -623,6 +769,8 @@ impl SharkordApp {
                 self.server_password.clear();
                 self.config.base_url = base_url.clone();
                 self.config.token = Some(token.clone());
+                self.config.token_base_url =
+                    sharkord_core::url::normalize_base_url(&base_url);
                 config::save(&self.config);
 
                 let prefs = self.config.prefs.clone();
@@ -653,14 +801,28 @@ impl SharkordApp {
                     input: Some(serde_json::json!({})),
                 });
             }
-            UiEvent::ConnectError(message) => {
+            UiEvent::ConnectError {
+                message,
+                auth_failed,
+            } => {
                 self.loading = false;
                 if self.auto_trying {
                     self.auto_trying = false;
-                    self.config.token = None;
-                    config::save(&self.config);
+                    if auth_failed {
+                        // The saved login is no longer valid; forget it.
+                        self.config.token = None;
+                        self.config.token_base_url.clear();
+                        config::save(&self.config);
+                        self.reconnect_at = None;
+                        self.reconnect_attempts = 0;
+                    } else if self.config.token.is_some() && self.reconnect_attempts < 3 {
+                        // Temporary network problem: keep the saved login and
+                        // try again in a few seconds.
+                        self.reconnect_at =
+                            Some(Instant::now() + std::time::Duration::from_secs(5));
+                    }
                 }
-                self.connect_error = Some(message);
+                self.connect_error = Some(friendly_connect_error(&message));
             }
             UiEvent::NeedsServerPassword { base_url, token } => {
                 self.loading = false;
@@ -681,6 +843,7 @@ impl SharkordApp {
             }
             UiEvent::Session(event) => self.on_session_event(event),
             UiEvent::VoiceJoined { channel_id } => {
+                let mut saved_volumes: Vec<(i64, f32)> = Vec::new();
                 if let Some(state) = self.state.as_mut() {
                     state.error = None;
                     state.local_voice_channel = Some(channel_id);
@@ -689,6 +852,17 @@ impl SharkordApp {
                     state.voice_joined_at = Some(Instant::now());
                     state.voice_frames.clear();
                     state.voice_stats = None;
+                    saved_volumes = state
+                        .prefs
+                        .user_volumes
+                        .iter()
+                        .filter_map(|(id, volume)| id.parse::<i64>().ok().map(|id| (id, *volume)))
+                        .collect();
+                }
+                for (user_id, volume) in saved_volumes {
+                    let _ = self
+                        .cmd_tx
+                        .send(UiCommand::SetUserVolume { user_id, volume });
                 }
             }
             UiEvent::VoiceLeft => {
@@ -700,6 +874,8 @@ impl SharkordApp {
                     state.voice_frames.clear();
                     state.voice_stats = None;
                     state.voice_stats_open = false;
+                    state.voice_options_open = false;
+                    state.audio_controls_open = false;
                 }
             }
             UiEvent::VoiceEngine(ev) => {
@@ -771,12 +947,21 @@ impl SharkordApp {
                     if lower.contains("password") {
                         self.connect_error =
                             Some("Adgangskoden blev ændret – log ind igen.".to_string());
+                        self.reconnect_at = None;
                     } else if lower.contains("deleted") {
                         self.config.token = None;
+                        self.config.token_base_url.clear();
                         config::save(&self.config);
                         self.connect_error = Some("Kontoen blev slettet.".to_string());
+                        self.reconnect_at = None;
                     } else {
-                        self.connect_error = Some(format!("Forbindelsen blev lukket: {reason}"));
+                        self.connect_error =
+                            Some("Forbindelsen blev afbrudt. Prøver at genforbinde...".to_string());
+                        if self.config.token.is_some() {
+                            self.reconnect_at =
+                                Some(Instant::now() + std::time::Duration::from_secs(5));
+                            self.reconnect_attempts = 0;
+                        }
                     }
                 }
             }
@@ -877,6 +1062,7 @@ impl SharkordApp {
                 }
                 if key == "user.password" {
                     self.config.token = None;
+                    self.config.token_base_url.clear();
                     config::save(&self.config);
                     self.connect_error =
                         Some("Adgangskoden er opdateret – log ind igen.".to_string());
@@ -885,6 +1071,7 @@ impl SharkordApp {
                     let _ = self.cmd_tx.send(UiCommand::Disconnect);
                 } else if key == "user.deleteOwn" {
                     self.config.token = None;
+                    self.config.token_base_url.clear();
                     config::save(&self.config);
                     self.connect_error = Some("Din konto er slettet.".to_string());
                     self.user_settings.reset();
@@ -1141,6 +1328,7 @@ impl SharkordApp {
 
     fn ui_connect(&mut self, ui: &mut egui::Ui) {
         let mut submit = false;
+        let mut retry_saved = false;
         ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
             ui.add_space(48.0);
             egui::Frame::none()
@@ -1177,8 +1365,12 @@ impl SharkordApp {
                             field_label(ui, "Serveradgangskode");
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.server_password)
-                                    .password(true)
+                                    .password(!self.show_password)
                                     .desired_width(f32::INFINITY),
+                            );
+                            ui.checkbox(
+                                &mut self.show_password,
+                                egui::RichText::new("Vis adgangskode").size(12.0).color(MUTED),
                             );
                             if resp.lost_focus()
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -1200,11 +1392,11 @@ impl SharkordApp {
                                 submit = true;
                             }
                         } else {
-                            field_label(ui, "Server-URL");
+                            field_label(ui, "Serveradresse");
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.base_url)
                                     .desired_width(f32::INFINITY)
-                                    .hint_text("http://localhost:4991"),
+                                    .hint_text("fx https://chat.eksempel.dk"),
                             );
                             ui.add_space(10.0);
                             field_label(ui, "Brugernavn");
@@ -1216,8 +1408,12 @@ impl SharkordApp {
                             field_label(ui, "Adgangskode");
                             let pw = ui.add(
                                 egui::TextEdit::singleline(&mut self.password)
-                                    .password(true)
+                                    .password(!self.show_password)
                                     .desired_width(f32::INFINITY),
+                            );
+                            ui.checkbox(
+                                &mut self.show_password,
+                                egui::RichText::new("Vis adgangskode").size(12.0).color(MUTED),
                             );
                             if pw.lost_focus()
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -1246,6 +1442,21 @@ impl SharkordApp {
                             {
                                 submit = true;
                             }
+                            if self.config.token.is_some() && !self.loading {
+                                ui.add_space(8.0);
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Genforbind med gemt login")
+                                                .color(TEXT),
+                                        )
+                                        .min_size(egui::vec2(ui.available_width(), 32.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    retry_saved = true;
+                                }
+                            }
                         }
                     });
                     if self.loading {
@@ -1272,14 +1483,22 @@ impl SharkordApp {
                     ui.add_space(12.0);
                     ui.vertical_centered(|ui| {
                         ui.label(
-                            egui::RichText::new("Version 0.1.0 · ikke tilknyttet Sharkord")
-                                .color(MUTED)
-                                .size(11.0),
+                            egui::RichText::new(format!(
+                                "Version {} · ikke tilknyttet Sharkord",
+                                env!("CARGO_PKG_VERSION")
+                            ))
+                            .color(MUTED)
+                            .size(11.0),
                         );
                     });
                 });
         });
 
+        if retry_saved {
+            self.reconnect_attempts = 0;
+            self.reconnect_at = None;
+            self.retry_saved_login();
+        }
         if submit && !self.loading {
             if let Some((base_url, token)) = self
                 .server_prompt
@@ -2135,76 +2354,107 @@ impl SharkordApp {
                                 .find(|c| c.id == vc)
                                 .map(|c| c.name.clone())
                                 .unwrap_or_else(|| format!("Kanal {vc}"));
-                            let elapsed = state.voice_elapsed(vc).unwrap_or_default();
+                            let own_voice = state
+                                .voice_users
+                                .get(&vc)
+                                .and_then(|m| m.get(&state.own_user_id))
+                                .cloned()
+                                .unwrap_or_default();
                             let mut leave_clicked = false;
+                            let mut cam_clicked = false;
+                            let mut screen_clicked = false;
                             egui::Frame::none()
                                 .fill(CARD_DARK)
-                                .inner_margin(egui::Margin::symmetric(10, 8))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            let voice_resp = ui
-                                                .add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new("● Stemme forbundet")
-                                                            .color(GREEN)
-                                                            .size(12.0)
-                                                            .strong(),
-                                                    )
-                                                    .sense(egui::Sense::click()),
-                                                )
-                                                .on_hover_text(if state.voice_stats_open {
-                                                    "Skjul transport-statistik"
-                                                } else {
-                                                    "Vis transport-statistik"
-                                                });
-                                            if voice_resp.hovered() {
-                                                ui.ctx()
-                                                    .set_cursor_icon(egui::CursorIcon::PointingHand);
-                                            }
-                                            if voice_resp.clicked() {
-                                                state.voice_stats_open = !state.voice_stats_open;
-                                            }
-                                            ui.label(
-                                                egui::RichText::new(truncate_chars(
-                                                    &format!("{name} / {}", state.server_name),
-                                                    28,
-                                                ))
-                                                .color(MUTED)
-                                                .size(11.0),
-                                            );
-                                        });
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            egui::RichText::new("Afbryd")
-                                                                .color(WHITE)
-                                                                .size(12.0),
-                                                        )
-                                                        .fill(RED),
-                                                    )
-                                                    .on_hover_text("Afbryd opkaldet")
-                                                    .clicked()
-                                                {
+                                    // Green status row like the web client; click it to open the call view.
+                                    let (row_rect, row_resp) = ui.allocate_exact_size(
+                                        egui::vec2(ui.available_width(), 28.0),
+                                        egui::Sense::click(),
+                                    );
+                                    if row_resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            row_rect,
+                                            0.0,
+                                            egui::Color32::from_rgb(40, 42, 46),
+                                        );
+                                        ui.ctx()
+                                            .set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    ui.painter().circle_filled(
+                                        egui::pos2(row_rect.left() + 13.0, row_rect.center().y),
+                                        3.5,
+                                        VOICE_ON,
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(row_rect.left() + 23.0, row_rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        "Stemme forbundet",
+                                        egui::FontId::proportional(12.0),
+                                        VOICE_ON,
+                                    );
+                                    if row_resp.on_hover_text(format!("Åbn {name}")).clicked() {
+                                        state.voice_view = Some(vc);
+                                    }
+                                    // Disconnect and quick camera/screen buttons, like the web client.
+                                    egui::Frame::none()
+                                        .inner_margin(egui::Margin::symmetric(8, 7))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                if voice_disconnect_button(ui, "Afbryd") {
                                                     leave_clicked = true;
                                                 }
-                                                if !elapsed.is_empty() {
-                                                    ui.label(
-                                                        egui::RichText::new(elapsed)
-                                                            .color(MUTED)
-                                                            .size(11.0),
-                                                    );
-                                                }
-                                            },
-                                        );
-                                    });
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if voice_side_button(
+                                                            ui,
+                                                            if own_voice.sharing_screen {
+                                                                CallIcon::Monitor
+                                                            } else {
+                                                                CallIcon::MonitorOff
+                                                            },
+                                                            own_voice.sharing_screen,
+                                                            if own_voice.sharing_screen {
+                                                                "Stop skærmdelingen"
+                                                            } else {
+                                                                "Del din skærm"
+                                                            },
+                                                        ) {
+                                                            screen_clicked = true;
+                                                        }
+                                                        if voice_side_button(
+                                                            ui,
+                                                            if own_voice.webcam_enabled {
+                                                                CallIcon::Video
+                                                            } else {
+                                                                CallIcon::VideoOff
+                                                            },
+                                                            own_voice.webcam_enabled,
+                                                            if own_voice.webcam_enabled {
+                                                                "Slå kameraet fra"
+                                                            } else {
+                                                                "Slå kameraet til"
+                                                            },
+                                                        ) {
+                                                            cam_clicked = true;
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
                                 });
                             if leave_clicked {
                                 let _ = cmd_tx.send(UiCommand::LeaveVoice);
+                            }
+                            if cam_clicked {
+                                toggle_my_camera(state, &cmd_tx);
+                            }
+                            if screen_clicked {
+                                toggle_my_screen_share(state, &cmd_tx, own_voice.sharing_screen);
                             }
                         }
 
@@ -2421,12 +2671,9 @@ impl SharkordApp {
                                     ui.horizontal(|ui| {
                                         chevron_down(ui, MUTED);
                                         ui.label(
-                                            egui::RichText::new(
-                                                category.name.to_uppercase(),
-                                            )
-                                            .color(MUTED)
-                                            .size(11.0)
-                                            .strong(),
+                                            egui::RichText::new(&category.name)
+                                                .color(MUTED)
+                                                .size(12.0),
                                         );
                                         if can_manage_channels {
                                             ui.with_layout(
@@ -2833,6 +3080,8 @@ impl SharkordApp {
         self.ui_thread_panel(ctx, &mut images);
 
         // Member list on the right, grouped like Discord.
+        let show_members = self.state.as_ref().map_or(false, |s| s.show_members);
+        if show_members {
         egui::SidePanel::right("member_panel")
             .resizable(false)
             .exact_width(220.0)
@@ -2935,6 +3184,7 @@ impl SharkordApp {
                         });
                     });
             });
+        }
 
         // Chat / voice area.
         let mut open_search = false;
@@ -2953,43 +3203,141 @@ impl SharkordApp {
                             .find(|c| c.id == vc)
                             .map(|c| c.name.clone())
                             .unwrap_or_default();
-                        let elapsed = state.voice_elapsed(vc);
                         egui::TopBottomPanel::top("chat_header")
                             .resizable(false)
                             .exact_height(48.0)
                             .frame(
                                 egui::Frame::none()
-                                    .fill(BG)
-                                    .inner_margin(egui::Margin::symmetric(16, 0)),
+                                    .fill(WEB_CARD)
+                                    .inner_margin(egui::Margin::symmetric(16, 3)),
                             )
                             .show_inside(ui, |ui| {
                                 ui.horizontal_centered(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("🔊")
-                                            .size(17.0)
-                                            .color(MUTED),
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let (icon_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(18.0, 18.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    paint_call_icon(
+                                        ui.painter(),
+                                        icon_rect.center(),
+                                        17.0,
+                                        CallIcon::Speaker,
+                                        WEB_TEXT,
                                     );
                                     ui.label(
                                         egui::RichText::new(&channel_name)
                                             .strong()
                                             .size(15.5)
-                                            .color(TEXT),
+                                            .color(WEB_TEXT),
                                     );
-                                    if let Some(t) = elapsed {
-                                        ui.label(
-                                            egui::RichText::new(t)
-                                                .color(GREEN)
-                                                .size(12.0),
-                                        );
-                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 2.0;
+                                            // Members sidebar toggle.
+                                            let members_resp = voice_header_button(
+                                                ui,
+                                                CallIcon::PanelRight,
+                                                state.show_members,
+                                                if state.show_members {
+                                                    "Skjul medlemslisten"
+                                                } else {
+                                                    "Vis medlemslisten"
+                                                },
+                                            );
+                                            if members_resp.clicked() {
+                                                state.show_members = !state.show_members;
+                                            }
+                                            // Transport statistics.
+                                            let stats_resp = voice_header_button(
+                                                ui,
+                                                CallIcon::Activity,
+                                                state.voice_stats_open,
+                                                if state.voice_stats_open {
+                                                    "Skjul transport-statistik"
+                                                } else {
+                                                    "Vis transport-statistik"
+                                                },
+                                            );
+                                            if stats_resp.clicked() {
+                                                state.voice_stats_open =
+                                                    !state.voice_stats_open;
+                                            }
+                                            // Search.
+                                            let search_resp = voice_header_button(
+                                                ui,
+                                                CallIcon::Search,
+                                                false,
+                                                "Søg i beskeder og filer (Ctrl+K)",
+                                            );
+                                            if search_resp.clicked() {
+                                                open_search = true;
+                                            }
+                                            // Open voice chat for this channel.
+                                            let chat_resp = voice_header_button(
+                                                ui,
+                                                CallIcon::Monitor,
+                                                false,
+                                                "Åbn stemme-chat",
+                                            );
+                                            if chat_resp.clicked() {
+                                                state.voice_view = None;
+                                                state.select_channel(vc);
+                                                state.editing = None;
+                                                state.emoji_picker_for = None;
+                                                state.reply_target = None;
+                                                state.thread_open = None;
+                                                state.thread_input.clear();
+                                                state.thread_loading = false;
+                                                state.scroll_to_message = None;
+                                                state.confirm_delete_message = None;
+                                                state.pinned_messages = None;
+                                                state.input_focus = true;
+                                                state.error = None;
+                                                state.voice_options_open = false;
+                                                state.audio_controls_open = false;
+                                                let _ = cmd_tx.send(UiCommand::SelectChannel {
+                                                    channel_id: vc,
+                                                });
+                                            }
+                                            // Per-user volume controls.
+                                            let volume_resp = voice_header_button(
+                                                ui,
+                                                CallIcon::Speaker,
+                                                state.audio_controls_open,
+                                                "Lydstyrke pr. deltager",
+                                            );
+                                            if volume_resp.clicked() {
+                                                state.audio_controls_open =
+                                                    !state.audio_controls_open;
+                                                state.audio_controls_anchor =
+                                                    Some(volume_resp.rect);
+                                                state.voice_options_open = false;
+                                            }
+                                            // Voice options.
+                                            let options_resp = voice_header_button(
+                                                ui,
+                                                CallIcon::Gear,
+                                                state.voice_options_open,
+                                                "Stemmeindstillinger",
+                                            );
+                                            if options_resp.clicked() {
+                                                state.voice_options_open =
+                                                    !state.voice_options_open;
+                                                state.voice_options_anchor =
+                                                    Some(options_resp.rect);
+                                                state.audio_controls_open = false;
+                                            }
+                                        },
+                                    );
                                 });
                             });
                         let (line, _) = ui.allocate_exact_size(
                             egui::vec2(ui.available_width(), 1.0),
                             egui::Sense::hover(),
                         );
-                        ui.painter()
-                            .rect_filled(line, 0.0, egui::Color32::from_rgb(30, 31, 34));
+                        ui.painter().rect_filled(line, 0.0, WEB_LINE);
                         render_voice_view(ui, state, vc, &cmd_tx, &mut images);
                         return;
                     }
@@ -3008,6 +3356,10 @@ impl SharkordApp {
 
                 let title = channel_title(state, selected_id);
                 let is_dm = state.dm_for_channel(selected_id).is_some();
+                let is_voice_channel = state
+                    .channels
+                    .iter()
+                    .any(|c| c.id == selected_id && c.is_voice());
                 let topic = state
                     .channels
                     .iter()
@@ -3030,11 +3382,25 @@ impl SharkordApp {
                     .show_inside(ui, |ui| {
                         let wide_header = ui.ctx().screen_rect().width() >= 1160.0;
                         ui.horizontal_centered(|ui| {
-                            ui.label(
-                                egui::RichText::new(if is_dm { "@" } else { "#" })
-                                    .size(20.0)
-                                    .color(MUTED),
-                            );
+                            if is_voice_channel {
+                                let (icon_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(20.0, 20.0),
+                                    egui::Sense::hover(),
+                                );
+                                paint_call_icon(
+                                    ui.painter(),
+                                    icon_rect.center(),
+                                    18.0,
+                                    CallIcon::Speaker,
+                                    WEB_MUTED,
+                                );
+                            } else {
+                                ui.label(
+                                    egui::RichText::new(if is_dm { "@" } else { "#" })
+                                        .size(20.0)
+                                        .color(MUTED),
+                                );
+                            }
                             ui.label(
                                 egui::RichText::new(truncate_chars(&display_name, 28))
                                     .strong()
@@ -3054,6 +3420,20 @@ impl SharkordApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    if voice_header_button(
+                                        ui,
+                                        CallIcon::PanelRight,
+                                        state.show_members,
+                                        if state.show_members {
+                                            "Skjul medlemslisten"
+                                        } else {
+                                            "Vis medlemslisten"
+                                        },
+                                    )
+                                    .clicked()
+                                    {
+                                        state.show_members = !state.show_members;
+                                    }
                                     if ui
                                         .add(
                                             egui::Button::new(
@@ -3089,6 +3469,25 @@ impl SharkordApp {
                                         .clicked()
                                     {
                                         open_search = true;
+                                    }
+                                    if is_voice_channel
+                                        && state.local_voice_channel == Some(selected_id)
+                                    {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("Tilbage til opkaldet")
+                                                        .size(12.0)
+                                                        .color(WEB_TEXT),
+                                                )
+                                                .fill(WEB_CARD)
+                                                .stroke(egui::Stroke::new(1.0, WEB_BORDER)),
+                                            )
+                                            .on_hover_text("Vis opkaldet igen")
+                                            .clicked()
+                                        {
+                                            state.voice_view = Some(selected_id);
+                                        }
                                     }
                                 },
                             );
@@ -3163,6 +3562,8 @@ impl SharkordApp {
                         // Message input bar at the bottom.
                         let hint = if is_dm {
                             format!("Send en besked til @{display_name}")
+                        } else if is_voice_channel {
+                            format!("Send en besked til {display_name}")
                         } else {
                             format!("Send en besked til #{display_name}")
                         };
@@ -3495,6 +3896,8 @@ impl SharkordApp {
         if let Some(prefs) = saved_prefs {
             self.config.prefs = prefs.clone();
             config::save(&self.config);
+            // Apply microphone filter changes to an active voice call at once.
+            let _ = self.cmd_tx.send(UiCommand::SetMicFilters(mic_filters_from_prefs(&prefs)));
             if let Some(state) = self.state.as_mut() {
                 state.screen_quality = screen_quality_from_prefs(&prefs);
                 state.media.hardware_acceleration = prefs.hardware_acceleration;
@@ -3507,6 +3910,7 @@ impl SharkordApp {
                 let prefs = state.prefs.clone();
                 self.config.prefs = prefs.clone();
                 config::save(&self.config);
+                let _ = self.cmd_tx.send(UiCommand::SetMicFilters(mic_filters_from_prefs(&prefs)));
                 if let Some(state) = self.state.as_mut() {
                     state.screen_quality = screen_quality_from_prefs(&prefs);
                     state.media.hardware_acceleration = prefs.hardware_acceleration;
@@ -4414,6 +4818,13 @@ fn open_share_picker(state: &mut SessionState) {
     state.share_previews.clear();
     state.share_selected = None;
     state.share_tab = 0;
+    state.share_audio_apps = crate::screen_audio::list_audio_apps();
+    state.share_audio_apps_at = Some(Instant::now());
+    if let Some(pid) = state.share_audio_pid {
+        if !state.share_audio_apps.iter().any(|a| a.pid == pid) {
+            state.share_audio_pid = None;
+        }
+    }
     for info in state.share_targets.iter().take(18) {
         if let Ok((rgba, w, h)) =
             crate::video_codec::capture_target_rgba(info.target, 320, 180)
@@ -4746,6 +5157,406 @@ fn thread_row(
     resp
 }
 
+#[derive(Clone, Copy)]
+enum VoiceBadge {
+    Mic,
+    Headphones,
+    Monitor,
+    Camera,
+}
+
+fn paint_speaker_icon(painter: &egui::Painter, center: egui::Pos2, color: egui::Color32) {
+    let c = center;
+    let stroke = egui::Stroke::new(1.4, color);
+    let px = |x: f32, y: f32| egui::pos2(c.x + x, c.y + y);
+    painter.rect_stroke(
+        egui::Rect::from_min_max(px(-7.0, -2.0), px(-3.8, 2.0)),
+        0.8,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    painter.add(egui::Shape::closed_line(
+        vec![px(-3.8, -2.0), px(0.2, -4.8), px(0.2, 4.8), px(-3.8, 2.0)],
+        stroke,
+    ));
+    for (r, span) in [(2.7f32, 0.72f32), (5.1f32, 0.66f32)] {
+        let mut pts = Vec::new();
+        for i in 0..=8 {
+            let a = -span + 2.0 * span * i as f32 / 8.0;
+            pts.push(px(0.4 + r * a.cos(), r * a.sin()));
+        }
+        painter.add(egui::Shape::line(pts, stroke));
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CallIcon {
+    Mic,
+    MicOff,
+    Headphones,
+    HeadphonesOff,
+    Video,
+    VideoOff,
+    Monitor,
+    MonitorOff,
+    PhoneOff,
+    Speaker,
+    AudioLines,
+    Gear,
+    Search,
+    PanelRight,
+    Activity,
+}
+
+/// Draw a 24x24 Lucide-style line icon (the icon set of the Sharkord web UI)
+/// centered at `center`, scaled to `size` pixels.
+fn paint_call_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    size: f32,
+    icon: CallIcon,
+    color: egui::Color32,
+) {
+    let s = size / 24.0;
+    let p = |x: f32, y: f32| egui::pos2(center.x + (x - 12.0) * s, center.y + (y - 12.0) * s);
+    let stroke = egui::Stroke::new((2.0 * s).max(1.25), color);
+    let line = |a: (f32, f32), b: (f32, f32)| {
+        painter.line_segment([p(a.0, a.1), p(b.0, b.1)], stroke);
+    };
+    let closed = |pts: &[(f32, f32)]| {
+        let v: Vec<egui::Pos2> = pts.iter().map(|&(x, y)| p(x, y)).collect();
+        painter.add(egui::Shape::closed_line(v, stroke));
+    };
+    let poly = |pts: &[(f32, f32)]| {
+        let v: Vec<egui::Pos2> = pts.iter().map(|&(x, y)| p(x, y)).collect();
+        painter.add(egui::Shape::line(v, stroke));
+    };
+    let circle_arc = |cx: f32, cy: f32, r: f32, a0: f32, a1: f32, steps: usize| {
+        let v: Vec<egui::Pos2> = (0..=steps)
+            .map(|i| {
+                let a = a0 + (a1 - a0) * i as f32 / steps as f32;
+                p(cx + r * a.cos(), cy + r * a.sin())
+            })
+            .collect();
+        painter.add(egui::Shape::line(v, stroke));
+    };
+    let rrect = |x: f32, y: f32, w: f32, h: f32, r: f32| {
+        painter.rect_stroke(
+            egui::Rect::from_min_max(p(x, y), p(x + w, y + h)),
+            r * s,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+    };
+    let slash = || line((2.6, 2.6), (21.4, 21.4));
+    let mic = || {
+        rrect(9.0, 2.0, 6.0, 13.0, 3.0);
+        line((19.0, 10.0), (19.0, 12.0));
+        line((5.0, 10.0), (5.0, 12.0));
+        circle_arc(12.0, 12.0, 7.0, 0.0, std::f32::consts::PI, 14);
+        line((12.0, 19.0), (12.0, 22.0));
+    };
+    let headphones = || {
+        circle_arc(
+            12.0,
+            12.5,
+            9.0,
+            std::f32::consts::PI,
+            std::f32::consts::TAU,
+            16,
+        );
+        line((3.0, 12.5), (3.0, 14.0));
+        line((21.0, 12.5), (21.0, 14.0));
+        rrect(3.0, 14.0, 5.0, 7.0, 2.0);
+        rrect(16.0, 14.0, 5.0, 7.0, 2.0);
+    };
+    let video = || {
+        rrect(2.0, 6.0, 14.0, 12.0, 2.0);
+        closed(&[(16.0, 10.5), (21.6, 7.2), (21.6, 16.8), (16.0, 13.5)]);
+    };
+    let monitor = || {
+        rrect(2.0, 3.0, 20.0, 14.0, 2.0);
+        line((8.0, 21.0), (16.0, 21.0));
+        line((12.0, 17.0), (12.0, 21.0));
+    };
+    match icon {
+        CallIcon::Mic => mic(),
+        CallIcon::MicOff => {
+            mic();
+            slash();
+        }
+        CallIcon::Headphones => headphones(),
+        CallIcon::HeadphonesOff => {
+            headphones();
+            slash();
+        }
+        CallIcon::Video => video(),
+        CallIcon::VideoOff => {
+            video();
+            slash();
+        }
+        CallIcon::Monitor => monitor(),
+        CallIcon::MonitorOff => {
+            monitor();
+            slash();
+        }
+        CallIcon::PhoneOff => {
+            // Receiver cut in two by the diagonal line, like lucide phone-off.
+            poly(&[
+                (2.4, 4.8),
+                (2.4, 2.4),
+                (4.8, 2.4),
+                (8.8, 5.5),
+                (8.8, 7.8),
+                (7.4, 9.0),
+            ]);
+            poly(&[
+                (21.6, 19.2),
+                (21.6, 21.6),
+                (19.2, 21.6),
+                (15.2, 18.5),
+                (15.2, 16.2),
+                (16.6, 15.0),
+            ]);
+            line((22.0, 2.0), (2.0, 22.0));
+        }
+        CallIcon::Speaker => {
+            closed(&[
+                (11.0, 4.6),
+                (6.2, 7.8),
+                (3.0, 7.8),
+                (3.0, 16.2),
+                (6.2, 16.2),
+                (11.0, 19.4),
+            ]);
+            circle_arc(14.0, 12.0, 4.6, -0.72, 0.72, 10);
+            circle_arc(14.5, 12.0, 8.6, -0.78, 0.78, 16);
+        }
+        CallIcon::AudioLines => {
+            for (x, top, bottom) in [
+                (2.5, 10.0, 14.0),
+                (6.5, 6.0, 18.0),
+                (10.5, 3.0, 21.0),
+                (14.5, 7.0, 17.0),
+                (18.5, 5.0, 19.0),
+                (21.5, 10.0, 14.0),
+            ] {
+                painter.line_segment(
+                    [p(x, top), p(x, bottom)],
+                    egui::Stroke::new((2.2 * s).max(1.3), color),
+                );
+            }
+        }
+        CallIcon::Gear => {
+            circle_arc(12.0, 12.0, 3.0, 0.0, std::f32::consts::TAU, 20);
+            circle_arc(12.0, 12.0, 6.6, 0.0, std::f32::consts::TAU, 28);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::TAU / 8.0
+                    + std::f32::consts::FRAC_PI_8;
+                line(
+                    (12.0 + 6.6 * a.cos(), 12.0 + 6.6 * a.sin()),
+                    (12.0 + 9.6 * a.cos(), 12.0 + 9.6 * a.sin()),
+                );
+            }
+        }
+        CallIcon::Search => {
+            circle_arc(11.0, 11.0, 7.0, 0.0, std::f32::consts::TAU, 24);
+            line((16.2, 16.2), (21.0, 21.0));
+        }
+        CallIcon::PanelRight => {
+            rrect(3.0, 3.0, 18.0, 18.0, 2.0);
+            line((15.0, 3.0), (15.0, 21.0));
+        }
+        CallIcon::Activity => {
+            poly(&[
+                (22.0, 12.0),
+                (18.0, 12.0),
+                (15.0, 21.0),
+                (9.0, 3.0),
+                (6.0, 12.0),
+                (2.0, 12.0),
+            ]);
+        }
+    }
+}
+
+/// 30x28 icon button in the voice call header (web client style).
+fn voice_header_button(
+    ui: &mut egui::Ui,
+    icon: CallIcon,
+    active: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(30.0, 28.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    if active || hovered {
+        ui.painter().rect_filled(rect, 5.0, WEB_HOVER);
+    }
+    paint_call_icon(
+        ui.painter(),
+        rect.center(),
+        16.0,
+        icon,
+        if active || hovered {
+            WEB_TEXT
+        } else {
+            WEB_MUTED
+        },
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(tooltip)
+}
+
+/// 32x32 icon button in the floating call bar (web client style).
+fn call_bar_button(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    id: &str,
+    icon: CallIcon,
+    tooltip: &str,
+) -> bool {
+    let resp = ui
+        .interact(
+            rect,
+            ui.id().with(("voice_call_btn", id)),
+            egui::Sense::click(),
+        )
+        .on_hover_text(tooltip);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 6.0, WEB_HOVER);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    paint_call_icon(ui.painter(), rect.center(), 16.0, icon, WEB_TEXT);
+    resp.clicked()
+}
+
+/// 32x32 quick button in the sidebar voice panel (camera / screen share).
+fn voice_side_button(ui: &mut egui::Ui, icon: CallIcon, active: bool, tooltip: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    let bg = if hovered { SEL_BG } else { CARD };
+    ui.painter().rect_filled(rect, 6.0, bg);
+    let color = if active { VOICE_ON } else { MUTED };
+    paint_call_icon(ui.painter(), rect.center(), 16.0, icon, color);
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(tooltip).clicked()
+}
+
+/// Outline "disconnect" button with a phone-off icon, like the web sidebar.
+fn voice_disconnect_button(ui: &mut egui::Ui, label: &str) -> bool {
+    let w = (42.0 + label.chars().count() as f32 * 8.0).max(96.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 32.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    let painter = ui.painter();
+    if hovered {
+        painter.rect_filled(rect, 6.0, HOVER);
+    }
+    painter.rect_stroke(
+        rect,
+        6.0,
+        egui::Stroke::new(1.0, BORDER),
+        egui::StrokeKind::Inside,
+    );
+    let cy = rect.center().y;
+    paint_call_icon(
+        painter,
+        egui::pos2(rect.left() + 18.0, cy),
+        16.0,
+        CallIcon::PhoneOff,
+        TEXT,
+    );
+    painter.text(
+        egui::pos2(rect.left() + 32.0, cy),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.5),
+        TEXT,
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text("Afbryd opkaldet").clicked()
+}
+
+fn paint_voice_badge(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    kind: VoiceBadge,
+    color: egui::Color32,
+    crossed: bool,
+) {
+    let icon = match (kind, crossed) {
+        (VoiceBadge::Mic, false) => CallIcon::Mic,
+        (VoiceBadge::Mic, true) => CallIcon::MicOff,
+        (VoiceBadge::Headphones, false) => CallIcon::Headphones,
+        (VoiceBadge::Headphones, true) => CallIcon::HeadphonesOff,
+        (VoiceBadge::Monitor, false) => CallIcon::Monitor,
+        (VoiceBadge::Monitor, true) => CallIcon::MonitorOff,
+        (VoiceBadge::Camera, false) => CallIcon::Video,
+        (VoiceBadge::Camera, true) => CallIcon::VideoOff,
+    };
+    paint_call_icon(painter, center, 15.0, icon, color);
+}
+
+/// Voice channel row like the web UI: green audio bars when joined, speaker
+/// otherwise, with the call duration right-aligned.
+fn voice_channel_row(
+    ui: &mut egui::Ui,
+    selected: bool,
+    joined: bool,
+    name: &str,
+    elapsed: Option<&str>,
+) -> egui::Response {
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, 6.0, SEL_BG);
+    } else if resp.hovered() {
+        painter.rect_filled(rect, 6.0, HOVER);
+    }
+    // Web client: a joined channel is green with an audio-bars icon; other
+    // channels show the muted speaker icon.
+    let color = if joined {
+        WEB_GREEN
+    } else if selected {
+        WHITE
+    } else {
+        MUTED
+    };
+    let icon_center = egui::pos2(rect.left() + 15.0, rect.center().y);
+    if joined {
+        paint_call_icon(painter, icon_center, 15.0, CallIcon::AudioLines, color);
+    } else {
+        paint_speaker_icon(painter, icon_center, color);
+    }
+    let time_w = elapsed
+        .map(|t| t.chars().count() as f32 * 7.2 + 10.0)
+        .unwrap_or(0.0);
+    let max_chars = ((rect.width() - 30.0 - time_w - 8.0) / 7.4).max(4.0) as usize;
+    painter.text(
+        egui::pos2(rect.left() + 30.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        truncate_chars(name, max_chars),
+        egui::FontId::proportional(14.0),
+        color,
+    );
+    if let Some(t) = elapsed {
+        painter.text(
+            egui::pos2(rect.right() - 8.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            t,
+            egui::FontId::proportional(12.0),
+            if joined { WEB_GREEN } else { MUTED },
+        );
+    }
+    resp
+}
+
 fn channel_row(
     ui: &mut egui::Ui,
     state: &mut SessionState,
@@ -4785,8 +5596,9 @@ fn channel_row(
         }
     } else if channel.is_voice() {
         let joined = state.local_voice_channel == Some(channel.id);
-        let selected = state.voice_view == Some(channel.id);
-        let members: Vec<(i64, String, egui::Color32, bool, bool)> = state
+        let selected = state.voice_view == Some(channel.id)
+            || state.selected_channel == Some(channel.id);
+        let members: Vec<(i64, String, egui::Color32, bool, bool, bool, bool)> = state
             .voice_members(channel.id)
             .into_iter()
             .map(|(user_id, st)| {
@@ -4796,6 +5608,8 @@ fn channel_row(
                     user_profile_color(state, user_id),
                     st.mic_muted || st.server_muted,
                     st.sound_muted,
+                    st.sharing_screen,
+                    st.webcam_enabled,
                 )
             })
             .collect();
@@ -4804,17 +5618,18 @@ fn channel_row(
         } else {
             None
         };
-        let label = match &elapsed {
-            Some(t) => format!("{}  {}", channel.name, t),
-            None => channel.name.clone(),
-        };
-        let resp = sidebar_row(ui, selected, joined, "🔊", &label, None).on_hover_text(
-            if joined {
-                "Du er i denne stemmekanal"
-            } else {
-                "Klik for at deltage"
-            },
-        );
+        let resp = voice_channel_row(
+            ui,
+            selected,
+            joined,
+            &channel.name,
+            elapsed.as_deref(),
+        )
+        .on_hover_text(if joined {
+            "Du er i denne stemmekanal"
+        } else {
+            "Klik for at deltage"
+        });
         if resp.clicked() {
             state.voice_view = Some(channel.id);
             if !joined {
@@ -4826,53 +5641,106 @@ fn channel_row(
                 });
             }
         }
-        for (id, name, color, mic_muted, sound_muted) in members {
+        for (id, name, color, mic_muted, sound_muted, sharing_screen, webcam_enabled) in members {
             let clickable = !state.is_deleted_user(id);
-            let row = ui.horizontal(|ui| {
-                ui.add_space(26.0);
-                let tex = state
-                    .users
-                    .iter()
-                    .find(|u| u.id == id)
-                    .and_then(|u| images::user_avatar_url(&state.base_url, u))
-                    .and_then(|url| images.texture(ui.ctx(), cmd_tx, &url));
-                let _ = avatar_tex(ui, &name, Some(color), 8.5, false, tex);
-                ui.label(
-                    egui::RichText::new(truncate_chars(&name, 18))
-                        .color(if id == state.own_user_id { TEXT_SOFT } else { MUTED })
-                        .size(12.5),
+            let sense = if clickable {
+                egui::Sense::click()
+            } else {
+                egui::Sense::hover()
+            };
+            let (rect, row_resp) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), sense);
+            if row_resp.hovered() {
+                ui.painter().rect_filled(rect, 4.0, HOVER);
+            }
+            let painter = ui.painter();
+            let tex = state
+                .users
+                .iter()
+                .find(|u| u.id == id)
+                .and_then(|u| images::user_avatar_url(&state.base_url, u))
+                .and_then(|url| images.texture(ui.ctx(), cmd_tx, &url));
+            let avatar_bg = if row_resp.hovered() { HOVER } else { SIDEBAR };
+            images::paint_avatar(
+                painter,
+                egui::pos2(rect.left() + 22.0, rect.center().y),
+                8.0,
+                &name,
+                color,
+                true,
+                false,
+                tex,
+                avatar_bg,
+            );
+            painter.text(
+                egui::pos2(rect.left() + 36.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                truncate_chars(&name, 16),
+                egui::FontId::proportional(13.5),
+                if id == state.own_user_id {
+                    TEXT_SOFT
+                } else {
+                    MUTED
+                },
+            );
+            let badges: Vec<(VoiceBadge, egui::Color32, bool)> = vec![
+                (
+                    VoiceBadge::Mic,
+                    if mic_muted { RED } else { VOICE_ON },
+                    mic_muted,
+                ),
+                (
+                    VoiceBadge::Headphones,
+                    if sound_muted { RED } else { VOICE_ON },
+                    sound_muted,
+                ),
+            ];
+            let mut badges = badges;
+            if sharing_screen {
+                badges.push((VoiceBadge::Monitor, SHARE_PURPLE, false));
+            }
+            if webcam_enabled {
+                badges.push((VoiceBadge::Camera, VOICE_ON, false));
+            }
+            let mut cx = rect.right() - 15.0;
+            for (kind, col, crossed) in badges.iter().rev() {
+                paint_voice_badge(
+                    painter,
+                    egui::pos2(cx, rect.center().y),
+                    *kind,
+                    *col,
+                    *crossed,
                 );
-                let mut flags = Vec::new();
-                if mic_muted {
-                    flags.push("mic fra");
-                }
-                if sound_muted {
-                    flags.push("lyd fra");
-                }
-                if !flags.is_empty() {
-                    ui.label(
-                        egui::RichText::new(flags.join(", "))
-                            .color(RED)
-                            .size(11.0),
-                    );
-                }
+                cx -= 17.0;
+            }
+            let mut tip = Vec::new();
+            tip.push(if mic_muted {
+                "Mikrofon slået fra"
+            } else {
+                "Mikrofonen er slået til"
             });
+            tip.push(if sound_muted {
+                "Lyd slået fra"
+            } else {
+                "Lyd slået til"
+            });
+            if sharing_screen {
+                tip.push("Deler skærm");
+            }
+            if webcam_enabled {
+                tip.push("Kamera slået til");
+            }
             if clickable {
-                let resp = ui
-                    .interact(
-                        row.response.rect,
-                        ui.id().with(("voice_member", id)),
-                        egui::Sense::click(),
-                    )
-                    .on_hover_text("Vis profil");
-                if resp.hovered() {
+                tip.push("Vis profil");
+            }
+            let tip = tip.join(" · ");
+            let row_resp = row_resp.on_hover_text(tip);
+            if clickable {
+                if row_resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                if resp.clicked() {
-                    let pos = egui::pos2(
-                        row.response.rect.right() + 8.0,
-                        row.response.rect.bottom(),
-                    );
+                if row_resp.clicked() {
+                    let pos = egui::pos2(rect.right() + 8.0, rect.bottom());
                     open_user_popover(state, id, pos, egui::Align2::LEFT_BOTTOM);
                 }
             }
@@ -4893,6 +5761,19 @@ fn render_share_picker(
         state.share_picker_open = false;
         return None;
     }
+    // Keep the list of apps for screen audio fresh while the dialog is open.
+    let apps_old = state
+        .share_audio_apps_at
+        .map_or(true, |t| t.elapsed() > std::time::Duration::from_secs(3));
+    if apps_old {
+        state.share_audio_apps = crate::screen_audio::list_audio_apps();
+        state.share_audio_apps_at = Some(Instant::now());
+        if let Some(pid) = state.share_audio_pid {
+            if !state.share_audio_apps.iter().any(|a| a.pid == pid) {
+                state.share_audio_pid = None;
+            }
+        }
+    }
     let mut close = false;
     let mut share_now = false;
     let mut chosen: Option<CaptureTarget> = state.share_selected;
@@ -4905,7 +5786,7 @@ fn render_share_picker(
         .resizable(false)
         .pivot(egui::Align2::CENTER_CENTER)
         .default_pos(ctx.screen_rect().center())
-        .fixed_size([760.0, 580.0])
+        .fixed_size([780.0, 660.0])
         .frame(
             egui::Frame::none()
                 .fill(SIDEBAR)
@@ -4962,7 +5843,7 @@ fn render_share_picker(
                 .collect();
             ui.spacing_mut().scroll = egui::style::ScrollStyle::thin();
             egui::ScrollArea::vertical()
-                .max_height(326.0)
+                .max_height(310.0)
                 .auto_shrink([false, false])
                 .scroll_bar_visibility(
                     egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
@@ -5101,6 +5982,45 @@ fn render_share_picker(
                     }
                 });
             ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Skærmlyd:").color(MUTED).size(12.0));
+                if !state.prefs.share_system_audio {
+                    ui.label(
+                        egui::RichText::new("slået fra i Enheder")
+                            .color(MUTED)
+                            .size(12.0),
+                    );
+                } else {
+                    let selected = state
+                        .share_audio_pid
+                        .and_then(|pid| {
+                            state
+                                .share_audio_apps
+                                .iter()
+                                .find(|a| a.pid == pid)
+                                .map(|a| a.name.clone())
+                        })
+                        .unwrap_or_else(|| "Hele systemet".to_string());
+                    let apps: Vec<(u32, String)> = state
+                        .share_audio_apps
+                        .iter()
+                        .map(|a| (a.pid, a.name.clone()))
+                        .collect();
+                    egui::ComboBox::from_id_salt("share-audio-source")
+                        .selected_text(selected)
+                        .width(210.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut state.share_audio_pid, None, "Hele systemet");
+                            for (pid, name) in apps {
+                                ui.selectable_value(&mut state.share_audio_pid, Some(pid), name);
+                            }
+                        })
+                        .response
+                        .on_hover_text(
+                            "Al systemlyd undtagen Sharkord. Vælg et spil eller en app for kun at dele dens lyd.",
+                        );
+                }
+            });
             ui.horizontal_wrapped(|ui| {
                 prefs_changed |= screen_quality_controls(ui, &mut state.prefs, "share");
             });
@@ -5166,6 +6086,7 @@ fn render_share_picker(
                 audio_enabled: state.prefs.share_system_audio,
                 quality: state.screen_quality,
                 target,
+                codec: crate::video_codec::VideoCodec::from_pref(&state.prefs.screen_codec),
             });
             state.share_picker_open = false;
         }
@@ -5178,6 +6099,40 @@ fn render_share_picker(
         Some(state.prefs.clone())
     } else {
         None
+    }
+}
+
+/// Toggle own webcam; shared by the call bar and the sidebar quick buttons.
+fn toggle_my_camera(
+    state: &mut SessionState,
+    cmd_tx: &tokio::sync::mpsc::UnboundedSender<UiCommand>,
+) {
+    state.error = None;
+    let _ = cmd_tx.send(UiCommand::ToggleCamera {
+        webcam_id: state.prefs.webcam_id.clone(),
+        width: state.prefs.webcam_width,
+        height: state.prefs.webcam_height,
+        fps: state.prefs.webcam_fps,
+    });
+}
+
+/// Open the share picker, or stop an active screen share.
+fn toggle_my_screen_share(
+    state: &mut SessionState,
+    cmd_tx: &tokio::sync::mpsc::UnboundedSender<UiCommand>,
+    sharing: bool,
+) {
+    state.error = None;
+    if sharing {
+        let _ = cmd_tx.send(UiCommand::ToggleScreenShare {
+            audio_pid: state.share_audio_pid,
+            audio_enabled: state.prefs.share_system_audio,
+            quality: state.screen_quality,
+            target: state.capture_target,
+            codec: crate::video_codec::VideoCodec::from_pref(&state.prefs.screen_codec),
+        });
+    } else {
+        open_share_picker(state);
     }
 }
 
@@ -5196,7 +6151,7 @@ fn render_voice_view(
         .and_then(|m| m.get(&own_user_id))
         .cloned()
         .unwrap_or_default();
-    let members: Vec<(i64, String, egui::Color32, bool, bool)> = state
+    let mut members: Vec<(i64, String, egui::Color32, bool, bool, bool, bool)> = state
         .voice_members(channel_id)
         .into_iter()
         .map(|(id, st)| {
@@ -5206,11 +6161,20 @@ fn render_voice_view(
                 user_profile_color(state, id),
                 st.mic_muted || st.server_muted,
                 st.sound_muted,
+                st.webcam_enabled,
+                st.sharing_screen,
             )
         })
         .collect();
+    let total_members = members.len();
+    if state.prefs.hide_non_video_participants {
+        members.retain(|m| m.5 || m.6);
+    }
     let mut frames = std::mem::take(&mut state.voice_frames);
     let mut frame_keys: Vec<String> = frames.keys().cloned().collect();
+    if state.prefs.hide_own_screen_share {
+        frame_keys.retain(|k| k != "own-screen");
+    }
     frame_keys.sort_by_key(|k| {
         if k == "own-screen" {
             0
@@ -5240,220 +6204,207 @@ fn render_voice_view(
         })
         .collect();
 
-    // Refresh the list of apps that can be chosen as screen-audio source.
-    let apps_old = state
-        .share_audio_apps_at
-        .map_or(true, |t| t.elapsed() > std::time::Duration::from_secs(3));
-    if apps_old {
-        state.share_audio_apps = crate::screen_audio::list_audio_apps();
-        state.share_audio_apps_at = Some(Instant::now());
-        if let Some(pid) = state.share_audio_pid {
-            if !state.share_audio_apps.iter().any(|a| a.pid == pid) {
-                state.share_audio_pid = None;
-            }
-        }
-    }
-
     let mut update: Option<(bool, bool)> = None;
     let mut toggle_cam = false;
     let mut leave = false;
+    // Web-style background for the whole call view.
+    let full_area = ui.available_rect_before_wrap();
+    ui.painter().rect_filled(full_area, 0.0, WEB_BG);
+    // Pointer activity decides whether the floating controls stay visible
+    // when "Always show voice controls" is turned off.
+    let now = ui.input(|i| i.time);
+    let pointer = ui.input(|i| i.pointer.hover_pos());
+    if ui.input(|i| i.pointer.any_down()) || pointer != state.voice_controls_pointer {
+        state.voice_controls_pointer = pointer;
+        state.voice_controls_last_active = now;
+    }
+    let hide_idle = joined
+        && !state.prefs.always_show_voice_controls
+        && now - state.voice_controls_last_active > 3.0
+        && !pointer
+            .map_or(false, |p| p.y >= full_area.bottom() - 70.0 && full_area.contains(p));
     if joined {
-        // Bottom control box, Discord style floating on the background.
+        // Floating call bar, like the web client: icon-only controls in a
+        // compact centred bar with a red hang-up button at the right end.
         egui::TopBottomPanel::bottom("voice_controls")
             .resizable(false)
-            .default_height(132.0)
-            .frame(egui::Frame::none().fill(BG))
+            .exact_height(70.0)
+            .frame(egui::Frame::none().fill(WEB_BG))
             .show_inside(ui, |ui| {
-                ui.add_space(6.0);
-                ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
-                    egui::Frame::none()
-                        .fill(CARD_DARK)
-                        .stroke(egui::Stroke::new(1.0, BORDER))
-                        .rounding(12.0)
-                        .inner_margin(egui::Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-                                let mic_on = !own_state.mic_muted;
-                                if ui
-                                    .add(
-                                        egui::Button::new(if mic_on {
-                                            "Mikrofon til"
-                                        } else {
-                                            "Mikrofon fra"
-                                        })
-                                        .min_size(egui::vec2(94.0, 36.0))
-                                        .fill(if mic_on { GREEN_BG } else { RED_BG }),
-                                    )
-                                    .on_hover_text("Slå mikrofonen til eller fra")
-                                    .clicked()
-                                {
-                                    update =
-                                        Some((!own_state.mic_muted, own_state.sound_muted));
-                                }
-                                let sound_on = !own_state.sound_muted;
-                                if ui
-                                    .add(
-                                        egui::Button::new(if sound_on {
-                                            "Lyd til"
-                                        } else {
-                                            "Lyd fra"
-                                        })
-                                        .min_size(egui::vec2(78.0, 36.0))
-                                        .fill(if sound_on { GREEN_BG } else { RED_BG }),
-                                    )
-                                    .on_hover_text("Slå lyden til eller fra")
-                                    .clicked()
-                                {
-                                    update =
-                                        Some((own_state.mic_muted, !own_state.sound_muted));
-                                }
-                                if ui
-                                    .add(
-                                        egui::Button::new(if own_state.webcam_enabled {
-                                            "Kamera til"
-                                        } else {
-                                            "Kamera"
-                                        })
-                                        .min_size(egui::vec2(76.0, 36.0))
-                                        .fill(if own_state.webcam_enabled {
-                                            GREEN_BG
-                                        } else {
-                                            CARD
-                                        }),
-                                    )
-                                    .on_hover_text("Slå kameraet til eller fra")
-                                    .clicked()
-                                {
-                                    toggle_cam = true;
-                                }
-                                if ui
-                                    .add(
-                                        egui::Button::new(if own_state.sharing_screen {
-                                            "Skærm til"
-                                        } else {
-                                            "Skærm"
-                                        })
-                                        .min_size(egui::vec2(76.0, 36.0))
-                                        .fill(if own_state.sharing_screen {
-                                            GREEN_BG
-                                        } else {
-                                            CARD
-                                        }),
-                                    )
-                                    .on_hover_text(if own_state.sharing_screen {
-                                        "Stop skærmdelingen"
-                                    } else {
-                                        "Vælg skærm eller program at dele"
-                                    })
-                                    .clicked()
-                                {
-                                    state.error = None;
-                                    if own_state.sharing_screen {
-                                        let _ = cmd_tx.send(UiCommand::ToggleScreenShare {
-                                            audio_pid: state.share_audio_pid,
-                                            audio_enabled: state.prefs.share_system_audio,
-                                            quality: state.screen_quality,
-                                            target: state.capture_target,
-                                        });
-                                    } else {
-                                        open_share_picker(state);
-                                    }
-                                }
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("Afbryd").color(WHITE),
-                                        )
-                                        .min_size(egui::vec2(78.0, 36.0))
-                                        .fill(RED),
-                                    )
-                                    .on_hover_text("Forlad opkaldet")
-                                    .clicked()
-                                {
-                                    leave = true;
-                                }
-                            });
-                            ui.add_space(6.0);
-                            if !state.prefs.share_system_audio {
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Skærmlyd er slået fra i Enheder.",
-                                    )
-                                    .color(MUTED)
-                                    .size(12.0),
-                                );
-                            }
-                            ui.add_enabled_ui(state.prefs.share_system_audio, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("Skærmlyd:")
-                                        .color(MUTED)
-                                        .size(12.0),
-                                );
-                                let selected = state
-                                    .share_audio_pid
-                                    .and_then(|pid| {
-                                        state
-                                            .share_audio_apps
-                                            .iter()
-                                            .find(|a| a.pid == pid)
-                                            .map(|a| a.name.clone())
-                                    })
-                                    .unwrap_or_else(|| "Hele systemet".to_string());
-                                let apps: Vec<(u32, String)> = state
-                                    .share_audio_apps
-                                    .iter()
-                                    .map(|a| (a.pid, a.name.clone()))
-                                    .collect();
-                                let combo_w =
-                                    (ui.available_width() - 4.0).clamp(100.0, 210.0);
-                                ui.add_enabled_ui(!own_state.sharing_screen, |ui| {
-                                    egui::ComboBox::from_id_salt("share-audio-source")
-                                        .selected_text(selected)
-                                        .width(combo_w)
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(
-                                                &mut state.share_audio_pid,
-                                                None,
-                                                "Hele systemet",
-                                            );
-                                            for (pid, name) in apps {
-                                                ui.selectable_value(
-                                                    &mut state.share_audio_pid,
-                                                    Some(pid),
-                                                    name,
-                                                );
-                                            }
-                                        })
-                                        .response
-                                        .on_hover_text(
-                                            "Al systemlyd undtagen Sharkord. Vælg et spil eller en app for kun at dele dens lyd.",
-                                        );
-                                });
-                            });
-                            });
-                            ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    egui::RichText::new("Kvalitet:")
-                                        .color(MUTED)
-                                        .size(12.0),
-                                );
-                                ui.add_enabled_ui(!own_state.sharing_screen, |ui| {
-                                    if screen_quality_controls(ui, &mut state.prefs, "voice") {
-                                        state.screen_quality =
-                                            screen_quality_from_prefs(&state.prefs);
-                                    }
-                                });
-                            });
-                        });
-                });
+                if hide_idle {
+                    return;
+                }
+                let strip = ui.available_rect_before_wrap();
+                let bar_w = 6.0
+                    + 32.0
+                    + 8.0
+                    + 32.0
+                    + 8.0
+                    + 2.0
+                    + 8.0
+                    + 32.0
+                    + 8.0
+                    + 32.0
+                    + 8.0
+                    + 44.0;
+                let bar_h = 46.0;
+                let bar = egui::Rect::from_min_size(
+                    egui::pos2(
+                        (strip.center().x - bar_w / 2.0).round(),
+                        (strip.center().y - bar_h / 2.0).round(),
+                    ),
+                    egui::vec2(bar_w, bar_h),
+                );
+                let painter = ui.painter().clone();
+                painter.rect_filled(bar, 6.0, WEB_CARD);
+                painter.rect_stroke(
+                    bar,
+                    6.0,
+                    egui::Stroke::new(1.0, WEB_BORDER),
+                    egui::StrokeKind::Inside,
+                );
+                let by = bar.top() + (bar_h - 32.0) / 2.0;
+                let mut x = bar.left() + 6.0;
+
+                // Microphone.
+                let mic_rect =
+                    egui::Rect::from_min_size(egui::pos2(x, by), egui::vec2(32.0, 32.0));
+                if call_bar_button(
+                    ui,
+                    mic_rect,
+                    "mic",
+                    if own_state.mic_muted {
+                        CallIcon::MicOff
+                    } else {
+                        CallIcon::Mic
+                    },
+                    if own_state.mic_muted {
+                        "Slå mikrofonen til"
+                    } else {
+                        "Slå mikrofonen fra"
+                    },
+                ) {
+                    update = Some((!own_state.mic_muted, own_state.sound_muted));
+                }
+                x += 32.0 + 8.0;
+
+                // Headphones / sound.
+                let sound_rect =
+                    egui::Rect::from_min_size(egui::pos2(x, by), egui::vec2(32.0, 32.0));
+                if call_bar_button(
+                    ui,
+                    sound_rect,
+                    "sound",
+                    if own_state.sound_muted {
+                        CallIcon::HeadphonesOff
+                    } else {
+                        CallIcon::Headphones
+                    },
+                    if own_state.sound_muted {
+                        "Slå lyden til"
+                    } else {
+                        "Slå lyden fra"
+                    },
+                ) {
+                    update = Some((own_state.mic_muted, !own_state.sound_muted));
+                }
+                x += 32.0 + 8.0;
+
+                // Divider between the audio and the video controls.
+                painter.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(x, by), egui::vec2(2.0, 32.0)),
+                    0.0,
+                    WEB_BORDER,
+                );
+                x += 2.0 + 8.0;
+
+                // Camera.
+                let cam_rect =
+                    egui::Rect::from_min_size(egui::pos2(x, by), egui::vec2(32.0, 32.0));
+                if call_bar_button(
+                    ui,
+                    cam_rect,
+                    "camera",
+                    if own_state.webcam_enabled {
+                        CallIcon::Video
+                    } else {
+                        CallIcon::VideoOff
+                    },
+                    if own_state.webcam_enabled {
+                        "Slå kameraet fra"
+                    } else {
+                        "Slå kameraet til"
+                    },
+                ) {
+                    toggle_cam = true;
+                }
+                x += 32.0 + 8.0;
+
+                // Screen share.
+                let screen_rect =
+                    egui::Rect::from_min_size(egui::pos2(x, by), egui::vec2(32.0, 32.0));
+                if call_bar_button(
+                    ui,
+                    screen_rect,
+                    "screen",
+                    if own_state.sharing_screen {
+                        CallIcon::MonitorOff
+                    } else {
+                        CallIcon::Monitor
+                    },
+                    if own_state.sharing_screen {
+                        "Stop skærmdelingen"
+                    } else {
+                        "Vælg skærm eller program at dele"
+                    },
+                ) {
+                    toggle_my_screen_share(state, cmd_tx, own_state.sharing_screen);
+                }
+                x += 32.0 + 8.0;
+
+                // Red hang-up button, as tall as the bar itself.
+                let hang_rect =
+                    egui::Rect::from_min_size(egui::pos2(x, bar.top()), egui::vec2(44.0, bar_h));
+                let hang_resp = ui
+                    .interact(
+                        hang_rect,
+                        ui.id().with("voice_call_btn_hangup"),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_text("Afbryd opkaldet");
+                let hang_fill = if hang_resp.hovered() {
+                    egui::Color32::from_rgb(244, 84, 87)
+                } else {
+                    WEB_RED
+                };
+                painter.rect_filled(hang_rect, 6.0, hang_fill);
+                painter.rect_stroke(
+                    hang_rect,
+                    6.0,
+                    egui::Stroke::new(1.0, WEB_BORDER),
+                    egui::StrokeKind::Inside,
+                );
+                paint_call_icon(
+                    &painter,
+                    hang_rect.center(),
+                    16.0,
+                    CallIcon::PhoneOff,
+                    egui::Color32::from_rgb(255, 255, 255),
+                );
+                if hang_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if hang_resp.clicked() {
+                    leave = true;
+                }
             });
     }
 
+    // Call stage, like the web client: dark background, a 12 px gutter and
+    // bordered cards; a lone participant is a small avatar in the centre.
+    let mut pending_popover: Option<(i64, egui::Pos2)> = None;
     egui::Frame::none()
-        .inner_margin(egui::Margin::symmetric(16, 8))
+        .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
             if let Some(err) = state.error.clone() {
                 egui::Frame::none()
@@ -5466,196 +6417,221 @@ fn render_voice_view(
                     });
                 ui.add_space(6.0);
             }
-            let panel_width = ui.available_width();
-            let panel_height = ui.available_height().max(120.0);
-            egui::Frame::none()
-                .fill(RAIL)
-                .stroke(egui::Stroke::new(1.0, BORDER))
-                .rounding(10.0)
-                .inner_margin(12.0)
-                .show(ui, |ui| {
-                    ui.set_min_size(egui::vec2(
-                        (panel_width - 24.0).max(60.0),
-                        (panel_height - 24.0).max(60.0),
-                    ));
-                    if !frame_keys.is_empty() {
-                        let inner_w = (panel_width - 24.0).max(60.0);
-                        let inner_h = (panel_height - 24.0).max(60.0);
-                        ui.vertical(|ui| {
-                            ui.set_width(inner_w);
-                            let n = frame_keys.len() as f32;
-                            let max_h = ((inner_h - 24.0 * (n - 1.0)) / n).max(80.0);
-                            for key in &frame_keys {
-                                let Some(fr) = frames.get_mut(key) else {
-                                    continue;
-                                };
-                                if let Some(label) = frame_labels.get(key) {
-                                    ui.label(
-                                        egui::RichText::new(label).color(MUTED).size(12.0),
-                                    );
-                                }
-                                let aspect = fr.width as f32 / fr.height.max(1) as f32;
-                                let mut w = inner_w;
-                                let mut h = w / aspect;
-                                if h > max_h {
-                                    h = max_h;
-                                    w = h * aspect;
-                                }
-                                if let Some(tex_id) =
-                                    ensure_voice_texture(ui.ctx(), key, fr)
-                                {
+            let inner_w = ui.available_width().max(60.0);
+            let reserve = if joined { 0.0 } else { 110.0 };
+            let inner_h = (ui.available_height() - reserve).max(60.0);
+            if !frame_keys.is_empty() {
+                let n = frame_keys.len() as f32;
+                let spacing = 12.0;
+                // Each card has 10 px padding top and bottom, a label line and
+                // spacing around the image (~56 px in total).
+                let chrome = 56.0;
+                let max_h = ((inner_h - n * chrome - (n - 1.0) * spacing) / n).max(80.0);
+                // Never let the cards paint over the control bar.
+                let clip = ui.max_rect().intersect(ui.clip_rect());
+                ui.set_clip_rect(clip);
+                for key in &frame_keys {
+                    let Some(fr) = frames.get_mut(key) else {
+                        continue;
+                    };
+                    let label = frame_labels.get(key).cloned().unwrap_or_default();
+                    let aspect = fr.width as f32 / fr.height.max(1) as f32;
+                    let card_w = inner_w;
+                    let mut h = (card_w - 20.0) / aspect;
+                    if h > max_h {
+                        h = max_h;
+                    }
+                    let w = (h * aspect).min(card_w - 20.0);
+                    egui::Frame::none()
+                        .fill(WEB_CARD)
+                        .stroke(egui::Stroke::new(1.0, WEB_BORDER))
+                        .rounding(6.0)
+                        .inner_margin(10.0)
+                        .show(ui, |ui| {
+                            ui.set_width(card_w - 20.0);
+                            ui.label(egui::RichText::new(label).color(WEB_MUTED).size(12.0));
+                            ui.add_space(4.0);
+                            ui.vertical_centered(|ui| {
+                                if let Some(tex_id) = ensure_voice_texture(ui.ctx(), key, fr) {
                                     ui.add(
                                         egui::Image::new(egui::load::SizedTexture::new(
                                             tex_id,
                                             egui::vec2(w, h),
                                         ))
-                                        .rounding(8.0),
+                                        .rounding(4.0),
                                     );
                                 }
-                                ui.add_space(10.0);
-                            }
-                        });
-                    } else if members.is_empty() {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(((panel_height - 24.0 - 20.0) / 2.0).max(0.0));
-                            ui.label(
-                                egui::RichText::new("Ingen i stemmekanalen endnu.")
-                                    .color(MUTED),
-                            );
-                        });
-                    } else {
-                        let count = members.len();
-                        let cols = if count <= 1 {
-                            1
-                        } else if count <= 4 {
-                            2
-                        } else {
-                            3
-                        };
-                        let rows = (count + cols - 1) / cols;
-                        let spacing = 10.0;
-                        let tile_w = ((panel_width - 24.0
-                            - spacing * (cols as f32 - 1.0))
-                            / cols as f32)
-                            .max(120.0);
-                        let tile_h = ((panel_height - 24.0
-                            - spacing * (rows as f32 - 1.0))
-                            / rows as f32)
-                            .max(120.0);
-                        let avatar_radius = if count == 1 { 72.0 } else { 42.0 };
-                        egui::Grid::new("voice_tiles")
-                            .spacing([spacing, spacing])
-                            .num_columns(cols)
-                            .show(ui, |ui| {
-                                for (i, (id, name, color, mic_muted, sound_muted)) in
-                                    members.iter().enumerate()
-                                {
-                                    let tile = egui::Frame::none()
-                                        .fill(CARD_DARK)
-                                        .rounding(10.0)
-                                        .inner_margin(8.0)
-                                        .show(ui, |ui| {
-                                            ui.allocate_ui_with_layout(
-                                                egui::vec2(tile_w - 16.0, tile_h - 16.0),
-                                                egui::Layout::top_down(
-                                                    egui::Align::Center,
-                                                ),
-                                                |ui| {
-                                                    let block = avatar_radius * 2.0 + 46.0;
-                                                    let top = ((tile_h - 16.0 - block) / 2.0)
-                                                        .max(8.0);
-                                                    ui.add_space(top);
-                                                    let tex = state
-                                                        .users
-                                                        .iter()
-                                                        .find(|u| u.id == *id)
-                                                        .and_then(|u| {
-                                                            images::user_avatar_url(
-                                                                &state.base_url,
-                                                                u,
-                                                            )
-                                                        })
-                                                        .and_then(|url| {
-                                                            images.texture(ui.ctx(), cmd_tx, &url)
-                                                        });
-                                                    let _ = avatar_tex(
-                                                        ui,
-                                                        name,
-                                                        Some(*color),
-                                                        avatar_radius,
-                                                        true,
-                                                        tex,
-                                                    );
-                                                    ui.add_space(8.0);
-                                                    ui.label(
-                                                        egui::RichText::new(name)
-                                                            .strong()
-                                                            .size(16.0)
-                                                            .color(TEXT),
-                                                    );
-                                                    let mut flags = Vec::new();
-                                                    if *id == own_user_id {
-                                                        flags.push("dig");
-                                                    }
-                                                    if *mic_muted {
-                                                        flags.push("mikrofon fra");
-                                                    }
-                                                    if *sound_muted {
-                                                        flags.push("lyd fra");
-                                                    }
-                                                    if !flags.is_empty() {
-                                                        ui.label(
-                                                            egui::RichText::new(
-                                                                flags.join(" · "),
-                                                            )
-                                                            .color(MUTED)
-                                                            .size(12.0),
-                                                        );
-                                                    }
-                                                },
-                                            );
-                                        });
-                                    if !state.is_deleted_user(*id) {
-                                        let resp = ui
-                                            .interact(
-                                                tile.response.rect,
-                                                ui.id().with(("voice_tile", *id)),
-                                                egui::Sense::click(),
-                                            )
-                                            .on_hover_text("Vis profil");
-                                        if resp.hovered() {
-                                            ui.ctx().set_cursor_icon(
-                                                egui::CursorIcon::PointingHand,
-                                            );
-                                        }
-                                        if resp.clicked() {
-                                            let pos = egui::pos2(
-                                                tile.response.rect.left(),
-                                                tile.response.rect.top(),
-                                            );
-                                            open_user_popover(
-                                                state,
-                                                *id,
-                                                pos,
-                                                egui::Align2::LEFT_TOP,
-                                            );
-                                        }
-                                    }
-                                    if (i + 1) % cols == 0 {
-                                        ui.end_row();
-                                    }
-                                }
                             });
-                    }
-                });
+                        });
+                    ui.add_space(spacing);
+                }
+            } else if members.is_empty() {
+                let empty_text = if total_members == 0 {
+                    "Ingen i stemmekanalen endnu."
+                } else {
+                    "Ingen deltagere deler video."
+                };
+                egui::Frame::none()
+                    .fill(WEB_CARD)
+                    .stroke(egui::Stroke::new(1.0, WEB_BORDER))
+                    .rounding(6.0)
+                    .show(ui, |ui| {
+                        ui.set_min_size(egui::vec2(inner_w, inner_h));
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(((inner_h - 20.0) / 2.0).max(0.0));
+                            ui.label(egui::RichText::new(empty_text).color(WEB_MUTED));
+                        });
+                    });
+            } else {
+                let count = members.len();
+                let cols = if count <= 1 {
+                    1
+                } else if count <= 4 {
+                    2
+                } else {
+                    3
+                };
+                let rows = (count + cols - 1) / cols;
+                let spacing = 12.0;
+                let tile_w =
+                    ((inner_w - spacing * (cols as f32 - 1.0)) / cols as f32).max(120.0);
+                let tile_h =
+                    ((inner_h - spacing * (rows as f32 - 1.0)) / rows as f32).max(120.0);
+                let avatar_radius = if count == 1 {
+                    32.0
+                } else if count <= 4 {
+                    26.0
+                } else {
+                    20.0
+                };
+                egui::Grid::new("voice_tiles")
+                    .spacing([spacing, spacing])
+                    .num_columns(cols)
+                    .show(ui, |ui| {
+                        for (
+                            i,
+                            (id, name, color, mic_muted, sound_muted, _webcam, _sharing),
+                        ) in members.iter().enumerate()
+                        {
+                            let banner_url = if state.prefs.display_user_banners {
+                                state
+                                    .users
+                                    .iter()
+                                    .find(|u| u.id == *id)
+                                    .and_then(|u| images::user_banner_url(&state.base_url, u))
+                            } else {
+                                None
+                            };
+                            let tile = egui::Frame::none()
+                                .fill(WEB_CARD)
+                                .stroke(egui::Stroke::new(1.0, WEB_BORDER))
+                                .rounding(6.0)
+                                .show(ui, |ui| {
+                                    ui.set_min_size(egui::vec2(tile_w, tile_h));
+                                    if let Some(url) = banner_url {
+                                        if let Some(tex) = images.texture(ui.ctx(), cmd_tx, &url) {
+                                            let rect = egui::Rect::from_min_size(
+                                                ui.max_rect().min,
+                                                egui::vec2(tile_w, tile_h),
+                                            );
+                                            ui.painter().image(
+                                                tex,
+                                                rect,
+                                                egui::Rect::from_min_max(
+                                                    egui::pos2(0.0, 0.0),
+                                                    egui::pos2(1.0, 1.0),
+                                                ),
+                                                egui::Color32::from_rgba_unmultiplied(
+                                                    255, 255, 255, 170,
+                                                ),
+                                            );
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                5.0,
+                                                egui::Color32::from_rgba_unmultiplied(
+                                                    10, 10, 10, 90,
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    let top =
+                                        ((tile_h - (avatar_radius * 2.0 + 6.0)) / 2.0).max(0.0);
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(tile_w, tile_h),
+                                        egui::Layout::top_down(egui::Align::Center),
+                                        |ui| {
+                                            ui.add_space(top);
+                                            let tex = state
+                                                .users
+                                                .iter()
+                                                .find(|u| u.id == *id)
+                                                .and_then(|u| {
+                                                    images::user_avatar_url(&state.base_url, u)
+                                                })
+                                                .and_then(|url| {
+                                                    images.texture(ui.ctx(), cmd_tx, &url)
+                                                });
+                                            let _ = avatar_tex(
+                                                ui,
+                                                name,
+                                                Some(*color),
+                                                avatar_radius,
+                                                true,
+                                                tex,
+                                            );
+                                        },
+                                    );
+                                });
+                            let mut tip = vec![name.clone()];
+                            if *id == own_user_id {
+                                tip.push("dig".to_string());
+                            }
+                            if *mic_muted {
+                                tip.push("mikrofon fra".to_string());
+                            }
+                            if *sound_muted {
+                                tip.push("lyd fra".to_string());
+                            }
+                            let tip = tip.join(" · ");
+                            if !state.is_deleted_user(*id) {
+                                let resp = ui
+                                    .interact(
+                                        tile.response.rect,
+                                        ui.id().with(("voice_tile", *id)),
+                                        egui::Sense::click(),
+                                    )
+                                    .on_hover_text(tip);
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() {
+                                    pending_popover = Some((
+                                        *id,
+                                        egui::pos2(
+                                            tile.response.rect.left(),
+                                            tile.response.rect.top(),
+                                        ),
+                                    ));
+                                }
+                            }
+                            if (i + 1) % cols == 0 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+            }
         });
+    if let Some((id, pos)) = pending_popover {
+        open_user_popover(state, id, pos, egui::Align2::LEFT_TOP);
+    }
     state.voice_frames = frames;
+    render_voice_popups(ui.ctx(), state, channel_id, cmd_tx);
 
     if !joined {
         ui.add_space(6.0);
         ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
             ui.label(
-                egui::RichText::new("Forbinder til stemmekanalen...").color(MUTED),
+                egui::RichText::new("Forbinder til stemmekanalen...").color(WEB_MUTED),
             );
             ui.add_space(4.0);
             if ui
@@ -5724,10 +6700,194 @@ fn render_voice_view(
     }
     if toggle_cam {
         state.error = None;
-        let _ = cmd_tx.send(UiCommand::ToggleCamera);
+        let _ = cmd_tx.send(UiCommand::ToggleCamera {
+            webcam_id: state.prefs.webcam_id.clone(),
+            width: state.prefs.webcam_width,
+            height: state.prefs.webcam_height,
+            fps: state.prefs.webcam_fps,
+        });
     }
     if leave {
         let _ = cmd_tx.send(UiCommand::LeaveVoice);
+    }
+}
+
+/// Floating popover panel under a voice header icon (web client style).
+/// Returns the popup rect and true when Escape or a click outside closed it.
+fn voice_popover_area(
+    ctx: &egui::Context,
+    id: &str,
+    anchor: Option<egui::Rect>,
+    width: f32,
+    add: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let screen = ctx.screen_rect();
+    let fallback =
+        egui::Rect::from_min_size(egui::pos2(screen.right() - 60.0, 48.0), egui::Vec2::ZERO);
+    let anchor = anchor.unwrap_or(fallback);
+    let mut pos = egui::pos2(anchor.right() + 4.0 - width, anchor.bottom() + 6.0);
+    pos.x = pos.x.clamp(
+        screen.left() + 8.0,
+        (screen.right() - width - 8.0).max(screen.left() + 8.0),
+    );
+    pos.y = pos
+        .y
+        .min((screen.bottom() - 60.0).max(screen.top() + 8.0));
+    let area = egui::Area::new(egui::Id::new(id))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            egui::Frame::none()
+                .fill(WEB_CARD)
+                .stroke(egui::Stroke::new(1.0, WEB_BORDER))
+                .rounding(8.0)
+                .inner_margin(egui::Margin::same(16))
+                .show(ui, |ui| {
+                    ui.set_width(width - 32.0);
+                    add(ui);
+                });
+        });
+    let rect = area.response.rect;
+    let pointer = ctx.input(|i| i.pointer.interact_pos());
+    let clicked = ctx.input(|i| i.pointer.any_click());
+    let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    escape || (clicked && pointer.map_or(true, |p| !rect.contains(p) && !anchor.contains(p)))
+}
+
+fn render_voice_popups(
+    ctx: &egui::Context,
+    state: &mut SessionState,
+    channel_id: i64,
+    cmd_tx: &tokio::sync::mpsc::UnboundedSender<UiCommand>,
+) {
+    if state.voice_options_open {
+        let anchor = state.voice_options_anchor;
+        let closed = {
+            let prefs = &mut state.prefs;
+            voice_popover_area(ctx, "voice_options_popover", anchor, 320.0, |ui| {
+                    ui.label(
+                        egui::RichText::new("Stemmeindstillinger")
+                            .strong()
+                            .size(14.5)
+                            .color(WEB_TEXT),
+                    );
+                    ui.add_space(10.0);
+                    let options: [(&mut bool, &str, &str); 4] = [
+                        (
+                            &mut prefs.hide_non_video_participants,
+                            "Skjul deltagere uden video",
+                            "Vis kun deltagere, der deler kamera eller skærm.",
+                        ),
+                        (
+                            &mut prefs.display_user_banners,
+                            "Vis brugerbannere",
+                            "Vis deltagernes banner som baggrund i opkaldsflisen.",
+                        ),
+                        (
+                            &mut prefs.always_show_voice_controls,
+                            "Vis altid opkaldsknapper",
+                            "Slå fra for at skjule knapperne, når musen ikke rører sig.",
+                        ),
+                        (
+                            &mut prefs.hide_own_screen_share,
+                            "Skjul egen skærmdeling",
+                            "Vis ikke din egen skærmdeling i opkaldet.",
+                        ),
+                    ];
+                    for (value, label, hint) in options {
+                        ui.checkbox(value, egui::RichText::new(label).size(13.5).color(WEB_TEXT))
+                            .on_hover_text(hint);
+                        ui.add_space(8.0);
+                    }
+            })
+        };
+        if closed {
+            state.voice_options_open = false;
+        }
+    }
+    if state.audio_controls_open {
+        let anchor = state.audio_controls_anchor;
+        let remote: Vec<(i64, String)> = state
+            .voice_members(channel_id)
+            .into_iter()
+            .filter(|(id, _)| *id != state.own_user_id)
+            .map(|(id, _)| (id, state.user_name(id)))
+            .collect();
+        let mut changed: Vec<(i64, f32)> = Vec::new();
+        let closed = {
+            let prefs = &mut state.prefs;
+            voice_popover_area(ctx, "audio_controls_popover", anchor, 320.0, |ui| {
+                    ui.label(
+                        egui::RichText::new("Lydstyrke")
+                            .strong()
+                            .size(14.5)
+                            .color(WEB_TEXT),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new(format!("{} deltagere", remote.len()))
+                            .size(12.0)
+                            .color(WEB_MUTED),
+                    );
+                    ui.add_space(10.0);
+                    ui.spacing_mut().slider_width = 100.0;
+                    if remote.is_empty() {
+                        ui.label(
+                            egui::RichText::new("Ingen andre deltagere i kanalen.")
+                                .size(13.0)
+                                .color(WEB_MUTED),
+                        );
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .max_height(300.0)
+                            .show(ui, |ui| {
+                                for (user_id, name) in &remote {
+                                    let key = user_id.to_string();
+                                    let mut volume = prefs
+                                        .user_volumes
+                                        .get(&key)
+                                        .copied()
+                                        .unwrap_or(1.0)
+                                        .clamp(0.0, 2.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(truncate_chars(name, 14))
+                                                .size(13.0)
+                                                .color(WEB_TEXT),
+                                        );
+                                        let slider = ui.add(
+                                            egui::Slider::new(&mut volume, 0.0..=2.0)
+                                                .show_value(false),
+                                        );
+                                        if slider.changed() {
+                                            if (volume - 1.0).abs() < 0.005 {
+                                                prefs.user_volumes.remove(&key);
+                                            } else {
+                                                prefs.user_volumes.insert(key.clone(), volume);
+                                            }
+                                            changed.push((*user_id, volume));
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} %",
+                                                (volume * 100.0).round() as i32
+                                            ))
+                                            .size(12.0)
+                                            .color(WEB_MUTED),
+                                        );
+                                    });
+                                    ui.add_space(6.0);
+                                }
+                            });
+                    }
+            })
+        };
+        for (user_id, volume) in changed {
+            let _ = cmd_tx.send(UiCommand::SetUserVolume { user_id, volume });
+        }
+        if closed {
+            state.audio_controls_open = false;
+        }
     }
 }
 
@@ -7136,7 +8296,18 @@ fn render_message_content(
     let raw = message.content.as_deref().unwrap_or("");
     let has_anchor = raw.contains("<a ") || raw.contains("<a\n") || raw.contains("<a\t");
     if !raw.contains("data-type=\"emoji\"") && !has_anchor {
-        let text = message.plain_text();
+        // Cache the parsed plain text so each repaint does not parse HTML again.
+        let key = (message.id, fnv_hash(raw.as_bytes()));
+        let text = if let Some(cached) = state.plain_text_cache.get(&key) {
+            cached.clone()
+        } else {
+            let parsed = message.plain_text();
+            if state.plain_text_cache.len() > 4000 {
+                state.plain_text_cache.clear();
+            }
+            state.plain_text_cache.insert(key, parsed.clone());
+            parsed
+        };
         if !text.is_empty() {
             if find_url(&text).is_some() {
                 ui.horizontal_wrapped(|ui| render_text_with_links(ui, &text));
@@ -7198,8 +8369,44 @@ fn render_message_content(
 
 impl eframe::App for SharkordApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Take the newest video frame per stream. The engine overwrites older
+        // frames in this map, so a slow UI never builds up a frame queue.
+        let ready: Vec<(String, crate::voice_engine::SharedFrame)> = {
+            let mut guard = self
+                .pending_frames
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.drain().collect()
+        };
+        if let Some(state) = self.state.as_mut() {
+            for (key, f) in ready {
+                state.voice_frames.insert(
+                    key,
+                    VoiceFrame {
+                        width: f.width,
+                        height: f.height,
+                        rgba: f.rgba,
+                        texture: None,
+                        dirty: true,
+                    },
+                );
+            }
+        }
         while let Ok(ev) = self.ev_rx.try_recv() {
             self.on_event(ctx, ev);
+        }
+
+        // Try the saved login again after a dropped connection.
+        if self.state.is_none()
+            && !self.loading
+            && self.reconnect_at.is_some_and(|at| Instant::now() >= at)
+        {
+            self.reconnect_at = None;
+            self.reconnect_attempts = self.reconnect_attempts.saturating_add(1);
+            self.retry_saved_login();
+        }
+        if self.reconnect_at.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
 
         // Ctrl+K opens the message search dialog (works even while typing).
@@ -7250,11 +8457,25 @@ impl eframe::App for SharkordApp {
         }
 
         // Remember the last text channel / DM for Auto-Join Last Channel.
-        if let Some(selected) = self.state.as_ref().and_then(|s| s.selected_channel) {
+        // Voice channels are skipped: their text chat must not overwrite the
+        // remembered text channel.
+        let remembered = self.state.as_ref().and_then(|s| {
+            s.selected_channel.filter(|id| {
+                s.channels
+                    .iter()
+                    .any(|c| c.id == *id && (c.is_text() || c.is_dm))
+            })
+        });
+        if let Some(selected) = remembered {
             if self.config.prefs.last_channel_id != Some(selected) {
                 self.config.prefs.last_channel_id = Some(selected);
                 config::save(&self.config);
             }
+        }
+        if let Some(state) = self.state.as_mut() {
+            // Keep the session copy in sync so the prefs comparison below
+            // does not overwrite the remembered channel every frame.
+            state.prefs.last_channel_id = self.config.prefs.last_channel_id;
         }
 
         // Keep client preferences saved when they are changed directly in the
@@ -7263,10 +8484,18 @@ impl eframe::App for SharkordApp {
             if state.prefs != self.config.prefs {
                 self.config.prefs = state.prefs.clone();
                 config::save(&self.config);
+                let _ = self.cmd_tx.send(UiCommand::SetMicFilters(mic_filters_from_prefs(
+                    &self.config.prefs,
+                )));
             }
         }
 
         if let Some(state) = self.state.as_mut() {
+            // Popovers belong to the call view; close them when it is left.
+            if state.voice_view.is_none() {
+                state.voice_options_open = false;
+                state.audio_controls_open = false;
+            }
             if let Some(viewer) = state.image_viewer.as_ref() {
                 if state.selected_channel.unwrap_or(0) != viewer.channel_id {
                     state.image_viewer = None;

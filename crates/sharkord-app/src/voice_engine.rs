@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc as std_mpsc, Arc};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -131,6 +131,49 @@ pub fn rx_screen_audio_packets() -> u64 {
     RX_SCREEN_AUDIO_PACKETS.load(Ordering::Relaxed)
 }
 
+/// One decoded or preview frame. The shared map holds only the newest frame
+/// per stream, so a busy UI drops stale frames instead of queueing them.
+#[derive(Clone)]
+pub struct SharedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<Vec<u8>>,
+}
+
+pub type SharedFrames = Arc<Mutex<HashMap<String, SharedFrame>>>;
+
+pub fn new_shared_frames() -> SharedFrames {
+    Arc::new(Mutex::new(HashMap::new()))
+}
+
+pub fn store_frame(
+    frames: &SharedFrames,
+    key: String,
+    width: u32,
+    height: u32,
+    rgba: Arc<Vec<u8>>,
+) {
+    let mut guard = frames.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(
+        key,
+        SharedFrame {
+            width,
+            height,
+            rgba,
+        },
+    );
+}
+
+pub fn remove_frame(frames: &SharedFrames, key: &str) {
+    let mut guard = frames.lock().unwrap_or_else(|e| e.into_inner());
+    guard.remove(key);
+}
+
+pub fn clear_frames(frames: &SharedFrames) {
+    let mut guard = frames.lock().unwrap_or_else(|e| e.into_inner());
+    guard.clear();
+}
+
 pub enum EngineCommand {
     StartScreenShare {
         /// `None` = all system audio (except Sharkord itself), `Some(pid)` = only that app/game.
@@ -152,6 +195,10 @@ pub enum EngineCommand {
     StopCamera,
     SetMicMuted(bool),
     SetSoundMuted(bool),
+    /// Replace the microphone noise filters during a call.
+    SetMicFilters(audio_engine::MicFilterConfig),
+    /// Change the playback gain for one remote user's audio streams.
+    SetUserVolume { user_id: i64, volume: f32 },
     Shutdown,
 }
 
@@ -215,7 +262,7 @@ pub enum EngineEvent {
 
 pub struct VoiceEngine {
     pub cmd_tx: UnboundedSender<EngineCommand>,
-    pub ev_rx: UnboundedReceiver<EngineEvent>,
+    pub ev_rx: mpsc::Receiver<EngineEvent>,
     pub(crate) cancel: Option<Arc<AtomicBool>>,
     pub(crate) task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -256,7 +303,7 @@ pub fn spawn(
     hardware_acceleration: bool,
     mic_filters: audio_engine::MicFilterConfig,
 ) -> Result<VoiceEngine, String> {
-    spawn_with_state(
+    spawn_inner(
         trpc,
         own_user_id,
         channel_id,
@@ -268,11 +315,13 @@ pub fn spawn(
         false,
         false,
         "",
+        None,
     )
 }
 
 /// Like `spawn`, but starts with the chosen microphone/sound mute state so no
-/// audio is sent or played before the user's choice is applied.
+/// audio is sent or played before the user's choice is applied. Video frames
+/// are written to `frames` (newest frame per stream key).
 pub fn spawn_with_state(
     trpc: Arc<TrpcClient>,
     own_user_id: i64,
@@ -285,9 +334,41 @@ pub fn spawn_with_state(
     initial_mic_muted: bool,
     initial_sound_muted: bool,
     gpu_name: &str,
+    frames: SharedFrames,
+) -> Result<VoiceEngine, String> {
+    spawn_inner(
+        trpc,
+        own_user_id,
+        channel_id,
+        base_url,
+        mic_device,
+        output_device,
+        hardware_acceleration,
+        mic_filters,
+        initial_mic_muted,
+        initial_sound_muted,
+        gpu_name,
+        Some(frames),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_inner(
+    trpc: Arc<TrpcClient>,
+    own_user_id: i64,
+    channel_id: i64,
+    base_url: &str,
+    mic_device: Option<String>,
+    output_device: Option<String>,
+    hardware_acceleration: bool,
+    mic_filters: audio_engine::MicFilterConfig,
+    initial_mic_muted: bool,
+    initial_sound_muted: bool,
+    gpu_name: &str,
+    frames: Option<SharedFrames>,
 ) -> Result<VoiceEngine, String> {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<EngineCommand>();
-    let (ev_tx, ev_rx) = mpsc::unbounded_channel::<EngineEvent>();
+    let (ev_tx, ev_rx) = mpsc::channel::<EngineEvent>(128);
     let server_hosts = server_host_ips(base_url);
     let cancel = Arc::new(AtomicBool::new(false));
     let task_cancel = cancel.clone();
@@ -309,10 +390,11 @@ pub fn spawn_with_state(
             &task_cancel,
             &mut cmd_rx,
             ev_tx,
+            frames,
         )
         .await
         {
-            let _ = ev_err.send(EngineEvent::Error(e));
+            let _ = ev_err.try_send(EngineEvent::Error(e));
         }
     });
     Ok(VoiceEngine {
@@ -387,19 +469,7 @@ fn pick_local_ip(remote: Option<SocketAddr>) -> std::net::IpAddr {
 /// IPv4 addresses of the server host from the HTTP base URL.
 fn server_host_ips(base_url: &str) -> Vec<std::net::IpAddr> {
     use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
-    let rest = base_url.split_once("://").map(|(_, r)| r).unwrap_or(base_url);
-    let authority = rest.split('/').next().unwrap_or("");
-    let host = if let Some(stripped) = authority.strip_prefix('[') {
-        stripped.split(']').next().unwrap_or("")
-    } else if let Some((h, p)) = authority.rsplit_once(':') {
-        if p.chars().all(|c| c.is_ascii_digit()) {
-            h
-        } else {
-            authority
-        }
-    } else {
-        authority
-    };
+    let host = sharkord_core::url::host_of(base_url);
     if host.is_empty() {
         return Vec::new();
     }
@@ -677,17 +747,47 @@ enum MediaMsg {
     },
     SetScreen(bool),
     SetSoundMuted(bool),
+    SetStreamVolume { stream: String, volume: f32 },
     Stop,
 }
+
+const MAX_VIDEO_AU_BYTES: usize = 24 * 1024 * 1024;
+const MAX_VIDEO_NAL_BYTES: usize = 8 * 1024 * 1024;
+const MAX_VIDEO_NALS: usize = 512;
+const MAX_VIDEO_OBUS: usize = 512;
 
 #[derive(Default)]
 struct Depacketizer {
     nals: Vec<Vec<u8>>,
     fu: Option<Vec<u8>>,
     last_ts: Option<u32>,
+    au_bytes: usize,
 }
 
 impl Depacketizer {
+    fn reset(&mut self) {
+        self.nals.clear();
+        self.fu = None;
+        self.au_bytes = 0;
+    }
+
+    /// Add one complete NAL. Returns false when the buffer limits are hit.
+    fn push_nal(&mut self, nal: Vec<u8>) -> bool {
+        if nal.is_empty() {
+            return true;
+        }
+        if nal.len() > MAX_VIDEO_NAL_BYTES
+            || self.nals.len() >= MAX_VIDEO_NALS
+            || self.au_bytes + nal.len() > MAX_VIDEO_AU_BYTES
+        {
+            self.reset();
+            return false;
+        }
+        self.au_bytes += nal.len();
+        self.nals.push(nal);
+        true
+    }
+
     fn push(&mut self, ts: u32, marker: bool, payload: &[u8]) -> Option<(Vec<u8>, bool, u64)> {
         let mut out = None;
         if let Some(last) = self.last_ts {
@@ -701,7 +801,11 @@ impl Depacketizer {
         }
         let nal_type = payload[0] & 0x1f;
         match nal_type {
-            1..=23 => self.nals.push(payload.to_vec()),
+            1..=23 => {
+                if !self.push_nal(payload.to_vec()) {
+                    return None;
+                }
+            }
             24 => {
                 // STAP-A
                 let mut i = 1;
@@ -711,7 +815,9 @@ impl Depacketizer {
                     if i + size > payload.len() {
                         break;
                     }
-                    self.nals.push(payload[i..i + size].to_vec());
+                    if !self.push_nal(payload[i..i + size].to_vec()) {
+                        return None;
+                    }
                     i += size;
                 }
             }
@@ -724,14 +830,30 @@ impl Depacketizer {
                     let end = fu & 0x40 != 0;
                     let t = fu & 0x1f;
                     if start {
+                        if payload.len() - 2 > MAX_VIDEO_NAL_BYTES {
+                            self.reset();
+                            return None;
+                        }
                         self.fu = Some(vec![(indicator & 0xe0) | t]);
                     }
+                    let overflow = match self.fu.as_ref() {
+                        Some(buf) => buf.len() + payload.len() - 2 > MAX_VIDEO_NAL_BYTES,
+                        None => false,
+                    };
+                    if overflow {
+                        self.reset();
+                        return None;
+                    }
+                    let mut completed = None;
                     if let Some(buf) = self.fu.as_mut() {
                         buf.extend_from_slice(&payload[2..]);
                         if end {
-                            if let Some(done) = self.fu.take() {
-                                self.nals.push(done);
-                            }
+                            completed = self.fu.take();
+                        }
+                    }
+                    if let Some(done) = completed {
+                        if !self.push_nal(done) {
+                            return None;
                         }
                     }
                 }
@@ -747,6 +869,7 @@ impl Depacketizer {
     fn take_au(&mut self, ts: u32) -> (Vec<u8>, bool, u64) {
         let nals = std::mem::take(&mut self.nals);
         self.fu = None;
+        self.au_bytes = 0;
         let key = video_codec::is_keyframe(&nals);
         let annexb = video_codec::annexb_from_nals(&nals);
         (annexb, key, ts as u64)
@@ -780,9 +903,25 @@ struct Av1Depacketizer {
     pending: Option<Vec<u8>>,
     last_ts: Option<u32>,
     keyframe: bool,
+    total_bytes: usize,
 }
 
 impl Av1Depacketizer {
+    fn reset(&mut self) {
+        self.obus.clear();
+        self.pending = None;
+        self.keyframe = false;
+        self.total_bytes = 0;
+    }
+
+    fn account_room(&mut self, len: usize) -> bool {
+        if self.total_bytes + len > MAX_VIDEO_AU_BYTES || self.obus.len() >= MAX_VIDEO_OBUS {
+            return false;
+        }
+        self.total_bytes += len;
+        true
+    }
+
     fn push(&mut self, ts: u32, marker: bool, payload: &[u8]) -> Option<(Vec<u8>, bool, u64)> {
         let mut out = None;
         if let Some(last) = self.last_ts {
@@ -834,12 +973,28 @@ impl Av1Depacketizer {
         }
         for (idx, el) in elems.iter().enumerate() {
             if idx == 0 && z {
+                if self.pending.is_none() {
+                    continue;
+                }
+                let existing = self.pending.as_ref().map_or(0, |p| p.len());
+                if existing + el.len() > MAX_VIDEO_NAL_BYTES || !self.account_room(el.len()) {
+                    self.reset();
+                    return None;
+                }
                 if let Some(p) = self.pending.as_mut() {
                     p.extend_from_slice(el);
                 }
             } else {
+                if el.len() > MAX_VIDEO_NAL_BYTES || !self.account_room(el.len()) {
+                    self.reset();
+                    return None;
+                }
                 if let Some(p) = self.pending.take() {
                     if !p.is_empty() {
+                        if self.obus.len() >= MAX_VIDEO_OBUS {
+                            self.reset();
+                            return None;
+                        }
                         self.obus.push(p);
                     }
                 }
@@ -849,6 +1004,10 @@ impl Av1Depacketizer {
         if !y {
             if let Some(p) = self.pending.take() {
                 if !p.is_empty() {
+                    if self.obus.len() >= MAX_VIDEO_OBUS {
+                        self.reset();
+                        return None;
+                    }
                     self.obus.push(p);
                 }
             }
@@ -868,6 +1027,7 @@ impl Av1Depacketizer {
         let obus = std::mem::take(&mut self.obus);
         let key = self.keyframe;
         self.keyframe = false;
+        self.total_bytes = 0;
         let mut out = Vec::new();
         out.extend_from_slice(&video_codec::AV1_TEMPORAL_DELIMITER);
         for el in &obus {
@@ -1194,13 +1354,25 @@ fn apply_ingress(acc: &mut TransportAccum, s: &str0m::stats::MediaIngressStats) 
     stream.firs = s.firs;
 }
 
+enum DecodeMsg {
+    Frame {
+        key: String,
+        codec: VideoCodec,
+        data: Vec<u8>,
+        pts: u64,
+    },
+    Close {
+        key: String,
+    },
+}
+
 fn media_thread(
     mut producer: Peer,
     mut consumer: Peer,
     media_rx: std_mpsc::Receiver<MediaMsg>,
-    ev_tx: UnboundedSender<EngineEvent>,
+    ev_tx: mpsc::Sender<EngineEvent>,
     ssrc_audio: u32,
-    decode_tx: std_mpsc::Sender<(String, VideoCodec, Vec<u8>, u64)>,
+    decode_tx: std_mpsc::SyncSender<DecodeMsg>,
     output_device: Option<String>,
     initial_sound_muted: bool,
 ) {
@@ -1210,7 +1382,7 @@ fn media_thread(
             Some(p)
         }
         Err(e) => {
-            let _ = ev_tx.send(EngineEvent::Error(format!("højttaler: {e}")));
+            let _ = ev_tx.try_send(EngineEvent::Error(format!("højttaler: {e}")));
             None
         }
     };
@@ -1229,9 +1401,29 @@ fn media_thread(
     let mut stop = false;
 
     while !stop {
+        if let Some(p) = &player {
+            if let Some(err) = p.take_error() {
+                let _ = ev_tx.try_send(EngineEvent::Error(format!("højttaler: {err}")));
+            }
+        }
+        let mut first = match media_rx.recv_timeout(Duration::from_millis(8)) {
+            Ok(msg) => Some(msg),
+            Err(std_mpsc::RecvTimeoutError::Timeout) => None,
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         loop {
-            match media_rx.try_recv() {
-                Ok(msg) => match msg {
+            let msg = match first.take() {
+                Some(msg) => msg,
+                None => match media_rx.try_recv() {
+                    Ok(msg) => msg,
+                    Err(std_mpsc::TryRecvError::Empty) => break,
+                    Err(std_mpsc::TryRecvError::Disconnected) => {
+                        stop = true;
+                        break;
+                    }
+                },
+            };
+            match msg {
                     MediaMsg::AudioTx { ssrc, payload } => {
                         let now = Instant::now();
                         let (mut seq, ts) = audio_tx_state
@@ -1318,8 +1510,9 @@ fn media_thread(
                         }
                         need_key.remove(&key);
                         depackets.remove(&key);
+                        let _ = decode_tx.try_send(DecodeMsg::Close { key: key.clone() });
                         if key.starts_with("screen:") || key.starts_with("video:") {
-                            let _ = ev_tx.send(EngineEvent::VideoClosed { key });
+                            let _ = ev_tx.try_send(EngineEvent::VideoClosed { key });
                         }
                     }
                     MediaMsg::SetScreen(_active) => {}
@@ -1328,16 +1521,15 @@ fn media_thread(
                             p.set_muted(muted);
                         }
                     }
+                    MediaMsg::SetStreamVolume { stream, volume } => {
+                        if let Some(p) = &player {
+                            p.set_stream_volume(&stream, volume);
+                        }
+                    }
                     MediaMsg::Stop => {
                         stop = true;
                         break;
                     }
-                },
-                Err(std_mpsc::TryRecvError::Empty) => break,
-                Err(std_mpsc::TryRecvError::Disconnected) => {
-                    stop = true;
-                    break;
-                }
             }
         }
         if stop {
@@ -1347,7 +1539,7 @@ fn media_thread(
         let now = Instant::now();
         let mut events = Vec::new();
         if let Err(e) = pump(&mut producer, now, &mut events) {
-            let _ = ev_tx.send(EngineEvent::Error(format!("producent-transport: {e}")));
+            let _ = ev_tx.try_send(EngineEvent::Error(format!("producent-transport: {e}")));
         }
         for ev in events.drain(..) {
             match ev {
@@ -1375,7 +1567,7 @@ fn media_thread(
             }
         }
         if let Err(e) = pump(&mut consumer, now, &mut events) {
-            let _ = ev_tx.send(EngineEvent::Error(format!("forbruger-transport: {e}")));
+            let _ = ev_tx.try_send(EngineEvent::Error(format!("forbruger-transport: {e}")));
         }
         for ev in events.drain(..) {
             match ev {
@@ -1401,10 +1593,21 @@ fn media_thread(
                                 if let Some((data, keyframe, pts)) =
                                     dep.push(pkt.header.timestamp, pkt.header.marker, &pkt.payload)
                                 {
-                                    if keyframe {
-                                        need_key.remove(&key);
+                                    let msg = DecodeMsg::Frame {
+                                        key: key.clone(),
+                                        codec,
+                                        data,
+                                        pts,
+                                    };
+                                    if decode_tx.try_send(msg).is_ok() {
+                                        if keyframe {
+                                            need_key.remove(&key);
+                                        }
+                                    } else {
+                                        // A dropped frame leaves the decoder out of
+                                        // sync: ask for a fresh keyframe soon.
+                                        need_key.entry(key.clone()).or_insert_with(Instant::now);
                                     }
-                                    let _ = decode_tx.send((key.clone(), codec, data, pts));
                                 }
                             }
                         }
@@ -1446,7 +1649,7 @@ fn media_thread(
                 producer: producer_acc.snapshot(),
                 consumer: consumer_acc.snapshot(),
             };
-            let _ = ev_tx.send(EngineEvent::Stats(snapshot));
+            let _ = ev_tx.try_send(EngineEvent::Stats(snapshot));
         }
 
         // Repeat keyframe requests until a keyframe arrives.
@@ -1461,27 +1664,38 @@ fn media_thread(
                 *last = Instant::now();
             }
         }
-
-        thread::sleep(Duration::from_millis(8));
     }
 }
 
 fn decode_thread(
-    rx: std_mpsc::Receiver<(String, VideoCodec, Vec<u8>, u64)>,
-    ev_tx: UnboundedSender<EngineEvent>,
+    rx: std_mpsc::Receiver<DecodeMsg>,
+    ev_tx: mpsc::Sender<EngineEvent>,
     hardware_acceleration: bool,
     gpu_name: &str,
+    shared_frames: Option<SharedFrames>,
 ) {
     // One decoder per remote stream (e.g. screen and camera from the same
     // user must not share decoder state).
     let mut decoders: HashMap<String, Option<H264Decoder>> = HashMap::new();
     let mut err_reported = false;
-    while let Ok((key, codec, data, pts)) = rx.recv() {
+    while let Ok(msg) = rx.recv() {
+        let (key, codec, data, pts) = match msg {
+            DecodeMsg::Close { key } => {
+                decoders.remove(&key);
+                continue;
+            }
+            DecodeMsg::Frame {
+                key,
+                codec,
+                data,
+                pts,
+            } => (key, codec, data, pts),
+        };
         let entry = decoders.entry(key.clone()).or_insert_with(|| {
             match H264Decoder::new_with_codec(codec, hardware_acceleration, Some(gpu_name)) {
                 Ok(d) => Some(d),
                 Err(e) => {
-                    let _ = ev_tx.send(EngineEvent::Error(format!(
+                    let _ = ev_tx.try_send(EngineEvent::Error(format!(
                         "video-afkoder ({}): {e}",
                         codec.label()
                     )));
@@ -1491,21 +1705,26 @@ fn decode_thread(
         });
         if let Some(dec) = entry.as_mut() {
             match dec.decode(&data, pts) {
-                Ok(frames) => {
+                Ok(decoded) => {
                     err_reported = false;
-                    for f in frames {
-                        let _ = ev_tx.send(EngineEvent::VideoFrame {
-                            key: key.clone(),
-                            width: f.width,
-                            height: f.height,
-                            rgba: Arc::new(f.rgba),
-                        });
+                    for f in decoded {
+                        let rgba = Arc::new(f.rgba);
+                        if let Some(shared) = shared_frames.as_ref() {
+                            store_frame(shared, key.clone(), f.width, f.height, rgba);
+                        } else {
+                            let _ = ev_tx.try_send(EngineEvent::VideoFrame {
+                                key: key.clone(),
+                                width: f.width,
+                                height: f.height,
+                                rgba,
+                            });
+                        }
                     }
                 }
                 Err(e) => {
                     if !err_reported {
                         err_reported = true;
-                        let _ = ev_tx.send(EngineEvent::Error(format!(
+                        let _ = ev_tx.try_send(EngineEvent::Error(format!(
                             "video-afkodning ({}): {e}",
                             codec.label()
                         )));
@@ -1520,20 +1739,21 @@ fn capture_thread(
     stop: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     media_tx: std_mpsc::Sender<MediaMsg>,
-    ev_tx: UnboundedSender<EngineEvent>,
+    ev_tx: mpsc::Sender<EngineEvent>,
     ssrc: u32,
     quality: ScreenQuality,
     target: video_codec::CaptureTarget,
     codec: VideoCodec,
     hardware_acceleration: bool,
     gpu_name: &str,
+    shared_frames: Option<SharedFrames>,
 ) {
     let (max_w, max_h) = quality.max_size();
     let fps = quality.fps();
     let mut grabber = match video_codec::CaptureGrabber::new_for_target(target) {
         Ok(g) => g,
         Err(e) => {
-            let _ = ev_tx.send(EngineEvent::Error(format!("skærmoptagelse: {e}")));
+            let _ = ev_tx.try_send(EngineEvent::Error(format!("skærmoptagelse: {e}")));
             failed.store(true, Ordering::Relaxed);
             return;
         }
@@ -1543,6 +1763,8 @@ fn capture_thread(
     let mut frame_index: u32 = 0;
     let mut err_reported = false;
     let keyframe_every = (fps * 2).max(1);
+    let keyframe_interval = Duration::from_secs(2);
+    let mut last_key: Option<Instant> = None;
     let preview_interval = Duration::from_millis(66);
     let mut last_preview = Instant::now()
         .checked_sub(preview_interval)
@@ -1553,8 +1775,10 @@ fn capture_thread(
         }
         let started = Instant::now();
         let want_preview = last_preview.elapsed() >= preview_interval;
+        let mut new_frame = false;
         match grabber.capture_video(max_w, max_h, want_preview) {
             Ok(Some(cap)) => {
+                new_frame = true;
                 if let Some((_, lw, lh)) = &last_nv12 {
                     if (*lw, *lh) != (cap.width, cap.height) {
                         encoder = None;
@@ -1562,12 +1786,16 @@ fn capture_thread(
                 }
                 if let Some((prev, pw, ph)) = cap.preview {
                     last_preview = Instant::now();
-                    let _ = ev_tx.send(EngineEvent::VideoFrame {
-                        key: "own-screen".to_string(),
-                        width: pw,
-                        height: ph,
-                        rgba: prev,
-                    });
+                    if let Some(shared) = shared_frames.as_ref() {
+                        store_frame(shared, "own-screen".to_string(), pw, ph, prev);
+                    } else {
+                        let _ = ev_tx.try_send(EngineEvent::VideoFrame {
+                            key: "own-screen".to_string(),
+                            width: pw,
+                            height: ph,
+                            rgba: prev,
+                        });
+                    }
                 }
                 if encoder.is_none() {
                     match H264Encoder::new_with_codec(
@@ -1582,7 +1810,7 @@ fn capture_thread(
                         Ok(e) => encoder = Some(e),
                         Err(e) => {
                             let _ = ev_tx
-                                .send(EngineEvent::Error(format!("video-koder: {e}")));
+                                .try_send(EngineEvent::Error(format!("video-koder: {e}")));
                             failed.store(true, Ordering::Relaxed);
                             return;
                         }
@@ -1590,49 +1818,53 @@ fn capture_thread(
                 }
                 last_nv12 = Some((cap.nv12, cap.width, cap.height));
             }
-            Ok(None) => {
-                if last_nv12.is_none() {
-                    thread::sleep(Duration::from_millis(5));
-                    continue;
-                }
-            }
+            Ok(None) => {}
             Err(e) => {
                 if !err_reported {
                     err_reported = true;
-                    let _ = ev_tx.send(EngineEvent::Error(format!("skærmoptagelse: {e}")));
+                    let _ = ev_tx.try_send(EngineEvent::Error(format!("skærmoptagelse: {e}")));
                 }
                 thread::sleep(Duration::from_millis(200));
                 continue;
             }
         }
-        let Some((nv12, _w, _h)) = last_nv12.as_ref() else {
-            continue;
-        };
-        let Some(enc) = encoder.as_mut() else {
-            continue;
-        };
-        let force_keyframe = frame_index % keyframe_every == 0;
-        match enc.encode_nv12(nv12, force_keyframe) {
-            Ok(aus) => {
-                err_reported = false;
-                for au in aus {
-                    let _ = media_tx.send(MediaMsg::VideoTx {
-                        ssrc,
-                        data: au.data,
-                        fps,
-                        codec,
-                        keyframe: au.keyframe,
-                    });
-                }
-            }
-            Err(e) => {
-                if !err_reported {
-                    err_reported = true;
-                    let _ = ev_tx.send(EngineEvent::Error(format!("video-kodning: {e}")));
+        // Only encode when the screen changed. A static screen still gets a
+        // periodic keyframe so new viewers can start watching.
+        let key_due = last_key.map_or(true, |t| t.elapsed() >= keyframe_interval);
+        if new_frame || key_due {
+            if let Some((nv12, _w, _h)) = last_nv12.as_ref() {
+                if let Some(enc) = encoder.as_mut() {
+                    let force_keyframe =
+                        (new_frame && frame_index % keyframe_every == 0) || key_due;
+                    match enc.encode_nv12(nv12, force_keyframe) {
+                        Ok(aus) => {
+                            err_reported = false;
+                            if aus.iter().any(|au| au.keyframe) {
+                                last_key = Some(Instant::now());
+                            }
+                            for au in aus {
+                                let _ = media_tx.send(MediaMsg::VideoTx {
+                                    ssrc,
+                                    data: au.data,
+                                    fps,
+                                    codec,
+                                    keyframe: au.keyframe,
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            if !err_reported {
+                                err_reported = true;
+                                let _ = ev_tx.try_send(EngineEvent::Error(format!(
+                                    "video-kodning: {e}"
+                                )));
+                            }
+                        }
+                    }
+                    frame_index = frame_index.wrapping_add(1);
                 }
             }
         }
-        frame_index = frame_index.wrapping_add(1);
         // Microseconds so 60 fps is 16666 µs, not 16 ms (which would send at
         // 62.5 fps and drift away from the 60 fps RTP timestamps).
         let target = Duration::from_micros(1_000_000 / fps.max(1) as u64);
@@ -1647,7 +1879,7 @@ fn camera_thread(
     stop: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     media_tx: std_mpsc::Sender<MediaMsg>,
-    ev_tx: UnboundedSender<EngineEvent>,
+    ev_tx: mpsc::Sender<EngineEvent>,
     ssrc: u32,
     device_index: usize,
     width: u32,
@@ -1655,11 +1887,12 @@ fn camera_thread(
     fps: u32,
     hardware_acceleration: bool,
     gpu_name: &str,
+    shared_frames: Option<SharedFrames>,
 ) {
     let mut camera = match video_codec::CameraCapture::new_with_index(device_index, width, height, fps) {
         Ok(c) => c,
         Err(e) => {
-            let _ = ev_tx.send(EngineEvent::Error(format!("kamera: {e}")));
+            let _ = ev_tx.try_send(EngineEvent::Error(format!("kamera: {e}")));
             failed.store(true, Ordering::Relaxed);
             return;
         }
@@ -1675,7 +1908,7 @@ fn camera_thread(
     ) {
         Ok(e) => e,
         Err(e) => {
-            let _ = ev_tx.send(EngineEvent::Error(format!("video-koder: {e}")));
+            let _ = ev_tx.try_send(EngineEvent::Error(format!("video-koder: {e}")));
             failed.store(true, Ordering::Relaxed);
             return;
         }
@@ -1688,12 +1921,16 @@ fn camera_thread(
             Ok(Some((rgba, rw, rh))) => {
                 err_reported = false;
                 let rgba = Arc::new(rgba);
-                let _ = ev_tx.send(EngineEvent::VideoFrame {
-                    key: "own-camera".to_string(),
-                    width: rw,
-                    height: rh,
-                    rgba: rgba.clone(),
-                });
+                if let Some(shared) = shared_frames.as_ref() {
+                    store_frame(shared, "own-camera".to_string(), rw, rh, rgba.clone());
+                } else {
+                    let _ = ev_tx.try_send(EngineEvent::VideoFrame {
+                        key: "own-camera".to_string(),
+                        width: rw,
+                        height: rh,
+                        rgba: rgba.clone(),
+                    });
+                }
                 let force_keyframe = frame_index % (CAMERA_FPS * 2) == 0;
                 match encoder.encode(&rgba, rw, rh, force_keyframe) {
                     Ok(aus) => {
@@ -1710,7 +1947,7 @@ fn camera_thread(
                     Err(e) => {
                         if !err_reported {
                             err_reported = true;
-                            let _ = ev_tx.send(EngineEvent::Error(format!(
+                            let _ = ev_tx.try_send(EngineEvent::Error(format!(
                                 "kamera-kodning: {e}"
                             )));
                         }
@@ -1724,7 +1961,7 @@ fn camera_thread(
             }
             Err(e) => {
                 if !err_reported {
-                    let _ = ev_tx.send(EngineEvent::Error(format!("kamera: {e}")));
+                    let _ = ev_tx.try_send(EngineEvent::Error(format!("kamera: {e}")));
                 }
                 failed.store(true, Ordering::Relaxed);
                 return;
@@ -1894,10 +2131,11 @@ async fn run(
     gpu_name: String,
     cancel: &AtomicBool,
     cmd_rx: &mut UnboundedReceiver<EngineCommand>,
-    ev_tx: UnboundedSender<EngineEvent>,
+    ev_tx: mpsc::Sender<EngineEvent>,
+    frames: Option<SharedFrames>,
 ) -> Result<(), String> {
     str0m::crypto::from_feature_flags().install_process_default();
-    let _ = ev_tx.send(EngineEvent::Status("Forbinder stemme...".to_string()));
+    let _ = ev_tx.try_send(EngineEvent::Status("Forbinder stemme...".to_string()));
 
     if cancel.load(Ordering::SeqCst) {
         return Ok(());
@@ -1978,7 +2216,7 @@ async fn run(
     if cancel.load(Ordering::SeqCst) {
         return Ok(());
     }
-    let _ = ev_tx.send(EngineEvent::Status("Stemme forbundet".to_string()));
+    let _ = ev_tx.try_send(EngineEvent::Status("Stemme forbundet".to_string()));
 
     // Always publish the microphone stream.
     match trpc
@@ -1994,18 +2232,19 @@ async fn run(
     {
         Ok(_) => {}
         Err(e) => {
-            let _ = ev_tx.send(EngineEvent::Error(format!(
+            let _ = ev_tx.try_send(EngineEvent::Error(format!(
                 "kunne ikke sende mikrofon: {e}"
             )));
         }
     }
 
     let (media_tx, media_rx) = std_mpsc::channel::<MediaMsg>();
-    let (decode_tx, decode_rx) = std_mpsc::channel::<(String, VideoCodec, Vec<u8>, u64)>();
+    let (decode_tx, decode_rx) = std_mpsc::sync_channel::<DecodeMsg>(16);
     let decode_handle = thread::spawn({
         let ev = ev_tx.clone();
         let gpu = gpu_name.clone();
-        move || decode_thread(decode_rx, ev, hardware_acceleration, &gpu)
+        let shared = frames.clone();
+        move || decode_thread(decode_rx, ev, hardware_acceleration, &gpu, shared)
     });
     let media_handle = thread::spawn({
         let ev = ev_tx.clone();
@@ -2032,7 +2271,7 @@ async fn run(
         match audio_engine::start_mic(mic_tx, mic_device, mic_filters, initial_mic_muted) {
         Ok(h) => Some(h),
         Err(e) => {
-            let _ = ev_tx.send(EngineEvent::Error(format!("mikrofon: {e}")));
+            let _ = ev_tx.try_send(EngineEvent::Error(format!("mikrofon: {e}")));
             None
         }
     };
@@ -2089,6 +2328,7 @@ async fn run(
                                 let tx = media_tx.clone();
                                 let ev = ev_tx.clone();
                                 let gpu = gpu_name.clone();
+                                let shared = frames.clone();
                                 thread::spawn(move || {
                                     capture_thread(
                                         stop,
@@ -2101,6 +2341,7 @@ async fn run(
                                         codec,
                                         hardware_acceleration,
                                         &gpu,
+                                        shared,
                                     )
                                 });
                                 sharing_screen = true;
@@ -2150,28 +2391,28 @@ async fn run(
                                                         Some(json!({ "kind": "screen_audio" })),
                                                     )
                                                     .await;
-                                                let _ = ev_tx.send(EngineEvent::Error(format!(
+                                                let _ = ev_tx.try_send(EngineEvent::Error(format!(
                                                     "skærmlyd: {e}"
                                                 )));
                                             }
                                         }
                                     }
                                     Err(e) => {
-                                        let _ = ev_tx.send(EngineEvent::Error(format!(
+                                        let _ = ev_tx.try_send(EngineEvent::Error(format!(
                                             "kunne ikke dele skærmlyd: {e}"
                                         )));
                                     }
                                 }
                                 }
                                 let _ = media_tx.send(MediaMsg::SetScreen(true));
-                                let _ = ev_tx.send(EngineEvent::State {
+                                let _ = ev_tx.try_send(EngineEvent::State {
                                     sharing_screen: true,
                                     webcam,
                                 });
-                                let _ = ev_tx.send(EngineEvent::Status("Deler skærm".to_string()));
+                                let _ = ev_tx.try_send(EngineEvent::Status("Deler skærm".to_string()));
                             }
                             Err(e) => {
-                                let _ = ev_tx.send(EngineEvent::Error(format!(
+                                let _ = ev_tx.try_send(EngineEvent::Error(format!(
                                     "kunne ikke starte skærmdeling: {e}"
                                 )));
                             }
@@ -2195,14 +2436,14 @@ async fn run(
                             .mutate("voice.closeProducer", Some(json!({ "kind": "screen_audio" })))
                             .await;
                         sharing_screen = false;
-                        let _ = ev_tx.send(EngineEvent::VideoClosed {
+                        let _ = ev_tx.try_send(EngineEvent::VideoClosed {
                             key: "own-screen".to_string(),
                         });
-                        let _ = ev_tx.send(EngineEvent::State {
+                        let _ = ev_tx.try_send(EngineEvent::State {
                             sharing_screen: false,
                             webcam,
                         });
-                        let _ = ev_tx.send(EngineEvent::Status("Stemme forbundet".to_string()));
+                        let _ = ev_tx.try_send(EngineEvent::Status("Stemme forbundet".to_string()));
                     }
                     EngineCommand::StartCamera {
                         device_index,
@@ -2231,6 +2472,7 @@ async fn run(
                                 let tx = media_tx.clone();
                                 let ev = ev_tx.clone();
                                 let gpu = gpu_name.clone();
+                                let shared = frames.clone();
                                 thread::spawn(move || {
                                     camera_thread(
                                         stop,
@@ -2244,17 +2486,18 @@ async fn run(
                                         fps,
                                         hardware_acceleration,
                                         &gpu,
+                                        shared,
                                     )
                                 });
                                 webcam = true;
-                                let _ = ev_tx.send(EngineEvent::State {
+                                let _ = ev_tx.try_send(EngineEvent::State {
                                     sharing_screen,
                                     webcam: true,
                                 });
-                                let _ = ev_tx.send(EngineEvent::Status("Kamera tændt".to_string()));
+                                let _ = ev_tx.try_send(EngineEvent::Status("Kamera tændt".to_string()));
                             }
                             Err(e) => {
-                                let _ = ev_tx.send(EngineEvent::Error(format!(
+                                let _ = ev_tx.try_send(EngineEvent::Error(format!(
                                     "kunne ikke starte kamera: {e}"
                                 )));
                             }
@@ -2271,14 +2514,14 @@ async fn run(
                             .mutate("voice.closeProducer", Some(json!({ "kind": "video" })))
                             .await;
                         webcam = false;
-                        let _ = ev_tx.send(EngineEvent::VideoClosed {
+                        let _ = ev_tx.try_send(EngineEvent::VideoClosed {
                             key: "own-camera".to_string(),
                         });
-                        let _ = ev_tx.send(EngineEvent::State {
+                        let _ = ev_tx.try_send(EngineEvent::State {
                             sharing_screen,
                             webcam: false,
                         });
-                        let _ = ev_tx.send(EngineEvent::Status("Stemme forbundet".to_string()));
+                        let _ = ev_tx.try_send(EngineEvent::Status("Stemme forbundet".to_string()));
                     }
                     EngineCommand::SetMicMuted(muted) => {
                         if let Some(h) = &mic_handle {
@@ -2288,10 +2531,30 @@ async fn run(
                     EngineCommand::SetSoundMuted(muted) => {
                         let _ = media_tx.send(MediaMsg::SetSoundMuted(muted));
                     }
+                    EngineCommand::SetMicFilters(filters) => {
+                        if let Some(h) = &mic_handle {
+                            h.set_filters(filters);
+                        }
+                    }
+                    EngineCommand::SetUserVolume { user_id, volume } => {
+                        let _ = media_tx.send(MediaMsg::SetStreamVolume {
+                            stream: format!("audio:{user_id}"),
+                            volume,
+                        });
+                        let _ = media_tx.send(MediaMsg::SetStreamVolume {
+                            stream: format!("screen_audio:{user_id}"),
+                            volume,
+                        });
+                    }
                     EngineCommand::Shutdown => break,
                 }
             }
             _ = tick.tick() => {
+                if let Some(h) = &mic_handle {
+                    if let Some(err) = h.take_error() {
+                        let _ = ev_tx.try_send(EngineEvent::Error(format!("mikrofon: {err}")));
+                    }
+                }
                 match trpc.query("voice.getProducers", None).await {
                     Ok(v) => {
                         let mut wanted: Vec<(String, &'static str, i64)> = Vec::new();
@@ -2344,7 +2607,7 @@ async fn run(
                                         .as_u64()
                                         .unwrap_or(0) as u32;
                                     if ssrc == 0 {
-                                        let _ = ev_tx.send(EngineEvent::Error(format!(
+                                        let _ = ev_tx.try_send(EngineEvent::Error(format!(
                                             "kunne ikke modtage {kind} fra bruger {remote_id}: mangler ssrc"
                                         )));
                                         consumed.insert(
@@ -2366,7 +2629,7 @@ async fn run(
                                             .as_str()
                                             .unwrap_or("video/H264");
                                         let Some(vcodec) = VideoCodec::from_mime(mime) else {
-                                            let _ = ev_tx.send(EngineEvent::Error(format!(
+                                            let _ = ev_tx.try_send(EngineEvent::Error(format!(
                                                 "kan ikke modtage {kind} fra bruger {remote_id}: ukendt videoformat {mime}"
                                             )));
                                             consumed.insert(
@@ -2406,7 +2669,7 @@ async fn run(
                                         },
                                     );
                                     if first {
-                                        let _ = ev_tx.send(EngineEvent::Error(format!(
+                                        let _ = ev_tx.try_send(EngineEvent::Error(format!(
                                             "kunne ikke modtage {kind} fra bruger {remote_id}: {e}"
                                         )));
                                     }
@@ -2435,10 +2698,10 @@ async fn run(
                         .mutate("voice.closeProducer", Some(json!({ "kind": "screen_audio" })))
                         .await;
                     sharing_screen = false;
-                    let _ = ev_tx.send(EngineEvent::VideoClosed {
+                    let _ = ev_tx.try_send(EngineEvent::VideoClosed {
                         key: "own-screen".to_string(),
                     });
-                    let _ = ev_tx.send(EngineEvent::State {
+                    let _ = ev_tx.try_send(EngineEvent::State {
                         sharing_screen: false,
                         webcam,
                     });
@@ -2455,10 +2718,10 @@ async fn run(
                         .mutate("voice.closeProducer", Some(json!({ "kind": "video" })))
                         .await;
                     webcam = false;
-                    let _ = ev_tx.send(EngineEvent::VideoClosed {
+                    let _ = ev_tx.try_send(EngineEvent::VideoClosed {
                         key: "own-camera".to_string(),
                     });
-                    let _ = ev_tx.send(EngineEvent::State {
+                    let _ = ev_tx.try_send(EngineEvent::State {
                         sharing_screen,
                         webcam: false,
                     });
