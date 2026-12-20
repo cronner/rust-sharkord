@@ -59,6 +59,16 @@ pub enum SessionEvent {
         channel_id: i64,
         active_since: Option<i64>,
     },
+    VoiceReaction {
+        channel_id: i64,
+        user_id: i64,
+        emoji: String,
+    },
+    PluginPush {
+        plugin_id: String,
+        data: Value,
+    },
+    PluginComponentsChanged(Vec<String>),
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -94,6 +104,14 @@ struct VoiceChannelStateValue {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct VoiceReactionPayload {
+    channel_id: i64,
+    user_id: i64,
+    emoji: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct VoiceChannelStatePayload {
     channel_id: i64,
     #[serde(default)]
@@ -125,10 +143,13 @@ pub enum SubscriptionKind {
     VoiceLeave,
     VoiceUpdateState,
     VoiceChannelStateUpdate,
+    VoiceReaction,
+    PluginPush,
+    PluginComponentsChange,
 }
 
 impl SubscriptionKind {
-    pub const ALL: [SubscriptionKind; 22] = [
+    pub const ALL: [SubscriptionKind; 25] = [
         SubscriptionKind::NewMessage,
         SubscriptionKind::UpdateMessage,
         SubscriptionKind::DeleteMessage,
@@ -151,6 +172,9 @@ impl SubscriptionKind {
         SubscriptionKind::VoiceLeave,
         SubscriptionKind::VoiceUpdateState,
         SubscriptionKind::VoiceChannelStateUpdate,
+        SubscriptionKind::VoiceReaction,
+        SubscriptionKind::PluginPush,
+        SubscriptionKind::PluginComponentsChange,
     ];
 
     pub fn path(self) -> &'static str {
@@ -177,6 +201,9 @@ impl SubscriptionKind {
             SubscriptionKind::VoiceLeave => "voice.onLeave",
             SubscriptionKind::VoiceUpdateState => "voice.onUpdateState",
             SubscriptionKind::VoiceChannelStateUpdate => "voice.onChannelStateUpdate",
+            SubscriptionKind::VoiceReaction => "voice.onReaction",
+            SubscriptionKind::PluginPush => "plugins.onPush",
+            SubscriptionKind::PluginComponentsChange => "plugins.onComponentsChange",
         }
     }
 
@@ -279,6 +306,39 @@ impl SubscriptionKind {
                         channel_id: v.channel_id,
                         active_since: v.state.active_since,
                     })
+            }
+            SubscriptionKind::VoiceReaction => {
+                serde_json::from_value::<VoiceReactionPayload>(value)
+                    .ok()
+                    .map(|v| SessionEvent::VoiceReaction {
+                        channel_id: v.channel_id,
+                        user_id: v.user_id,
+                        emoji: v.emoji,
+                    })
+            }
+            SubscriptionKind::PluginPush => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct PluginPushPayload {
+                    plugin_id: String,
+                    #[serde(default)]
+                    data: Value,
+                }
+                serde_json::from_value::<PluginPushPayload>(value)
+                    .ok()
+                    .map(|v| SessionEvent::PluginPush {
+                        plugin_id: v.plugin_id,
+                        data: v.data,
+                    })
+            }
+            SubscriptionKind::PluginComponentsChange => {
+                let list = value.as_array()?;
+                let ids: Vec<String> = list
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                Some(SessionEvent::PluginComponentsChanged(ids))
             }
         }
     }
@@ -811,6 +871,10 @@ impl ClientState {
             } => {
                 self.voice_active_since.insert(channel_id, active_since);
             }
+            // Voice reactions are transient UI overlays handled by the front.
+            SessionEvent::VoiceReaction { .. } => {}
+            // Plugin pushes and component changes are handled by the native UI.
+            SessionEvent::PluginPush { .. } | SessionEvent::PluginComponentsChanged(_) => {}
         }
     }
 

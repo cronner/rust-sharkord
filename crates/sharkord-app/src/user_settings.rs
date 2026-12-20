@@ -703,15 +703,15 @@ impl UserSettingsPanel {
         } else {
             self.prefs.playback_id.clone()
         };
-        egui::ComboBox::from_id_salt("dev_playback")
+        crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt("dev_playback")
             .selected_text(current)
             .width((ui.available_width() - 8.0).clamp(180.0, 360.0))
-            .show_ui(ui, |ui| {
+            .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
                 ui.selectable_value(&mut self.prefs.playback_id, String::new(), tr!("Standardenhed", "Default device"));
                 for name in &self.output_devices {
                     ui.selectable_value(&mut self.prefs.playback_id, name.clone(), name);
                 }
-            });
+            }) });
         ui.add_space(6.0);
 
         ui.label(egui::RichText::new(tr!("Mikrofon", "Microphone")).color(MUTED).size(12.0).strong());
@@ -721,15 +721,15 @@ impl UserSettingsPanel {
         } else {
             self.prefs.microphone_id.clone()
         };
-        egui::ComboBox::from_id_salt("dev_mic")
+        crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt("dev_mic")
             .selected_text(current)
             .width((ui.available_width() - 8.0).clamp(180.0, 360.0))
-            .show_ui(ui, |ui| {
+            .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
                 ui.selectable_value(&mut self.prefs.microphone_id, String::new(), tr!("Standardenhed", "Default device"));
                 for name in &self.input_devices {
                     ui.selectable_value(&mut self.prefs.microphone_id, name.clone(), name);
                 }
-            });
+            }) });
         ui.add_space(6.0);
 
         ui.label(egui::RichText::new(tr!("Støjfilter", "Noise filter")).color(MUTED).size(12.0).strong());
@@ -739,10 +739,10 @@ impl UserSettingsPanel {
         } else {
             tr!("Standard (fjerner baggrundsstøj)", "Standard (removes background noise)")
         };
-        egui::ComboBox::from_id_salt("dev_noise")
+        crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt("dev_noise")
             .selected_text(noise_label)
             .width((ui.available_width() - 8.0).clamp(180.0, 360.0))
-            .show_ui(ui, |ui| {
+            .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
                 ui.selectable_value(
                     &mut self.prefs.noise_suppression,
                     "none".to_string(),
@@ -753,32 +753,26 @@ impl UserSettingsPanel {
                     "standard".to_string(),
                     tr!("Standard (fjerner baggrundsstøj)", "Standard (removes background noise)"),
                 );
-            });
-        ui.label(
-            egui::RichText::new(tr!("Støjfiltret virker med det samme – også mens du er i en stemmekanal. Skift af mikrofon eller højttaler bruger du ved at forlade og genindtræde i kanalen.", "The noise filter takes effect at once, also while you are in a voice channel. To change microphone or speaker, leave and rejoin the channel."))
-                .color(MUTED)
-                .size(11.0),
-        );
+            }) });
+        paragraph(ui, tr!("Støjfiltret virker med det samme – også mens du er i en stemmekanal. Skift af mikrofon eller højttaler bruger du ved at forlade og genindtræde i kanalen.", "The noise filter takes effect at once, also while you are in a voice channel. To change microphone or speaker, leave and rejoin the channel."), MUTED, 11.0);
         ui.add_space(4.0);
-        ui.add_enabled(
+        crate::widgets::switch_row_enabled(
+            ui,
             false,
-            egui::Checkbox::new(
-                &mut self.prefs.echo_cancellation,
-                tr!("Fjern ekko fra højttalere (ikke klar endnu)", "Remove echo from speakers (not ready yet)"),
-            ),
+            tr!("Fjern ekko fra højttalere (ikke klar endnu)", "Remove echo from speakers (not ready yet)"),
+            &mut self.prefs.echo_cancellation,
         );
         hint(ui, tr!("Fjerner din egen stemme, når den kommer tilbage fra højttalerne. Virker ikke i denne klient endnu.", "Removes your own voice when it comes back from the speakers. Does not work in this client yet."));
-        ui.checkbox(
-            &mut self.prefs.auto_gain_control,
-            tr!("Juster mikrofonstyrken automatisk", "Adjust microphone level automatically"),
-        );
+        crate::widgets::switch_row(ui, tr!("Juster mikrofonstyrken automatisk", "Adjust microphone level automatically"), &mut self.prefs.auto_gain_control);
         hint(ui, tr!("Justerer mikrofonlyden automatisk, så du høres lige højt hele tiden.", "Adjusts the microphone level automatically so you are heard at the same volume all the time."));
-        ui.checkbox(&mut self.prefs.noise_gate_enabled, tr!("Dæmp mikrofonen, når du ikke taler", "Mute the microphone when you are not speaking"));
+        crate::widgets::switch_row(ui, tr!("Dæmp mikrofonen, når du ikke taler", "Mute the microphone when you are not speaking"), &mut self.prefs.noise_gate_enabled);
         hint(ui, tr!("Dæmper mikrofonen, når du ikke taler, så baggrundslyd ikke kommer med.", "Lowers the microphone when you are not speaking so background sound does not come through."));
         ui.horizontal(|ui| {
             ui.add_enabled_ui(self.prefs.noise_gate_enabled, |ui| {
                 ui.label(tr!("Lydgrænse", "Sound threshold"));
-                ui.add(egui::DragValue::new(&mut self.prefs.noise_gate_threshold_db).range(-80..=0));
+                crate::widgets::with_combo_style(ui, |ui| {
+                    ui.add(egui::DragValue::new(&mut self.prefs.noise_gate_threshold_db).range(-80..=0));
+                });
             });
         });
         hint(ui, tr!("Bestemmer hvor stille der skal være, før mikrofonen dæmpes. Lavere tal gør mikrofonen mere følsom.", "Sets how quiet it must be before the microphone is lowered. A lower number makes the microphone more sensitive."));
@@ -854,15 +848,15 @@ impl UserSettingsPanel {
         } else {
             self.prefs.webcam_id.clone()
         };
-        egui::ComboBox::from_id_salt("dev_webcam")
+        crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt("dev_webcam")
             .selected_text(current_cam)
             .width((ui.available_width() - 8.0).clamp(180.0, 360.0))
-            .show_ui(ui, |ui| {
+            .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
                 ui.selectable_value(&mut self.prefs.webcam_id, String::new(), tr!("Standardkamera", "Default camera"));
                 for name in &self.cameras {
                     ui.selectable_value(&mut self.prefs.webcam_id, name.clone(), name);
                 }
-            });
+            }) });
         if self.cameras.is_empty() {
             ui.label(
                 egui::RichText::new(tr!("Ingen kamera fundet på denne computer.", "No camera found on this computer."))
@@ -871,56 +865,48 @@ impl UserSettingsPanel {
             );
         }
         hint(ui, tr!("Opløsning er hvor skarpt billedet er. FPS er antal billeder i sekundet – højere giver mere flydende video.", "Resolution is how sharp the image is. FPS is frames per second – higher gives smoother video."));
-        ui.horizontal_wrapped(|ui| {
-            ui.label(tr!("Opløsning", "Resolution"));
-            let res_label = format!("{}x{}", self.prefs.webcam_width, self.prefs.webcam_height);
-            egui::ComboBox::from_id_salt("dev_webcam_res")
-                .selected_text(res_label)
-                .width(120.0)
-                .show_ui(ui, |ui| {
-                    for (w, h) in [(640u32, 480u32), (1280, 720), (1920, 1080)] {
-                        ui.selectable_value(
-                            &mut self.prefs.webcam_width,
-                            w,
-                            format!("{w}x{h}"),
-                        );
-                        if self.prefs.webcam_width == w {
-                            self.prefs.webcam_height = h;
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.label(tr!("Opløsning", "Resolution"));
+                let res_label = format!("{}x{}", self.prefs.webcam_width, self.prefs.webcam_height);
+                crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt("dev_webcam_res")
+                    .selected_text(res_label)
+                    .width(120.0)
+                    .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
+                        for (w, h) in [(640u32, 480u32), (1280, 720), (1920, 1080)] {
+                            ui.selectable_value(
+                                &mut self.prefs.webcam_width,
+                                w,
+                                format!("{w}x{h}"),
+                            );
+                            if self.prefs.webcam_width == w {
+                                self.prefs.webcam_height = h;
+                            }
                         }
-                    }
-                });
-            ui.label(tr!("Billeder pr. sekund", "Frames per second"));
-            egui::ComboBox::from_id_salt("dev_webcam_fps")
-                .selected_text(self.prefs.webcam_fps.to_string())
-                .width(70.0)
-                .show_ui(ui, |ui| {
-                    for fps in [15u32, 24, 30, 60] {
-                        ui.selectable_value(&mut self.prefs.webcam_fps, fps, fps.to_string());
-                    }
-                });
+                    }) });
+            });
+            ui.vertical(|ui| {
+                ui.label(tr!("Billeder pr. sekund", "Frames per second"));
+                crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt("dev_webcam_fps")
+                    .selected_text(self.prefs.webcam_fps.to_string())
+                    .width(70.0)
+                    .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
+                        for fps in [15u32, 24, 30, 60] {
+                            ui.selectable_value(&mut self.prefs.webcam_fps, fps, fps.to_string());
+                        }
+                    }) });
+            });
         });
-        ui.checkbox(&mut self.prefs.mirror_own_video, tr!("Spejlvend dit eget video-billede", "Mirror your own video image"));
+        crate::widgets::switch_row(ui, tr!("Spejlvend dit eget video-billede", "Mirror your own video image"), &mut self.prefs.mirror_own_video);
         hint(ui, tr!("Vender dit eget kamerabillede i forhåndsvisningen i indstillingerne. Andre ser dig normalt.", "Flips your own camera image in the preview in settings. Others see you normally."));
         ui.add_enabled_ui(true, |ui| {
-            ui.checkbox(
-                &mut self.prefs.simulcast_enabled,
-                tr!("Send flere videokvaliteter", "Send multiple video qualities"),
-            );
+            crate::widgets::switch_row(ui, tr!("Send flere videokvaliteter", "Send multiple video qualities"), &mut self.prefs.simulcast_enabled);
         });
         hint(ui, tr!("Sender videoen i flere kvaliteter, så personer med dårligt internet kan se en lavere kvalitet. Virker kun, hvis serveren tillader det. Gemmes kun endnu.", "Sends the video in several qualities so people with a slow connection can watch a lower quality. Only works if the server allows it. Saved only for now."));
         ui.add_space(6.0);
         ui.label(egui::RichText::new(tr!("Hardwareacceleration", "Hardware acceleration")).color(MUTED).size(12.0).strong());
-        ui.checkbox(
-            &mut self.prefs.hardware_acceleration,
-            tr!("Brug computerens grafik til video (hardwareacceleration)", "Use the computer's graphics for video (hardware acceleration)"),
-        );
-        ui.label(
-            egui::RichText::new(
-                tr!("Bruger computerens grafikchip til at afspille og behandle video, så det går hurtigere og bruger mindre strøm. Slå fra, hvis video giver problemer. Ændringen virker næste gang, du starter video, deler skærm eller åbner en video.", "Uses the computer's graphics chip to play and process video, so it is faster and uses less power. Turn off if video causes problems. The change takes effect the next time you start video, share your screen or open a video."),
-            )
-            .color(MUTED)
-            .size(11.0),
-        );
+        crate::widgets::switch_row(ui, tr!("Brug computerens grafik til video (hardwareacceleration)", "Use the computer's graphics for video (hardware acceleration)"), &mut self.prefs.hardware_acceleration);
+        paragraph(ui, tr!("Bruger computerens grafikchip til at afspille og behandle video, så det går hurtigere og bruger mindre strøm. Slå fra, hvis video giver problemer. Ændringen virker næste gang, du starter video, deler skærm eller åbner en video.", "Uses the computer's graphics chip to play and process video, so it is faster and uses less power. Turn off if video causes problems. The change takes effect the next time you start video, share your screen or open a video."), MUTED, 11.0);
         ui.add_enabled_ui(self.prefs.hardware_acceleration, |ui| {
             ui.add_space(4.0);
             ui.label(egui::RichText::new(tr!("Grafikchip til video", "Graphics chip for video")).color(TEXT).size(12.0).strong());
@@ -935,10 +921,10 @@ impl UserSettingsPanel {
             } else {
                 tr_fmt!("{} (ikke fundet)", "{} (not found)", self.prefs.gpu_name)
             };
-            egui::ComboBox::from_id_salt("video_gpu")
+            crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt("video_gpu")
                 .selected_text(selected_label)
                 .width((ui.available_width() - 8.0).clamp(180.0, 360.0))
-                .show_ui(ui, |ui| {
+                .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
                     ui.selectable_value(
                         &mut self.prefs.gpu_name,
                         String::new(),
@@ -947,7 +933,7 @@ impl UserSettingsPanel {
                     for g in &self.gpus {
                         ui.selectable_value(&mut self.prefs.gpu_name, g.name.clone(), gpu::label(g));
                     }
-                });
+                }) });
             hint(ui, tr!("Vælg hvilken grafikchip der skal bruge hardwareacceleration til kamera, skærmdeling og videoafspilning. Skærmdeling bruger altid grafikchippen til den skærm, du deler. Hvis grafikchippen ikke kan, bruger programmet software.", "Choose which graphics chip uses hardware acceleration for camera, screen sharing and video playback. Screen sharing always uses the graphics chip for the screen you share. If the chip cannot, the program uses software."));
             if self.gpus.is_empty() {
                 ui.label(
@@ -961,13 +947,7 @@ impl UserSettingsPanel {
                     .iter()
                     .any(|g| g.name.eq_ignore_ascii_case(self.prefs.gpu_name.trim()))
             {
-                ui.colored_label(
-                    WARN,
-                    egui::RichText::new(
-                        tr!("Den valgte grafikchip blev ikke fundet. Windows' standard bliver brugt.", "The selected graphics chip was not found. Windows' default is used."),
-                    )
-                    .size(11.0),
-                );
+                paragraph(ui, tr!("Den valgte grafikchip blev ikke fundet. Windows' standard bliver brugt.", "The selected graphics chip was not found. Windows' default is used."), WARN, 11.0);
             }
         });
         hint(ui, tr!("Forhåndsvisning viser, hvordan dit kamera ser ud med de valgte indstillinger.", "Preview shows how your camera looks with the selected settings."));
@@ -1070,126 +1050,131 @@ impl UserSettingsPanel {
         hint(ui, tr!("Indstillinger for når du deler din skærm eller et program i en stemmekanal.", "Settings for when you share your screen or an application in a voice channel."));
         hint(ui, tr!("Opløsning er hvor skarpt billedet er. Billeder pr. sekund er hvor flydende videoen vises.", "Resolution is how sharp the image is. Frames per second is how smoothly the video plays."));
         hint(ui, tr!("Vælg hvor skarpt og flydende skærmbilledet skal være. Lavere kvalitet kræver mindre internet.", "Choose how sharp and smooth the screen image should be. Lower quality needs less internet."));
-        ui.horizontal_wrapped(|ui| {
-            ui.label(tr!("Opløsning", "Resolution"));
-            let res_label = format!("{}x{}", self.prefs.screen_width, self.prefs.screen_height);
-            egui::ComboBox::from_id_salt("dev_screen_res")
-                .selected_text(res_label)
-                .width(120.0)
-                .show_ui(ui, |ui| {
-                    for (w, h) in [(1280u32, 720u32), (1920, 1080), (2560, 1440)] {
-                        let selected = self.prefs.screen_width == w && self.prefs.screen_height == h;
-                        if ui
-                            .selectable_label(selected, format!("{w}x{h}"))
-                            .clicked()
-                        {
-                            self.prefs.screen_width = w;
-                            self.prefs.screen_height = h;
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.label(tr!("Opløsning", "Resolution"));
+                let res_label = format!("{}x{}", self.prefs.screen_width, self.prefs.screen_height);
+                crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt("dev_screen_res")
+                    .selected_text(res_label)
+                    .width(120.0)
+                    .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
+                        for (w, h) in [(1280u32, 720u32), (1920, 1080), (2560, 1440)] {
+                            let selected = self.prefs.screen_width == w && self.prefs.screen_height == h;
+                            if ui
+                                .selectable_label(selected, format!("{w}x{h}"))
+                                .clicked()
+                            {
+                                self.prefs.screen_width = w;
+                                self.prefs.screen_height = h;
+                            }
                         }
-                    }
-                });
-            ui.label(tr!("Billeder pr. sekund", "Frames per second"));
-            egui::ComboBox::from_id_salt("dev_screen_fps")
-                .selected_text(self.prefs.screen_fps.to_string())
-                .width(70.0)
-                .show_ui(ui, |ui| {
-                    for fps in [15u32, 30, 60] {
-                        let selected = self.prefs.screen_fps == fps;
-                        if ui
-                            .selectable_label(selected, fps.to_string())
-                            .clicked()
-                        {
-                            self.prefs.screen_fps = fps;
+                    }) });
+            });
+            ui.vertical(|ui| {
+                ui.label(tr!("Billeder pr. sekund", "Frames per second"));
+                crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt("dev_screen_fps")
+                    .selected_text(self.prefs.screen_fps.to_string())
+                    .width(70.0)
+                    .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
+                        for fps in [15u32, 30, 60] {
+                            let selected = self.prefs.screen_fps == fps;
+                            if ui
+                                .selectable_label(selected, fps.to_string())
+                                .clicked()
+                            {
+                                self.prefs.screen_fps = fps;
+                            }
                         }
-                    }
-                });
+                    }) });
+            });
         });
         hint(ui, tr!("Hvor meget internet skærmbilledet må bruge. Højere tal giver skarpere billede, men bruger mere internet.", "How much internet the screen image may use. A higher number gives a sharper image but uses more internet."));
-        ui.horizontal_wrapped(|ui| {
-            ui.label(tr!("Maks. internetbrug", "Max. internet use"));
-            ui.add(
-                egui::DragValue::new(&mut self.prefs.screen_bitrate_kbps)
-                    .range(500..=20_000)
-                    .suffix(" kbit/s"),
-            );
-            ui.label(tr!("Billedformat", "Image format"));
-            egui::ComboBox::from_id_salt("dev_screen_codec")
-                .selected_text(self.prefs.screen_codec.to_uppercase())
-                .width(90.0)
-                .show_ui(ui, |ui| {
-                    for codec in ["h264", "av1"] {
-                        ui.selectable_value(
-                            &mut self.prefs.screen_codec,
-                            codec.to_string(),
-                            codec.to_uppercase(),
-                        );
-                    }
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.label(tr!("Maks. internetbrug", "Max. internet use"));
+                crate::widgets::with_combo_style(ui, |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut self.prefs.screen_bitrate_kbps)
+                            .range(500..=20_000)
+                            .suffix(" kbit/s"),
+                    );
                 });
+            });
+            ui.vertical(|ui| {
+                ui.label(tr!("Billedformat", "Image format"));
+                crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt("dev_screen_codec")
+                    .selected_text(self.prefs.screen_codec.to_uppercase())
+                    .width(90.0)
+                    .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
+                        for codec in ["h264", "av1"] {
+                            ui.selectable_value(
+                                &mut self.prefs.screen_codec,
+                                codec.to_string(),
+                                codec.to_uppercase(),
+                            );
+                        }
+                    }) });
+            });
         });
         hint(ui, tr!("Billedformat bestemmer, hvordan billedet pakkes. H.264 virker overalt. AV1 kræver AV1-kodning på din computer og at modtageren kan afspille AV1; det kan være hurtigere og skarpere ved samme internetbrug.", "Image format decides how the image is packed. H.264 works everywhere. AV1 needs AV1 encoding on your computer and that the receiver can play AV1; it can be faster and sharper at the same internet use."));
         hint(ui, tr!("H.265 understøttes ikke af serveren, så det kan ikke vælges.", "H.265 is not supported by the server, so it cannot be chosen."));
         hint(ui, tr!("Markør bestemmer, om din musepil er med i det delte billede. Optimer til vælger, om billedet skal være skarpest til tekst eller mest flydende til spil. Begge dele gemmes kun endnu – de ændrer ikke skærmdelingen.", "Cursor decides if your mouse pointer is included in the shared image. Optimise for chooses whether the image is sharpest for text or smoothest for games. Both are saved only for now – they do not change screen sharing."));
-        ui.horizontal_wrapped(|ui| {
-            ui.label(tr!("Markør", "Cursor"));
-            let cursor_label = match self.prefs.screen_cursor.as_str() {
-                "motion" => tr!("Kun ved bevægelse", "Only when moving"),
-                "never" => tr!("Skjult", "Hidden"),
-                _ => tr!("Altid synlig", "Always visible"),
-            };
-            egui::ComboBox::from_id_salt("dev_screen_cursor")
-                .selected_text(cursor_label)
-                .width(120.0)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut self.prefs.screen_cursor,
-                        "always".to_string(),
-                        tr!("Altid synlig", "Always visible"),
-                    );
-                    ui.selectable_value(
-                        &mut self.prefs.screen_cursor,
-                        "motion".to_string(),
-                        tr!("Kun ved bevægelse", "Only when moving"),
-                    );
-                    ui.selectable_value(
-                        &mut self.prefs.screen_cursor,
-                        "never".to_string(),
-                        tr!("Skjult", "Hidden"),
-                    );
-                });
-            ui.label(tr!("Optimer til", "Optimise for"));
-            let opt_label = if self.prefs.screen_optimize == "motion" {
-                tr!("Bevægelse / spil", "Motion / games")
-            } else {
-                tr!("Skarp tekst / detaljer", "Sharp text / details")
-            };
-            egui::ComboBox::from_id_salt("dev_screen_opt")
-                .selected_text(opt_label)
-                .width(130.0)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut self.prefs.screen_optimize,
-                        "detail".to_string(),
-                        tr!("Skarp tekst / detaljer", "Sharp text / details"),
-                    );
-                    ui.selectable_value(
-                        &mut self.prefs.screen_optimize,
-                        "motion".to_string(),
-                        tr!("Bevægelse / spil", "Motion / games"),
-                    );
-                });
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.label(tr!("Markør", "Cursor"));
+                let cursor_label = match self.prefs.screen_cursor.as_str() {
+                    "motion" => tr!("Kun ved bevægelse", "Only when moving"),
+                    "never" => tr!("Skjult", "Hidden"),
+                    _ => tr!("Altid synlig", "Always visible"),
+                };
+                crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt("dev_screen_cursor")
+                    .selected_text(cursor_label)
+                    .width(120.0)
+                    .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
+                        ui.selectable_value(
+                            &mut self.prefs.screen_cursor,
+                            "always".to_string(),
+                            tr!("Altid synlig", "Always visible"),
+                        );
+                        ui.selectable_value(
+                            &mut self.prefs.screen_cursor,
+                            "motion".to_string(),
+                            tr!("Kun ved bevægelse", "Only when moving"),
+                        );
+                        ui.selectable_value(
+                            &mut self.prefs.screen_cursor,
+                            "never".to_string(),
+                            tr!("Skjult", "Hidden"),
+                        );
+                    }) });
+            });
+            ui.vertical(|ui| {
+                ui.label(tr!("Optimer til", "Optimise for"));
+                let opt_label = if self.prefs.screen_optimize == "motion" {
+                    tr!("Bevægelse / spil", "Motion / games")
+                } else {
+                    tr!("Skarp tekst / detaljer", "Sharp text / details")
+                };
+                crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt("dev_screen_opt")
+                    .selected_text(opt_label)
+                    .width(130.0)
+                    .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
+                        ui.selectable_value(
+                            &mut self.prefs.screen_optimize,
+                            "detail".to_string(),
+                            tr!("Skarp tekst / detaljer", "Sharp text / details"),
+                        );
+                        ui.selectable_value(
+                            &mut self.prefs.screen_optimize,
+                            "motion".to_string(),
+                            tr!("Bevægelse / spil", "Motion / games"),
+                        );
+                    }) });
+            });
         });
-        ui.checkbox(
-            &mut self.prefs.share_system_audio,
-            tr!("Del systemlyd som standard", "Share system sound by default"),
-        );
+        crate::widgets::switch_row(ui, tr!("Del systemlyd som standard", "Share system sound by default"), &mut self.prefs.share_system_audio);
         hint(ui, tr!("Del computerens lyd sammen med skærmen. Slå fra, hvis du kun vil dele billedet.", "Share the computer's sound together with the screen. Turn off if you only want to share the picture."));
-        ui.label(
-            egui::RichText::new(
-                tr!("Opløsning, billeder pr. sekund og internetbrug virker med det samme. Billedformat, markør og optimering gemmes kun endnu. Støjfiltrene virker; fjernelse af ekko er ikke klar endnu.", "Resolution, frames per second and internet use take effect at once. Image format, cursor and optimisation are saved only for now. The noise filters work; echo removal is not ready yet."),
-            )
-            .color(WARN)
-            .size(11.5),
-        );
+        paragraph(ui, tr!("Opløsning, billeder pr. sekund og internetbrug virker med det samme. Billedformat, markør og optimering gemmes kun endnu. Støjfiltrene virker; fjernelse af ekko er ikke klar endnu.", "Resolution, frames per second and internet use take effect at once. Image format, cursor and optimisation are saved only for now. The noise filters work; echo removal is not ready yet."), WARN, 11.5);
         ui.add_space(10.0);
         if ui
             .add(
@@ -1212,7 +1197,7 @@ impl UserSettingsPanel {
             .size(12.0),
         );
         ui.add_space(8.0);
-        ui.checkbox(&mut self.prefs.hotkeys_enabled, tr!("Brug tastaturgenveje", "Use keyboard shortcuts"));
+        crate::widgets::switch_row(ui, tr!("Brug tastaturgenveje", "Use keyboard shortcuts"), &mut self.prefs.hotkeys_enabled);
         hint(ui, tr!("Tastaturgenveje virker kun, når appvinduet er aktivt.", "Keyboard shortcuts only work when the app window is active."));
         ui.add_space(6.0);
         let label_w = (ui.available_width() * 0.36).clamp(110.0, 190.0);
@@ -1279,10 +1264,7 @@ impl UserSettingsPanel {
         );
         ui.add_space(8.0);
         if !state.own_password_set {
-            ui.colored_label(
-                WARN,
-                tr!("Denne konto logger ind via en anden tjeneste og har derfor ingen adgangskode i Sharkord, du kan ændre.", "This account signs in through another service and therefore has no password in Sharkord that you can change."),
-            );
+            paragraph(ui, tr!("Denne konto logger ind via en anden tjeneste og har derfor ingen adgangskode i Sharkord, du kan ændre.", "This account signs in through another service and therefore has no password in Sharkord that you can change."), WARN, 13.0);
             return;
         }
         let label_w = (ui.available_width() * 0.36).clamp(110.0, 190.0);
@@ -1358,11 +1340,7 @@ impl UserSettingsPanel {
             }
         }
         ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new(tr!("Når adgangskoden ændres, afbrydes alle dine sessioner – også denne.", "When the password is changed, all your sessions are disconnected – including this one."))
-                .color(MUTED)
-                .size(11.5),
-        );
+        paragraph(ui, tr!("Når adgangskoden ændres, afbrydes alle dine sessioner – også denne.", "When the password is changed, all your sessions are disconnected – including this one."), MUTED, 11.5);
     }
 
     fn ui_sessions(&mut self, ui: &mut egui::Ui, cmd_tx: &UnboundedSender<UiCommand>) {
@@ -1495,52 +1473,36 @@ impl UserSettingsPanel {
                 .size(12.0),
         );
         ui.add_space(8.0);
-        ui.checkbox(
-            &mut self.prefs.notify_all_messages,
-            tr!("Alle beskeder", "All messages"),
-        );
+        crate::widgets::switch_row(ui, tr!("Alle beskeder", "All messages"), &mut self.prefs.notify_all_messages);
         hint(ui, tr!("Giv besked om hver ny besked i alle kanaler.", "Notify about every new message in all channels."));
-        ui.checkbox(
-            &mut self.prefs.notify_mentions_only,
-            tr!("Kun når nogen omtaler dig", "Only when someone mentions you"),
-        );
-        hint(ui, tr!("Giv kun besked, når nogen skriver @ og dit navn.", "Only notify when someone types @ and your name."));
-        ui.checkbox(
-            &mut self.prefs.notify_dms,
-            tr!("Private beskeder", "Direct messages"),
-        );
+        crate::widgets::switch_row(ui, tr!("Når nogen omtaler dig", "When someone mentions you"), &mut self.prefs.notify_mentions_only);
+        hint(ui, tr!("Giv besked, når nogen omtaler dig med @ og dit navn.", "Notify when someone mentions you with @ and your name."));
+        crate::widgets::switch_row(ui, tr!("Private beskeder", "Direct messages"), &mut self.prefs.notify_dms);
         hint(ui, tr!("Giv besked om hver ny privat besked.", "Notify about every new direct message."));
-        ui.checkbox(
-            &mut self.prefs.notify_replies,
-            tr!("Svar på mine beskeder", "Replies to my messages"),
-        );
-        hint(ui, tr!("Giv besked, når nogen svarer på en af dine beskeder. Virker ikke, hvis 'Alle beskeder' er slået til.", "Notify when someone replies to one of your messages. Does not work if 'All messages' is on."));
-        ui.checkbox(
-            &mut self.prefs.notify_plugins,
-            tr!("Beskeder fra udvidelser", "Messages from extensions"),
-        );
+        crate::widgets::switch_row(ui, tr!("Svar på mine beskeder", "Replies to my messages"), &mut self.prefs.notify_replies);
+        hint(ui, tr!("Giv besked, når nogen svarer på en af dine beskeder.", "Notify when someone replies to one of your messages."));
+        crate::widgets::switch_row(ui, tr!("Beskeder fra udvidelser", "Messages from extensions"), &mut self.prefs.notify_plugins);
         hint(ui, tr!("Lad ekstra programmer, som er tilføjet serveren, sende dig notifikationer.", "Let extra programs added to the server send you notifications."));
         ui.add_space(8.0);
         ui.separator();
         ui.label(egui::RichText::new(tr!("Lyde", "Sounds")).color(TEXT).strong());
-        ui.checkbox(
-            &mut self.prefs.notification_sounds,
-            tr!("Afspil en lyd ved notifikationer", "Play a sound for notifications"),
-        );
+        crate::widgets::switch_row(ui, tr!("Afspil en lyd ved notifikationer", "Play a sound for notifications"), &mut self.prefs.notification_sounds);
+        hint(ui, tr!("Windows afspiller sin normale notifikationslyd. Slå fra for at vise notifikationer uden lyd.", "Windows plays its normal notification sound. Turn off to show notifications without sound."));
+        crate::widgets::switch_row(ui, tr!("Afspil en lyd, når du sender en besked", "Play a sound when you send a message"), &mut self.prefs.message_sent_sound);
         hint(ui, tr!("Virker ikke endnu – indstillingen gemmes kun.", "Does not work yet – the setting is saved only."));
-        ui.checkbox(
-            &mut self.prefs.message_sent_sound,
-            tr!("Afspil en lyd, når du sender en besked", "Play a sound when you send a message"),
-        );
-        hint(ui, tr!("Virker ikke endnu – indstillingen gemmes kun.", "Does not work yet – the setting is saved only."));
+        crate::widgets::switch_row(ui, tr!("Afspil en lyd, når du muter eller unmuter dig selv", "Play a sound when you mute or unmute yourself"), &mut self.prefs.mute_sounds);
+        hint(ui, tr!("Du hører en kort lyd, når du slår din mikrofon eller lyden til eller fra. Den virker også, når du bruger genvejstaster.", "You hear a short sound when you mute or unmute your microphone or sound. It also works with the shortcut keys."));
         ui.add_space(8.0);
-        ui.label(
-            egui::RichText::new(
-                tr!("Skrivebordsnotifikationer og lyde er endnu ikke koblet på denne native klient; indstillingerne gemmes lokalt.", "Desktop notifications and sounds are not connected in this native client yet; the settings are saved locally."),
-            )
-            .color(WARN)
-            .size(11.5),
-        );
+        paragraph(ui, tr!("Notifikationer vises i Windows, og bakkeikonet viser antal ulæste beskeder. Lyden, når du sender en besked, virker endnu ikke – den indstilling gemmes kun.", "Notifications appear in Windows, and the tray icon shows unread messages. The sound when you send a message does not work yet – that setting is saved only."), WARN, 11.5);
+        hint(ui, tr!("Opstart med Windows og indstillinger for systembakken findes under fanen Andre.", "Start with Windows and system tray settings are under the Other tab."));
+        if ui
+            .button(tr!("Åbn fanen Andre", "Open the Other tab"))
+            .clicked()
+        {
+            self.tab = UserTab::Others;
+            self.error = None;
+            self.message = None;
+        }
         ui.add_space(10.0);
         if ui
             .add(
@@ -1554,67 +1516,74 @@ impl UserSettingsPanel {
     }
 
     fn ui_others(&mut self, ui: &mut egui::Ui, saved: &mut Option<Prefs>) {
+        let before = self.prefs.clone();
         ui.heading(egui::RichText::new(tr!("Andre", "Other")).color(TEXT));
         ui.label(
-            egui::RichText::new(tr!("Generelle indstillinger for Sharkords opførsel.", "General settings for Sharkord's behaviour."))
+            egui::RichText::new(tr!("Indstillinger for opstart, systembakke og Sharkords opførsel.", "Settings for startup, the system tray and Sharkord's behaviour."))
                 .color(MUTED)
                 .size(12.0),
         );
         ui.add_space(8.0);
-        ui.checkbox(
-            &mut self.prefs.auto_join_last_channel,
-            tr!("Åbn den sidste tekstkanal automatisk", "Open the last text channel automatically"),
+        ui.label(
+            egui::RichText::new(tr!("Systembakke og Windows", "System tray and Windows"))
+                .color(TEXT)
+                .size(12.5)
+                .strong(),
         );
+        crate::widgets::switch_row(ui, tr!("Minimér til systembakken", "Minimize to the system tray"), &mut self.prefs.minimize_to_tray);
+        hint(ui, tr!("Når du klikker på minimer, forsvinder vinduet fra proceslinjen og ligger i systembakken. Klik på bakkeikonet for at åbne det igen.", "When you click minimize, the window leaves the taskbar and stays in the system tray. Click the tray icon to open it again."));
+        crate::widgets::switch_row(ui, tr!("Luk til systembakken", "Close to the system tray"), &mut self.prefs.close_to_tray);
+        hint(ui, tr!("Når du klikker på luk, bliver appen liggende i systembakken, så du stadig er med i opkald. Vælg Afslut Sharkord i bakkens menu for at afslutte helt.", "When you click close, the app stays in the system tray so you remain in calls. Choose Quit Sharkord in the tray menu to exit completely."));
+        let was_autostart = self.prefs.start_with_windows;
+        crate::widgets::switch_row(ui, tr!("Start automatisk med Windows", "Start automatically with Windows"), &mut self.prefs.start_with_windows);
+        if self.prefs.start_with_windows != was_autostart {
+            match crate::tray::set_autostart(self.prefs.start_with_windows) {
+                Ok(()) => {
+                    self.error = None;
+                    self.message = Some(tr!("Opstart med Windows er ændret.", "Start with Windows changed.").to_string());
+                    *saved = Some(self.prefs.clone());
+                }
+                Err(err) => {
+                    self.prefs.start_with_windows = was_autostart;
+                    self.message = None;
+                    self.error = Some(tr_fmt!(
+                        "Kunne ikke ændre opstart med Windows: {err}",
+                        "Could not change start with Windows: {err}"
+                    ));
+                }
+            }
+        }
+        hint(ui, tr!("Åbner Sharkord automatisk i systembakken, når du logger ind på Windows. Slå fra for at fjerne Sharkord fra Windows' opstartsliste.", "Opens Sharkord automatically in the system tray when you sign in to Windows. Turn off to remove Sharkord from Windows' startup list."));
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(tr!("Generelt", "General"))
+                .color(TEXT)
+                .size(12.5)
+                .strong(),
+        );
+        crate::widgets::switch_row(ui, tr!("Åbn den sidste tekstkanal automatisk", "Open the last text channel automatically"), &mut self.prefs.auto_join_last_channel);
         hint(ui, tr!("Når du logger på, åbner appen den tekstkanal, du var i sidst.", "When you sign in, the app opens the text channel you were in last."));
-        ui.checkbox(
-            &mut self.prefs.voice_chat_follows_voice,
-            tr!("Skift til stemmevisningen, når du går ind i en stemmekanal", "Switch to the voice view when you join a voice channel"),
-        );
+        crate::widgets::switch_row(ui, tr!("Skift til stemmevisningen, når du går ind i en stemmekanal", "Switch to the voice view when you join a voice channel"), &mut self.prefs.voice_chat_follows_voice);
         hint(ui, tr!("Viser automatisk den stemmekanal, du lige er gået ind i. Virker ikke endnu – indstillingen gemmes kun.", "Automatically shows the voice channel you just joined. Does not work yet – the setting is saved only."));
-        ui.checkbox(
-            &mut self.prefs.close_voice_chat_on_leave,
-            tr!("Luk stemmevisningen, når du forlader kanalen", "Close the voice view when you leave the channel"),
-        );
+        crate::widgets::switch_row(ui, tr!("Luk stemmevisningen, når du forlader kanalen", "Close the voice view when you leave the channel"), &mut self.prefs.close_voice_chat_on_leave);
         hint(ui, tr!("Lukker automatisk stemmevisningen, når du går ud af en stemmekanal. Virker ikke endnu – indstillingen gemmes kun.", "Automatically closes the voice view when you leave a voice channel. Does not work yet – the setting is saved only."));
-        ui.checkbox(
-            &mut self.prefs.freeze_animated_avatars,
-            tr!("Vis animerede profilbilleder og baggrundsbilleder som stillbillede", "Show animated profile pictures and banners as still images"),
-        );
+        crate::widgets::switch_row(ui, tr!("Vis animerede profilbilleder og baggrundsbilleder som stillbillede", "Show animated profile pictures and banners as still images"), &mut self.prefs.freeze_animated_avatars);
         hint(ui, tr!("Stopper bevægelse i animerede billeder, så de ikke bruger unødig tid. Virker ikke endnu – indstillingen gemmes kun.", "Stops movement in animated images so they do not use unnecessary time. Does not work yet – the setting is saved only."));
-        ui.checkbox(
-            &mut self.prefs.auto_load_youtube_embeds,
-            tr!("Vis YouTube-videoer automatisk i samtalen", "Show YouTube videos automatically in the chat"),
-        );
+        crate::widgets::switch_row(ui, tr!("Vis YouTube-videoer automatisk i samtalen", "Show YouTube videos automatically in the chat"), &mut self.prefs.auto_load_youtube_embeds);
         hint(ui, tr!("Indlæser YouTube-videoer direkte i samtalen. Virker ikke endnu – indstillingen gemmes kun.", "Loads YouTube videos directly in the chat. Does not work yet – the setting is saved only."));
-        ui.checkbox(
-            &mut self.prefs.always_show_all_embeds,
-            tr!("Vis altid forhåndsvisning af alle links", "Always show a preview of all links"),
-        );
+        crate::widgets::switch_row(ui, tr!("Vis altid forhåndsvisning af alle links", "Always show a preview of all links"), &mut self.prefs.always_show_all_embeds);
         hint(ui, tr!("Viser altid en lille forhåndsvisning af links i beskeder. Virker ikke endnu – indstillingen gemmes kun.", "Always shows a small preview of links in messages. Does not work yet – the setting is saved only."));
-        ui.checkbox(
-            &mut self.prefs.disable_embeds,
-            tr!("Skjul forhåndsvisninger af links", "Hide link previews"),
-        );
+        crate::widgets::switch_row(ui, tr!("Skjul forhåndsvisninger af links", "Hide link previews"), &mut self.prefs.disable_embeds);
         hint(ui, tr!("Viser ikke forhåndsvisninger af links i beskeder. Filer, du uploader, vises stadig.", "Does not show link previews in messages. Files you upload are still shown."));
-        ui.checkbox(
-            &mut self.prefs.convert_ascii_emoji,
-            tr!("Lav følelsesikoner om til emoji, mens du skriver", "Turn emoticons into emoji while you type"),
-        );
+        crate::widgets::switch_row(ui, tr!("Lav følelsesikoner om til emoji, mens du skriver", "Turn emoticons into emoji while you type"), &mut self.prefs.convert_ascii_emoji);
         hint(ui, tr!("Når du skriver :) eller <3, bliver det automatisk til 🙂 eller ❤.", "When you type :) or <3, it automatically becomes 🙂 or ❤."));
-        ui.checkbox(
-            &mut self.prefs.pause_new_streams_by_default,
-            tr!("Start nye videoer og skærmdelinger på pause", "Start new videos and screen shares paused"),
-        );
+        crate::widgets::switch_row(ui, tr!("Start nye videoer og skærmdelinger på pause", "Start new videos and screen shares paused"), &mut self.prefs.pause_new_streams_by_default);
         hint(ui, tr!("Nye videoer og skærmdelinger starter på pause. Virker ikke endnu – indstillingen gemmes kun.", "New videos and screen shares start paused. Does not work yet – the setting is saved only."));
-        ui.checkbox(
-            &mut self.prefs.mute_stream_audio_by_default,
-            tr!("Start nye videoer og skærmdelinger uden lyd", "Start new videos and screen shares without sound"),
-        );
+        crate::widgets::switch_row(ui, tr!("Start nye videoer og skærmdelinger uden lyd", "Start new videos and screen shares without sound"), &mut self.prefs.mute_stream_audio_by_default);
         hint(ui, tr!("Nye videoer og skærmdelinger starter uden lyd. Virker ikke endnu – indstillingen gemmes kun.", "New videos and screen shares start without sound. Does not work yet – the setting is saved only."));
-        ui.checkbox(
-            &mut self.prefs.start_on_channel_list,
-            tr!("Vis kanallisten først, når du åbner appen", "Show the channel list first when you open the app"),
-        );
+        crate::widgets::switch_row(ui, tr!("Vis kanallisten først, når du åbner appen", "Show the channel list first when you open the app"), &mut self.prefs.start_on_channel_list);
         hint(ui, tr!("Vis kanaloversigten, når intet er åbent. Virker ikke endnu – indstillingen gemmes kun.", "Shows the channel list when nothing is open. Does not work yet – the setting is saved only."));
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -1625,9 +1594,9 @@ impl UserSettingsPanel {
                 .map(|(_, name)| *name)
                 .unwrap_or("Dansk");
             let mut language_changed = false;
-            egui::ComboBox::from_id_salt("prefs_language")
+            crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt("prefs_language")
                 .selected_text(current)
-                .show_ui(ui, |ui| {
+                .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
                     for (code, name) in LOCALES {
                         if ui
                             .selectable_value(&mut self.prefs.language, code.to_string(), name)
@@ -1636,7 +1605,7 @@ impl UserSettingsPanel {
                             language_changed = true;
                         }
                     }
-                });
+                }) });
             if language_changed {
                 self.prefs.language_explicit = true;
                 crate::lang::set(&self.prefs.language);
@@ -1654,14 +1623,10 @@ impl UserSettingsPanel {
                 "Choose the language for menus and buttons."
             ),
         );
-        ui.label(
-            egui::RichText::new(tr!(
-                "Flere af valgene ovenfor gemmes kun og ændrer ikke appen endnu – det står ved hvert valg.",
-                "Several of the options above are saved only and do not change the app yet – this is noted at each option."
-            ))
-            .color(WARN)
-            .size(11.5),
-        );
+        paragraph(ui, tr!(
+            "Flere af valgene ovenfor gemmes kun og ændrer ikke appen endnu – det står ved hvert valg.",
+            "Several of the options above are saved only and do not change the app yet – this is noted at each option."
+        ), WARN, 11.5);
         ui.add_space(10.0);
         if ui
             .add(
@@ -1671,6 +1636,11 @@ impl UserSettingsPanel {
             .clicked()
         {
             self.save_prefs(saved, tr!("Indstillinger gemt.", "Settings saved."));
+        }
+        // Save at once when a switch changes, so settings at the top of the tab
+        // do not depend on the save button at the bottom.
+        if self.prefs != before {
+            *saved = Some(self.prefs.clone());
         }
     }
 
@@ -1711,10 +1681,7 @@ impl UserSettingsPanel {
             );
             ui.add_space(6.0);
         }
-        ui.checkbox(
-            &mut self.delete_wipe,
-            tr!("Slet også alle mine beskeder, reaktioner og uploads", "Also delete all my messages, reactions and uploads"),
-        );
+        crate::widgets::switch_row(ui, tr!("Slet også alle mine beskeder, reaktioner og uploads", "Also delete all my messages, reactions and uploads"), &mut self.delete_wipe);
         hint(ui, tr!("Slå til for også at slette alt, du har skrevet og uploadet. Ellers står det tilbage som en anonym 'Slettet bruger'.", "Turn on to also delete everything you wrote and uploaded. Otherwise it remains as an anonymous 'Deleted user'."));
         ui.add_space(10.0);
         if ui
@@ -1775,9 +1742,11 @@ impl UserSettingsPanel {
 }
 
 fn hint(ui: &mut egui::Ui, text: &str) {
-    ui.add(
-        egui::Label::new(egui::RichText::new(text).color(MUTED).size(11.0)).wrap(),
-    );
+    paragraph(ui, text, MUTED, 11.0);
+}
+
+fn paragraph(ui: &mut egui::Ui, text: &str, color: egui::Color32, size: f32) {
+    ui.add(egui::Label::new(egui::RichText::new(text).color(color).size(size)).wrap());
 }
 
 fn parse_hex_color(hex: &str) -> Option<egui::Color32> {

@@ -97,19 +97,17 @@ fn sample(u: f32, v: f32) -> (f32, f32, f32, f32) {
     (r, g, b, 1.0)
 }
 
-/// Rasterize the logo into an egui window/taskbar icon (256x256, antialiased).
-pub fn app_icon() -> egui::IconData {
-    const SIZE: usize = 256;
-    const SS: usize = 2;
-    let n = SIZE * SS;
-    let mut rgba = vec![0u8; SIZE * SIZE * 4];
-    for py in 0..SIZE {
-        for px in 0..SIZE {
+/// Rasterize the logo into straight-alpha RGBA pixels.
+fn render_rgba(size: usize, supersample: usize) -> Vec<u8> {
+    let n = size * supersample;
+    let mut rgba = vec![0u8; size * size * 4];
+    for py in 0..size {
+        for px in 0..size {
             let mut acc = [0.0f32; 4];
-            for sy in 0..SS {
-                for sx in 0..SS {
-                    let u = (px * SS + sx) as f32 + 0.5;
-                    let v = (py * SS + sy) as f32 + 0.5;
+            for sy in 0..supersample {
+                for sx in 0..supersample {
+                    let u = (px * supersample + sx) as f32 + 0.5;
+                    let v = (py * supersample + sy) as f32 + 0.5;
                     let s = sample(u / n as f32, v / n as f32);
                     acc[0] += s.0;
                     acc[1] += s.1;
@@ -117,9 +115,9 @@ pub fn app_icon() -> egui::IconData {
                     acc[3] += s.3;
                 }
             }
-            let samples = (SS * SS) as f32;
+            let samples = (supersample * supersample) as f32;
             let a = acc[3] / samples;
-            let idx = (py * SIZE + px) * 4;
+            let idx = (py * size + px) * 4;
             if a > 0.0 {
                 rgba[idx] = ((acc[0] / samples) / a).clamp(0.0, 255.0) as u8;
                 rgba[idx + 1] = ((acc[1] / samples) / a).clamp(0.0, 255.0) as u8;
@@ -128,9 +126,103 @@ pub fn app_icon() -> egui::IconData {
             }
         }
     }
+    rgba
+}
+
+/// Rasterize the logo into an egui window/taskbar icon (256x256, antialiased).
+pub fn app_icon() -> egui::IconData {
+    const SIZE: usize = 256;
     egui::IconData {
-        rgba,
+        rgba: render_rgba(SIZE, 2),
         width: SIZE as u32,
         height: SIZE as u32,
+    }
+}
+
+/// Rasterize a crisp 32x32 icon for the Windows system tray.
+pub fn tray_icon_rgba() -> Vec<u8> {
+    render_rgba(32, 4)
+}
+
+/// Rasterize the 32x32 tray icon with a red unread badge in the top-right corner.
+pub fn tray_icon_badge_rgba() -> Vec<u8> {
+    const SIZE: usize = 32;
+    const SS: usize = 4;
+    let base = render_rgba(SIZE, SS);
+    let mut out = base.clone();
+    let cx = 0.735 * SIZE as f32;
+    let cy = 0.265 * SIZE as f32;
+    let r_red = 0.205 * SIZE as f32;
+    let r_white = 0.25 * SIZE as f32;
+    let red = (237.0f32, 66.0, 69.0);
+    let white = (255.0f32, 255.0, 255.0);
+    for py in 0..SIZE {
+        for px in 0..SIZE {
+            let mut sample_r = 0.0f32;
+            let mut sample_g = 0.0f32;
+            let mut sample_b = 0.0f32;
+            let mut covered = 0usize;
+            for sy in 0..SS {
+                for sx in 0..SS {
+                    let x = px as f32 + (sx as f32 + 0.5) / SS as f32;
+                    let y = py as f32 + (sy as f32 + 0.5) / SS as f32;
+                    let d = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt();
+                    let color = if d <= r_red {
+                        Some(red)
+                    } else if d <= r_white {
+                        Some(white)
+                    } else {
+                        None
+                    };
+                    if let Some((r, g, b)) = color {
+                        sample_r += r;
+                        sample_g += g;
+                        sample_b += b;
+                        covered += 1;
+                    }
+                }
+            }
+            if covered == 0 {
+                continue;
+            }
+            let idx = (py * SIZE + px) * 4;
+            let badge_a = covered as f32 / (SS * SS) as f32;
+            let badge_r = sample_r / covered as f32 / 255.0;
+            let badge_g = sample_g / covered as f32 / 255.0;
+            let badge_b = sample_b / covered as f32 / 255.0;
+            let base_a = base[idx + 3] as f32 / 255.0;
+            let base_r = base[idx] as f32 / 255.0;
+            let base_g = base[idx + 1] as f32 / 255.0;
+            let base_b = base[idx + 2] as f32 / 255.0;
+            let out_a = badge_a + base_a * (1.0 - badge_a);
+            if out_a > 0.0 {
+                let mix = |over: f32, under: f32| {
+                    (over * badge_a + under * base_a * (1.0 - badge_a)) / out_a
+                };
+                out[idx] = (mix(badge_r, base_r) * 255.0).round().clamp(0.0, 255.0) as u8;
+                out[idx + 1] = (mix(badge_g, base_g) * 255.0).round().clamp(0.0, 255.0) as u8;
+                out[idx + 2] = (mix(badge_b, base_b) * 255.0).round().clamp(0.0, 255.0) as u8;
+                out[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod badge_tests {
+    use super::*;
+
+    #[test]
+    fn tray_badge_icon_has_red_dot() {
+        let base = tray_icon_rgba();
+        let badge = tray_icon_badge_rgba();
+        assert_eq!(base.len(), 32 * 32 * 4);
+        assert_eq!(badge.len(), base.len());
+        assert_ne!(base, badge);
+        let base_red = base.chunks(4).filter(|p| p[0] > 200 && p[1] < 110 && p[2] < 110 && p[3] > 200).count();
+        let badge_red = badge.chunks(4).filter(|p| p[0] > 200 && p[1] < 110 && p[2] < 110 && p[3] > 200).count();
+        assert_eq!(base_red, 0);
+        assert!(badge_red > 40, "red badge pixels: {badge_red}");
     }
 }

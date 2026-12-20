@@ -5,3 +5,5 @@
 *.exe
 *.pdb
 *.log
+
+/docs/reports/

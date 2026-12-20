@@ -47,7 +47,9 @@ Cargo workspace with four crates and a small browser client:
 | `crates/sharkord-app` | Windows desktop client: eframe/egui UI, worker, voice/video engines, audio, admin and user settings | Platform code uses `unsafe` Win32, DXGI, WASAPI and Media Foundation APIs. See the code map below. |
 | `crates/sharkord-wasm` | `sharkord-core` compiled to WebAssembly behind a small string/JSON ABI (`shark_alloc`, `shark_dispatch`, ...) | No wasm-bindgen; the raw-pointer ABI functions are the only `unsafe` outside `sharkord-app`. JS lives in `web/app.js`; the tracked artifact `web/sharkord_wasm.wasm` is updated with core/wasm changes. |
 | `web/` | Minimal browser client that loads the wasm module | Has a strict Content-Security-Policy in `index.html` (needs `'wasm-unsafe-eval'`). |
-| `docs/` | `ARCHITECTURE.md`: video and voice pipeline, protocol notes | Update when the architecture changes. |
+| `assets/` | App icon `sharkord.ico` (multi-size) and `sharkord.png`, used by the exe (embedded via `crates/sharkord-app/build.rs`), installer and shortcuts; `make_icon.py` regenerates both from the logo drawn in `branding.rs` | Run `python assets/make_icon.py` (Pillow) after changing the logo geometry or colours in `branding.rs`; the running app still draws its own icon at runtime. |
+| `installer/` | Inno Setup 6.3+ script `Sharkord.iss` and `build.ps1` (builds the release exe and `dist\Sharkord-Setup-<version>.exe`) | Output goes to ignored `dist/`; do not add files by hand to the install folder, list them in `[Files]`. `Sharkord.iss` requires `/DMyAppVersion`; use `build.ps1`, which reads the Cargo version. Versions are date-based like Home Assistant: `YYYY.M.PATCH` in `Cargo.toml` (`[workspace.package]`); the first release in a month is `.0` and later releases in that month bump the last number. |
+| `docs/` | `ARCHITECTURE.md`: video and voice pipeline, protocol notes; `docs/reports/` holds local audit/performance reports (ignored by git) | Update `ARCHITECTURE.md` when the architecture changes; keep reports out of commits. |
 
 ```
 sharkord-core  (no I/O, native + wasm)
@@ -85,15 +87,18 @@ sharkord-core  (no I/O, native + wasm)
 | `app.rs` | `SharkordApp`, login/connect flow and reconnect backoff (`reconnect_delay`), `SessionState`, every egui view (sidebar, chat, voice call header/stage/bar, popovers, share picker, search, member panel), `friendly_connect_error`, search-result parsing (`parse_search_results`), link parsing (`link_tests`). A large file (~8.7k lines): reuse existing widgets and helpers, and put new helpers near their use. |
 | `worker.rs` | `UiCommand`/`UiEvent`, connect and reconnect, RPC queries/mutations, session subscriptions, the only owner of the `Session` and the voice engine, `is_auth_error`, `auth_error_classification` tests. `voice.updateState` updates from `EngineEvent::State` go through one serializer task (`voice_state_tx`). Other RPCs (`SelectChannel`, `SendMessage`, `JoinVoice`, `UiCommand::UpdateVoiceState`) still await inline in the worker loop. |
 | `lang.rs` | UI language: Danish by default, English optional. `tr!` / `tr_fmt!` pick the Danish or English text for the active language; `set` applies `Prefs::language` at startup and when settings change. |
-| `config.rs` | `StoredConfig` and `Prefs`, saved at `%APPDATA%\sharkord-rust\config.json`. The token is encrypted per Windows user with DPAPI and bound to its server URL (`token_base_url`). `seal_token` never writes the token in clear text; if protection fails, the token is dropped. `Prefs` uses `#[serde(default)]` so old configs load. `language` is `"da"` by default; old configs without `language_explicit` are reset to Danish. |
+| `config.rs` | `StoredConfig` and `Prefs`, saved at `%APPDATA%\sharkord-rust\config.json`. The token is encrypted per Windows user with DPAPI and bound to its server URL (`token_base_url`). `seal_token` never writes the token in clear text; if protection fails, the token is dropped. `Prefs` uses `#[serde(default)]` so old configs load. `language` is `"da"` by default; old configs without `language_explicit` are reset to Danish. `mute_sounds` is on by default. |
 | `voice_engine.rs` | str0m peers, RTP packetization/depacketization (H.264 and AV1), capture/camera/decode threads, keyframe handling, `EngineCommand` and `EngineEvent`, the media thread's `MediaMsg` loop, per-stream receive routes, `SharedFrames` (newest frame per stream plus a UI wake callback). |
 | `video_codec.rs` | Media Foundation H.264/AV1 encoder and decoder, DXGI/GDI screen and window capture, BGRA to NV12 conversion, preview scaling, SPS/AV1 sequence-header helpers. |
 | `audio_engine.rs` | Microphone capture and noise filters (cpal), Opus encode/decode, speaker mixing with per-stream gain. |
+| `ui_sounds.rs` | Local UI tones: 60 ms synthesized cues for microphone and sound mute/unmute (frequencies match the web client) played on the `Prefs::playback_id` output device through cpal (with `PlaySoundW` default-device fallback) when `Prefs::mute_sounds` is on (default); `app.rs::toggle_mic_state` / `toggle_sound_state` play the cues, and deafening also mutes the microphone with automatic restore on undeafen (`next_mic_state` / `next_sound_state`). |
 | `screen_audio.rs` | WASAPI loopback for system audio or one process. |
 | `admin.rs` | Server admin views (channels, roles, settings, plugins, catalog), `is_safe_external_url`/`open_url` (`ShellExecuteW`) and `layout_tests`. |
 | `user_settings.rs` | User settings (profile, devices, hotkeys, password, sessions, notifications, others, delete account) and `layout_tests`. |
-| `media.rs` | Attachment classification, image/video loading and playback (reuses video textures via `tex.set`), `decode_test`. |
-| `images.rs`, `emojis.rs`, `emojis_data.rs`, `color_emoji.rs`, `icons.rs`, `branding.rs`, `gpu.rs` | Async image/texture cache, emoji data, Direct2D/DirectWrite colour emoji textures, drawn icons, app icon, graphics adapter list. |
+| `tray.rs` | Windows system tray icon (hidden Win32 window, event thread, open/quit menu, unread badge, balloon notifications with click-to-open) and the `HKCU\...\Run` entry for start with Windows (`--tray` starts hidden). |
+| `media.rs` | Attachment classification, image/video loading and playback (reuses video textures via `tex.set`), `decode_test`. Attachment files live in the `disk_cache` media folder and are touched when reused. |
+| `disk_cache.rs` | Bounded disk cache under `%APPDATA%\sharkord-rust\cache` (next to `config.json`, via `config::app_data_dir`): `media/` for attachments (`media.rs::cache_path` asks for this path) and `images/` for avatars, banners, server logos and emojis (`IMAGE_KEY_PREFIX` keys from `images.rs`). Each folder is limited to 512 MB (`CACHE_LIMIT_BYTES`); `prune` removes the least recently used files first and leaves `keep` and active `.part`/`.tmp` files alone; image keys ignore the rotating access token. Only valid image bytes are stored, and corrupt or empty cache files are deleted on read or decode failure. At worker start, files from the old `%TEMP%\sharkord-rust` cache are moved in (`migrate_legacy_temp_cache`) and both caches are pruned; pruned again after each new cache file. |
+| `images.rs`, `emojis.rs`, `emojis_data.rs`, `color_emoji.rs`, `icons.rs`, `branding.rs`, `gpu.rs` | Async image/texture cache, emoji data, Direct2D/DirectWrite colour emoji textures, drawn icons, app icon (`branding.rs`; `assets/sharkord.ico` mirrors it for Windows), graphics adapter list. |
 | `voice_selftest.rs` | End-to-end voice test used by `--voice-test` (two local clients, loopback only). |
 
 ## Build and checks
@@ -115,6 +120,8 @@ Run the smallest check that covers the change:
 | Video codec or capture | `cargo test -p sharkord-app --release video_codec::tests` (or `h264_`, `av1_`, `bgra_to_nv12_and_preview`) |
 | AV1/H.264 RTP | `cargo test -p sharkord-app --release rtp_tests` |
 | Audio, Opus, mic filters | `cargo test -p sharkord-app --release audio_engine::` |
+| Mute/unmute sound tones | `cargo test -p sharkord-app --release ui_sounds::` |
+| Disk cache limit and image keys | `cargo test -p sharkord-app --release disk_cache::` |
 | Config, prefs, token handling | `cargo test -p sharkord-app --release config::` |
 | Message link parsing | `cargo test -p sharkord-app --release link_tests` |
 | Worker, auth classification | `cargo test -p sharkord-app --release worker::tests` |
@@ -124,6 +131,7 @@ Run the smallest check that covers the change:
 | Search result parsing | `cargo test -p sharkord-app --release search_tests` |
 | Shared video frames/wake | `cargo test -p sharkord-app --release shared_frame_tests` |
 | Release binary | `cargo build --release -p sharkord-app`, then copy to `dist/Sharkord.exe` if that is how the user runs it |
+| Windows installer | `powershell -ExecutionPolicy Bypass -File installer/build.ps1` (Inno Setup 6.3+; `-SkipBuild` packages existing `dist\Sharkord.exe`); test silent install/uninstall in a temp dir when changing the script |
 | WebAssembly client | `cargo test -p sharkord-wasm --release`, then `cargo build -p sharkord-wasm --target wasm32-unknown-unknown --release` and `cp -f target/wasm32-unknown-unknown/release/sharkord_wasm.wasm web/` |
 
 Caveats:

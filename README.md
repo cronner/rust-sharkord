@@ -6,12 +6,15 @@ A native desktop client for [Sharkord](https://github.com/Sharkord), written in 
 
 - Login with username/password or invite, server password support, config saved under `%APPDATA%\sharkord-rust\config.json`
 - Text channels, messages, replies, reactions, attachments, emojis and image/video viewer
-- Voice channels with microphone capture, per-user volume and local mute/volume
+- Disk cache under `%APPDATA%\sharkord-rust\cache` for attachments and for avatars, banners, server logos and emojis, with a 512 MB limit per cache; the oldest files are removed first. The cache stays across restarts, and old files in `%TEMP%\sharkord-rust` are moved there at startup.
+- Voice channels with microphone capture, per-user volume and local mute/volume, plus optional short sounds when you mute or unmute your microphone or sound (on by default; turning sound off also mutes the microphone and turning it on restores it, like the web client); joining while you are in a call on another tab or device asks before it moves the call here, and while the call runs there the mic and sound icons at the bottom left follow that call and cannot be changed from this client
 - Camera sharing (H.264)
 - Screen sharing with system audio (WASAPI loopback) and per-app audio capture
 - Codec choice for screen sharing: H.264 or AV1, hardware or software encoding through Windows Media Foundation
 - Server admin views: channels, roles, settings, plugins and plugin catalog
 - Danish UI by default with English as an option in settings, and short explanations for each setting
+- Minimize or close to the Windows system tray, with a tray icon menu, unread badge, Windows notifications and optional start with Windows
+- Windows installer with Start Menu shortcut and uninstaller
 
 ## Repository layout
 
@@ -22,7 +25,9 @@ A native desktop client for [Sharkord](https://github.com/Sharkord), written in 
 | `crates/sharkord-app` | Native Windows desktop client (eframe/egui UI, voice/video engines, audio, admin, settings) |
 | `crates/sharkord-wasm` | `sharkord-core` compiled to WebAssembly with a thin JS transport |
 | `web/` | Small browser client that loads `sharkord_wasm.wasm` |
-| `docs/` | Architecture and protocol notes |
+| `assets/` | App icon (`sharkord.ico`, `sharkord.png`) used by the exe, installer and shortcuts, plus `make_icon.py` that regenerates it from the logo in `branding.rs` |
+| `installer/` | Inno Setup script (`Sharkord.iss`) and build script (`build.ps1`) for the Windows installer |
+| `docs/` | Architecture and protocol notes; local analysis reports go in `docs/reports/` (ignored by git) |
 
 ## Requirements
 
@@ -36,6 +41,26 @@ A native desktop client for [Sharkord](https://github.com/Sharkord), written in 
 cargo build --release -p sharkord-app
 ./target/release/sharkord-app.exe
 ```
+
+### Windows installer
+
+The installer is built with Inno Setup 6.3 or newer. Install it once (current user, no admin):
+
+```powershell
+winget install --id JRSoftware.InnoSetup -e --scope user
+```
+
+Then build the app and the installer:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File installer/build.ps1
+```
+
+The script reads the version from `Cargo.toml`, builds `sharkord-app`, copies the exe to `dist\Sharkord.exe` and writes `dist\Sharkord-Setup-<version>.exe`. Use `-SkipBuild` to package an existing `dist\Sharkord.exe`, or `-Iscc <path-to-ISCC.exe>` if Inno Setup is installed in a non-standard folder. The exe embeds the app icon and version info through `crates/sharkord-app/build.rs`; if the drawn logo in `branding.rs` changes, regenerate `assets/sharkord.ico` and `assets/sharkord.png` with `python assets/make_icon.py` (needs Pillow).
+
+The installer sets up Sharkord for the current user without admin rights by default (`%LOCALAPPDATA%\Programs\Sharkord`); the wizard also offers an all-users install. It creates a Start Menu shortcut, an optional desktop shortcut, and an uninstall entry. Settings, login and the disk cache stay in `%APPDATA%\sharkord-rust` and are not removed by uninstall.
+
+Version numbers follow the release date like Home Assistant: `YYYY.M.PATCH`. The first release in a month ends in `.0` (for example `2026.12.0`), and each later release in the same month increases the last number (`2026.12.1`, `2026.12.2`, ...). The single source is the workspace version in `Cargo.toml`; the exe, the login screen and the installer file name all use it.
 
 The voice self-test and media tools are built into the same binary:
 

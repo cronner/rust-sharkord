@@ -7,7 +7,7 @@ use chrono::{Local, TimeZone};
 use eframe::egui;
 use serde_json::Value;
 use sharkord_core::model::{Channel, DirectMessage, JoinData, Message, User};
-use sharkord_core::state::{ClientState, SessionEvent};
+use sharkord_core::state::{ClientState, SessionEvent, VoiceUserState};
 
 use crate::admin::AdminPanel;
 use crate::config::{self, Prefs, StoredConfig};
@@ -191,7 +191,22 @@ impl FollowedThread {
     }
 }
 
+/// A pending "move call here" confirmation: the channel the user wants to join
+/// and the channel the own user is in on another tab or device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MoveCallPrompt {
+    target_channel_id: i64,
+    elsewhere_channel_id: i64,
+}
+
 /// Desktop-only view state on top of the shared `ClientState`.
+/// One floating emoji reaction in the voice call view.
+struct VoiceReactionBurst {
+    user_id: i64,
+    emoji: String,
+    started: Instant,
+}
+
 struct SessionState {
     base_url: String,
     token: String,
@@ -201,9 +216,22 @@ struct SessionState {
     editing: Option<(i64, String)>,
     emoji_picker_for: Option<i64>,
     confirm_delete_message: Option<i64>,
+    /// Pending "move call here" confirmation while the own user is in a call
+    /// on another tab or device.
+    confirm_move_call: Option<MoveCallPrompt>,
+    /// When the "move call here" prompt was opened, so the second click of a
+    /// double-click does not dismiss it from the backdrop.
+    confirm_move_call_at: Instant,
+    /// Channel this client has asked the worker to join and when it asked,
+    /// until the join is answered (joined, left or failed). Keeps a
+    /// double-click from asking to move the call or from joining twice.
+    joining_voice: Option<(i64, Instant)>,
     /// Mute choices made before joining a call (used while not in voice).
     pending_mic_muted: bool,
     pending_sound_muted: bool,
+    /// True when the current sound mute also muted the microphone, so turning
+    /// the sound back on restores the microphone like the web client does.
+    deafen_restores_mic: bool,
     /// Emoji picker state shared by the composer and reaction picker.
     composer_emoji_open: bool,
     emoji_search: String,
@@ -215,8 +243,11 @@ struct SessionState {
     /// Screen rect of the composer's emoji button, used to place the picker.
     composer_emoji_anchor: Option<egui::Rect>,
     pinned_messages: Option<Vec<Message>>,
+    pinned_channel_id: Option<i64>,
     media: MediaStore,
     input: String,
+    /// Unsent composer text saved per channel.
+    drafts: HashMap<i64, String>,
     input_focus: bool,
     /// Cached plain text per message (key = id + content hash), so HTML is not
     /// re-parsed on every repaint.
@@ -237,6 +268,11 @@ struct SessionState {
     voice_options_anchor: Option<egui::Rect>,
     audio_controls_open: bool,
     audio_controls_anchor: Option<egui::Rect>,
+    /// Voice reaction picker state and active floating reactions.
+    voice_reaction_picker_open: bool,
+    voice_reaction_full_open: bool,
+    voice_reaction_anchor: Option<egui::Rect>,
+    voice_reactions: Vec<VoiceReactionBurst>,
     /// Whether the right-hand member list is visible.
     show_members: bool,
     /// Last pointer activity, used to auto-hide the floating call controls.
@@ -271,6 +307,8 @@ struct SessionState {
     dm_search_open: bool,
     dm_search_query: String,
     followed_threads: Vec<FollowedThread>,
+    /// Highest seen reply id per thread, used to drop replayed thread events.
+    thread_last_id: HashMap<i64, i64>,
     threads_loaded: bool,
     threads_loading: bool,
     threads_next_cursor: Option<Value>,
@@ -283,9 +321,35 @@ struct SessionState {
     image_viewer: Option<ImageViewer>,
     /// Open user profile popover.
     user_popover: Option<UserPopoverState>,
+    /// Native plugin topbar buttons and popovers (music-bot, IPTV).
+    plugin_ui: crate::plugins::PluginUi,
 }
 
 impl SessionState {
+    /// Store or clear the unsent text for the current channel.
+    fn save_current_draft(&mut self) {
+        if let Some(channel_id) = self.selected_channel {
+            if self.input.is_empty() {
+                self.drafts.remove(&channel_id);
+            } else {
+                self.drafts.insert(channel_id, self.input.clone());
+            }
+        }
+    }
+
+    /// Save the draft for the current channel and load the draft for `channel_id`.
+    fn switch_draft_to(&mut self, channel_id: i64) {
+        self.save_current_draft();
+        self.input = self.drafts.get(&channel_id).cloned().unwrap_or_default();
+    }
+
+    /// True when this client has a join for `channel_id` on the way and it was
+    /// requested recently. The timeout lets a click retry a join that stalled.
+    fn joining_voice_to(&self, channel_id: i64) -> bool {
+        self.joining_voice
+            .is_some_and(|(id, at)| id == channel_id && at.elapsed() < Duration::from_secs(15))
+    }
+
     /// Format the call duration of a voice channel as mm:ss.
     fn voice_elapsed(&self, channel_id: i64) -> Option<String> {
         let secs = if let Some(start) = self.voice_active_since.get(&channel_id).copied().flatten() {
@@ -447,8 +511,12 @@ impl SessionState {
             editing: None,
             emoji_picker_for: None,
             confirm_delete_message: None,
+            confirm_move_call: None,
+            confirm_move_call_at: Instant::now(),
+            joining_voice: None,
             pending_mic_muted: false,
             pending_sound_muted: false,
+            deafen_restores_mic: false,
             composer_emoji_open: false,
             emoji_search: String::new(),
             emoji_category: 1,
@@ -456,8 +524,10 @@ impl SessionState {
             emoji_ignore_outside_click: false,
             composer_emoji_anchor: None,
             pinned_messages: None,
+            pinned_channel_id: None,
             media: MediaStore::default(),
             input: String::new(),
+            drafts: HashMap::new(),
             input_focus: false,
             plain_text_cache: HashMap::new(),
             error: None,
@@ -471,6 +541,10 @@ impl SessionState {
             voice_options_anchor: None,
             audio_controls_open: false,
             audio_controls_anchor: None,
+            voice_reaction_picker_open: false,
+            voice_reaction_full_open: false,
+            voice_reaction_anchor: None,
+            voice_reactions: Vec::new(),
             show_members: true,
             voice_controls_last_active: 0.0,
             voice_controls_pointer: None,
@@ -495,6 +569,7 @@ impl SessionState {
             dm_search_open: false,
             dm_search_query: String::new(),
             followed_threads: Vec::new(),
+            thread_last_id: HashMap::new(),
             threads_loaded: false,
             threads_loading: false,
             threads_next_cursor: None,
@@ -503,6 +578,7 @@ impl SessionState {
             hovered_message: None,
             image_viewer: None,
             user_popover: None,
+            plugin_ui: crate::plugins::PluginUi::default(),
         }
     }
 
@@ -534,6 +610,183 @@ impl SessionState {
     }
 }
 
+fn message_mentions_own(client: &ClientState, message: &Message) -> bool {
+    let own = client.own_user_id;
+    let content = message.content.as_deref().unwrap_or("");
+    if content.is_empty() {
+        return false;
+    }
+    let own_id = own.to_string();
+    for attr in ["data-user-id", "data-id", "data-mention-id"] {
+        if content.contains(&format!("{attr}=\"{own_id}\""))
+            || content.contains(&format!("{attr}='{own_id}'"))
+        {
+            return true;
+        }
+    }
+    let own_name = client
+        .users
+        .iter()
+        .find(|u| u.id == own)
+        .map(|u| u.name.trim())
+        .unwrap_or("");
+    if own_name.is_empty() {
+        return false;
+    }
+    let text = sharkord_core::html::html_to_text(content).to_lowercase();
+    let needle = format!("@{}", own_name.to_lowercase());
+    let mut offset = 0usize;
+    while let Some(found) = text[offset..].find(&needle) {
+        let start = offset + found;
+        let end = start + needle.len();
+        let before_ok = text[..start]
+            .chars()
+            .next_back()
+            .map_or(true, |c| !c.is_alphanumeric());
+        let after_ok = text[end..]
+            .chars()
+            .next()
+            .map_or(true, |c| !(c.is_alphanumeric() || c == '_' || c == '-'));
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+fn message_replies_to_own(
+    client: &ClientState,
+    followed_threads: &[FollowedThread],
+    thread_parent: Option<&Message>,
+    message: &Message,
+) -> bool {
+    let own = client.own_user_id;
+    if message
+        .reply_to
+        .as_ref()
+        .and_then(|r| r.get("userId"))
+        .and_then(Value::as_i64)
+        == Some(own)
+    {
+        return true;
+    }
+    let mut targets = Vec::new();
+    if let Some(id) = message.reply_to_message_id {
+        targets.push(id);
+    }
+    if let Some(parent) = message.parent_message_id {
+        targets.push(parent);
+    }
+    for id in targets {
+        if client
+            .messages
+            .iter()
+            .any(|m| m.id == id && m.user_id == Some(own))
+        {
+            return true;
+        }
+        if thread_parent.is_some_and(|m| m.id == id && m.user_id == Some(own)) {
+            return true;
+        }
+        if client
+            .thread_messages
+            .values()
+            .any(|list| list.iter().any(|m| m.id == id && m.user_id == Some(own)))
+        {
+            return true;
+        }
+        if followed_threads
+            .iter()
+            .any(|t| t.parent_message_id == id && t.user_id == Some(own))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Build the Windows notification for a new message when the user's
+/// notification preferences ask for it.
+fn message_notification(
+    client: &ClientState,
+    prefs: &Prefs,
+    followed_threads: &[FollowedThread],
+    thread_parent: Option<&Message>,
+    message: &Message,
+) -> Option<crate::tray::TrayNotification> {
+    if message.user_id == Some(client.own_user_id) {
+        return None;
+    }
+    let is_dm = client.channel(message.channel_id).is_some_and(|c| c.is_dm)
+        || client.dm_for_channel(message.channel_id).is_some();
+    let plugin = message.plugin_id.is_some();
+    if plugin {
+        if !prefs.notify_plugins {
+            return None;
+        }
+    } else {
+        let mentioned = message_mentions_own(client, message);
+        let reply_to_me = message_replies_to_own(client, followed_threads, thread_parent, message);
+        let wanted = prefs.notify_all_messages
+            || (prefs.notify_mentions_only && mentioned)
+            || (prefs.notify_dms && is_dm)
+            || (prefs.notify_replies && reply_to_me);
+        if !wanted {
+            return None;
+        }
+    }
+    let author = match message.user_id {
+        Some(uid) if uid != 0 => client.user_name(uid),
+        _ if plugin => crate::lang::tr("Udvidelse", "Extension").to_string(),
+        _ => client.user_name(message.user_id.unwrap_or(0)),
+    };
+    let channel_name = client
+        .channel(message.channel_id)
+        .map(|c| c.name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            client
+                .dm_for_channel(message.channel_id)
+                .map(|dm| client.user_name(dm.user_id))
+        })
+        .unwrap_or_else(|| crate::lang::tr("kanal", "channel").to_string());
+    let title = if is_dm {
+        format!("{} – {}", author, crate::lang::tr("Privat besked", "Direct message"))
+    } else if message.parent_message_id.is_some() {
+        format!(
+            "{} – #{} ({})",
+            author,
+            channel_name,
+            crate::lang::tr("tråd", "thread")
+        )
+    } else {
+        format!("{} – #{}", author, channel_name)
+    };
+    let title = truncate_chars(&title, 60);
+    let preview = message
+        .plain_text()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let body = if preview.is_empty() && !message.files.is_empty() {
+        crate::lang::tr("(vedhæftet fil)", "(attachment)").to_string()
+    } else {
+        preview
+    };
+    if body.is_empty() {
+        return None;
+    }
+    Some(crate::tray::TrayNotification {
+        title,
+        body: truncate_chars(&body, 180),
+        sound: prefs.notification_sounds,
+        channel_id: Some(message.channel_id),
+        message_id: Some(message.id),
+        thread_parent_id: message.parent_message_id,
+    })
+}
+
 pub struct SharkordApp {
     cmd_tx: tokio::sync::mpsc::UnboundedSender<UiCommand>,
     ev_rx: mpsc::Receiver<UiEvent>,
@@ -555,6 +808,22 @@ pub struct SharkordApp {
     state: Option<SessionState>,
     admin: AdminPanel,
     user_settings: UserSettingsPanel,
+    tray: Option<crate::tray::Tray>,
+    /// True until the first frame when started with `--tray`.
+    tray_start_hidden: bool,
+    /// Hide again on the frame after the first painted frame (eframe always
+    /// shows the window after its first frame, even with `with_visible(false)`).
+    tray_pending_hide: bool,
+    /// One native minimize has been turned into a tray hide; reset on restore.
+    tray_minimized_latched: bool,
+    /// Set when quitting from the tray menu, so the close request goes through.
+    quitting: bool,
+    /// True while the window is hidden in the tray.
+    window_hidden: bool,
+    /// Whether the app window was focused on the last frame.
+    window_focused: bool,
+    /// Last unread count sent to the tray icon.
+    tray_unread_sent: i64,
     add_category_open: bool,
     add_category_name: String,
     images: ImageCache,
@@ -701,6 +970,123 @@ fn friendly_connect_error(raw: &str) -> String {
     raw.to_string()
 }
 
+/// New microphone state after a mic toggle, following the web client: you
+/// cannot unmute while deafened or muted by a moderator.
+fn next_mic_state(mic_muted: bool, sound_muted: bool, server_muted: bool) -> Option<(bool, bool)> {
+    let next_mic = !mic_muted;
+    if (sound_muted || server_muted) && !next_mic {
+        return None;
+    }
+    Some((next_mic, sound_muted))
+}
+
+/// New `(mic_muted, sound_muted)` after a deafen toggle, following the web
+/// client: deafening also mutes the microphone, and undeafening restores the
+/// microphone if the deafen muted it (unless a moderator muted the user).
+/// `restore_mic` remembers that the current deafen muted the microphone.
+fn next_sound_state(
+    mic_muted: bool,
+    sound_muted: bool,
+    server_muted: bool,
+    restore_mic: &mut bool,
+) -> (bool, bool) {
+    let next_sound = !sound_muted;
+    let next_mic = if next_sound {
+        if mic_muted {
+            mic_muted
+        } else {
+            *restore_mic = true;
+            true
+        }
+    } else if std::mem::take(restore_mic) && !server_muted {
+        false
+    } else {
+        mic_muted
+    };
+    (next_mic, next_sound)
+}
+
+/// Apply a microphone toggle and play the optional mic cue on the output
+/// device chosen in settings. `None` when the toggle is not allowed.
+fn toggle_mic_state(
+    mic_muted: bool,
+    sound_muted: bool,
+    server_muted: bool,
+    prefs: &Prefs,
+) -> Option<(bool, bool)> {
+    let next = next_mic_state(mic_muted, sound_muted, server_muted)?;
+    crate::ui_sounds::play_voice_feedback(
+        prefs.mute_sounds,
+        crate::ui_sounds::FeedbackKind::Microphone,
+        next.0,
+        &prefs.playback_id,
+    );
+    Some(next)
+}
+
+/// Apply a deafen toggle (microphone link included) and play the optional
+/// sound cue on the output device chosen in settings.
+fn toggle_sound_state(
+    mic_muted: bool,
+    sound_muted: bool,
+    server_muted: bool,
+    restore_mic: &mut bool,
+    prefs: &Prefs,
+) -> (bool, bool) {
+    let next = next_sound_state(mic_muted, sound_muted, server_muted, restore_mic);
+    crate::ui_sounds::play_voice_feedback(
+        prefs.mute_sounds,
+        crate::ui_sounds::FeedbackKind::Sound,
+        next.1,
+        &prefs.playback_id,
+    );
+    next
+}
+
+/// State shown by the mic and headphone buttons in the bottom-left user panel.
+/// When the own user is in a call from another tab or device (for example the
+/// web client), the server's state is shown there and the buttons are read-only
+/// because only that client can change the call.
+#[derive(Debug, Clone)]
+struct OwnVoicePanel {
+    channel_id: Option<i64>,
+    local: bool,
+    mic_muted: bool,
+    sound_muted: bool,
+    server_muted: bool,
+    can_toggle: bool,
+    state: VoiceUserState,
+}
+
+fn own_voice_panel(state: &SessionState) -> OwnVoicePanel {
+    let channel_id = state.local_voice_channel.or_else(|| state.own_voice_channel());
+    let voice_state = channel_id
+        .and_then(|vc| state.voice_users.get(&vc))
+        .and_then(|users| users.get(&state.own_user_id))
+        .cloned()
+        .unwrap_or_default();
+    let local = state.local_voice_channel.is_some();
+    let in_voice = channel_id.is_some();
+    let server_muted = in_voice && voice_state.server_muted;
+    OwnVoicePanel {
+        channel_id,
+        local,
+        mic_muted: if in_voice {
+            voice_state.mic_muted || voice_state.server_muted
+        } else {
+            state.pending_mic_muted
+        },
+        sound_muted: if in_voice {
+            voice_state.sound_muted
+        } else {
+            state.pending_sound_muted
+        },
+        server_muted,
+        can_toggle: local || !in_voice,
+        state: voice_state,
+    }
+}
+
 fn mic_filters_from_prefs(prefs: &Prefs) -> crate::audio_engine::MicFilterConfig {
     crate::audio_engine::MicFilterConfig {
         noise_suppression: prefs.noise_suppression != "none",
@@ -765,6 +1151,13 @@ impl SharkordApp {
         let pending_frames = crate::voice_engine::new_shared_frames(Some(wake));
         let config = config::load();
         crate::lang::set(&config.prefs.language);
+        if config.prefs.start_with_windows {
+            // Refresh the registry entry so it points at this executable.
+            let _ = crate::tray::set_autostart(true);
+        }
+        let tray = crate::tray::Tray::new(&cc.egui_ctx).ok();
+        let tray_start_hidden = crate::tray::start_hidden_requested();
+        let window_hidden = tray_start_hidden && tray.is_some();
         crate::worker::spawn_worker(
             cmd_rx,
             ev_tx,
@@ -797,6 +1190,14 @@ impl SharkordApp {
             state: None,
             admin: AdminPanel::new(),
             user_settings: UserSettingsPanel::new(),
+            tray,
+            tray_start_hidden,
+            tray_pending_hide: false,
+            tray_minimized_latched: false,
+            quitting: false,
+            window_hidden,
+            window_focused: false,
+            tray_unread_sent: 0,
             add_category_open: false,
             add_category_name: String::new(),
             images: ImageCache::new(),
@@ -947,6 +1348,12 @@ impl SharkordApp {
                 }
                 state.threads_loading = true;
                 self.state = Some(state);
+                if let Some(state) = self.state.as_ref() {
+                    let _ = self.cmd_tx.send(UiCommand::FetchUrl {
+                        key: "plugin.components".to_string(),
+                        url: format!("{}/plugin-components", state.base_url.trim_end_matches('/')),
+                    });
+                }
                 let _ = self.cmd_tx.send(UiCommand::RpcQuery {
                     key: "threads.followed".to_string(),
                     path: "threads.getFollowed".to_string(),
@@ -988,28 +1395,73 @@ impl SharkordApp {
                 messages,
             } => {
                 if let Some(state) = self.state.as_mut() {
+                    // Only clear unread and tell the server when the user can
+                    // actually see this channel. A hidden startup must keep
+                    // existing unread on the tray icon.
+                    let active = !self.window_hidden
+                        && self.window_focused
+                        && state.voice_view.is_none();
+                    let prev_unread = state.unread.get(&channel_id).copied().unwrap_or(0);
                     if state.set_messages(channel_id, messages) {
-                        let _ = self.cmd_tx.send(UiCommand::MarkRead { channel_id });
+                        if active {
+                            let _ = self.cmd_tx.send(UiCommand::MarkRead { channel_id });
+                        } else if prev_unread > 0 {
+                            state.unread.insert(channel_id, prev_unread);
+                        }
                     }
                 }
             }
             UiEvent::Session(event) => self.on_session_event(event),
+            UiEvent::PluginActionResult {
+                plugin_id,
+                action_name,
+                generation,
+                result,
+            } => {
+                if let Some(state) = self.state.as_mut() {
+                    state.plugin_ui.on_action_result(
+                        &plugin_id,
+                        &action_name,
+                        generation,
+                        result,
+                    );
+                }
+            }
             UiEvent::VoiceJoined { channel_id } => {
+                let plugin_cmd_tx = self.cmd_tx.clone();
                 let mut saved_volumes: Vec<(i64, f32)> = Vec::new();
                 if let Some(state) = self.state.as_mut() {
                     state.error = None;
                     state.local_voice_channel = Some(channel_id);
+                    state.confirm_move_call = None;
+                    if state.joining_voice.is_some_and(|(id, _)| id == channel_id) {
+                        state.joining_voice = None;
+                    }
                     state.set_own_in_voice(channel_id);
                     state.voice_view = Some(channel_id);
                     state.voice_joined_at = Some(Instant::now());
                     state.voice_frames.clear();
                     state.voice_stats = None;
+                    state.voice_reactions.clear();
+                    state.voice_reaction_picker_open = false;
+                    state.voice_reaction_full_open = false;
+                    state.voice_reaction_anchor = None;
                     saved_volumes = state
                         .prefs
                         .user_volumes
                         .iter()
                         .filter_map(|(id, volume)| id.parse::<i64>().ok().map(|id| (id, *volume)))
                         .collect();
+                    state.plugin_ui.on_voice_joined(channel_id, &plugin_cmd_tx);
+                    if state.plugin_ui.is_empty() {
+                        let _ = plugin_cmd_tx.send(UiCommand::FetchUrl {
+                            key: "plugin.components".to_string(),
+                            url: format!(
+                                "{}/plugin-components",
+                                state.base_url.trim_end_matches('/')
+                            ),
+                        });
+                    }
                 }
                 for (user_id, volume) in saved_volumes {
                     let _ = self
@@ -1020,6 +1472,8 @@ impl SharkordApp {
             UiEvent::VoiceLeft => {
                 if let Some(state) = self.state.as_mut() {
                     state.leave_own_voice();
+                    state.confirm_move_call = None;
+                    state.joining_voice = None;
                     state.local_voice_channel = None;
                     state.voice_view = None;
                     state.voice_joined_at = None;
@@ -1028,6 +1482,11 @@ impl SharkordApp {
                     state.voice_stats_open = false;
                     state.voice_options_open = false;
                     state.audio_controls_open = false;
+                    state.voice_reactions.clear();
+                    state.voice_reaction_picker_open = false;
+                    state.voice_reaction_full_open = false;
+                    state.voice_reaction_anchor = None;
+                    state.plugin_ui.on_voice_left();
                 }
             }
             UiEvent::VoiceEngine(ev) => {
@@ -1077,6 +1536,12 @@ impl SharkordApp {
             UiEvent::ActionError(message) => {
                 if let Some(state) = self.state.as_mut() {
                     state.error = Some(message);
+                }
+            }
+            UiEvent::VoiceJoinFailed(message) => {
+                if let Some(state) = self.state.as_mut() {
+                    state.error = Some(message);
+                    state.joining_voice = None;
                 }
             }
             UiEvent::Disconnected(reason) => {
@@ -1278,10 +1743,12 @@ impl SharkordApp {
                     });
                     state.voice_view = None;
                     state.image_viewer = None;
+                    state.switch_draft_to(channel_id);
                     state.select_channel(channel_id);
                     state.editing = None;
                     state.emoji_picker_for = None;
                     state.confirm_delete_message = None;
+                    state.confirm_move_call = None;
                     state.pinned_messages = None;
                     state.reply_target = None;
                     state.thread_open = None;
@@ -1302,7 +1769,10 @@ impl SharkordApp {
                 messages,
             } => {
                 if let Some(state) = self.state.as_mut() {
-                    if state.selected_channel == Some(channel_id) {
+                    if state.selected_channel == Some(channel_id)
+                        || state.voice_view == Some(channel_id)
+                    {
+                        state.pinned_channel_id = Some(channel_id);
                         state.pinned_messages = Some(messages);
                     }
                 }
@@ -1326,6 +1796,15 @@ impl SharkordApp {
                     }
                 } else if key == "marketplace" {
                     self.admin.on_marketplace_data(&bytes);
+                } else if key == "plugin.components" {
+                    let ids: Vec<String> =
+                        serde_json::from_slice::<Vec<String>>(&bytes).unwrap_or_default();
+                    let cmd_tx = self.cmd_tx.clone();
+                    if let Some(state) = self.state.as_mut() {
+                        state.plugin_ui.set_components(ids);
+                        let vc = state.local_voice_channel;
+                        state.plugin_ui.ensure_voice_state(vc, &cmd_tx);
+                    }
                 } else if !self.images.on_data(ctx, &key, &bytes) {
                     // Unknown URL payload; ignore.
                 }
@@ -1342,6 +1821,9 @@ impl SharkordApp {
 
     fn on_session_event(&mut self, event: SessionEvent) {
         let cmd_tx = self.cmd_tx.clone();
+        let window_active = !self.window_hidden && self.window_focused;
+        let prefs = self.config.prefs.clone();
+        let mut pending_notification: Option<crate::tray::TrayNotification> = None;
         let own_left = match &event {
             SessionEvent::VoiceUserLeft {
                 channel_id,
@@ -1356,8 +1838,59 @@ impl SharkordApp {
         };
         if let Some(state) = self.state.as_mut() {
             let mut mark_read: Option<i64> = None;
+            let mut restore_open_channel_unread: Option<(i64, i64, bool)> = None;
+            let mut untracked_thread_unread: Option<i64> = None;
             match &event {
                 SessionEvent::NewMessage(message) => {
+                    let own = state.own_user_id;
+                    let from_own = message.user_id == Some(own);
+                    let parent = message.parent_message_id;
+                    let active_view = match parent {
+                        Some(pid) => {
+                            window_active
+                                && (state.thread_open == Some(pid)
+                                    || (state.selected_channel == Some(message.channel_id)
+                                        && state.voice_view.is_none()))
+                        }
+                        None => {
+                            window_active
+                                && state.selected_channel == Some(message.channel_id)
+                                && state.voice_view.is_none()
+                        }
+                    };
+                    let duplicate = if let Some(pid) = parent {
+                        let last = state.thread_last_id.get(&pid).copied().unwrap_or(0);
+                        (message.id > 0 && message.id <= last)
+                            || state.thread_messages.get(&pid).is_some_and(|l| l.iter().any(|m| m.id == message.id))
+                    } else {
+                        let last = state.unread_last_id.get(&message.channel_id).copied().unwrap_or(0);
+                        (message.id > 0 && message.id <= last)
+                            || (state.selected_channel == Some(message.channel_id)
+                                && state.messages.iter().any(|m| m.id == message.id))
+                    };
+                    if let Some(pid) = parent {
+                        if message.id > 0 {
+                            let last = state.thread_last_id.entry(pid).or_insert(0);
+                            if message.id > *last {
+                                *last = message.id;
+                            }
+                        }
+                    }
+                    let thread_followed = parent.is_some_and(|pid| {
+                        state.followed_threads.iter().any(|t| t.parent_message_id == pid)
+                    });
+                    if parent.is_none() && state.selected_channel == Some(message.channel_id) && !active_view {
+                        let prev = state.unread.get(&message.channel_id).copied().unwrap_or(0);
+                        restore_open_channel_unread = Some((message.channel_id, prev, !from_own && !duplicate));
+                    }
+                    if !from_own && !duplicate && !active_view {
+                        pending_notification = message_notification(
+                            &state.client, &prefs, &state.followed_threads, state.thread_parent.as_ref(), message,
+                        );
+                        if pending_notification.is_some() && parent.is_some() && !thread_followed {
+                            untracked_thread_unread = Some(message.channel_id);
+                        }
+                    }
                     if let Some(parent) = message.parent_message_id {
                         if state.thread_open == Some(parent) {
                             state.upsert_thread_message(message.clone());
@@ -1381,14 +1914,14 @@ impl SharkordApp {
                                     thread.reply_user_ids.push(uid);
                                 }
                             }
-                            if is_open && message.user_id != Some(own) {
+                            if is_open && window_active && message.user_id != Some(own) {
                                 thread.unread_count = 0;
                                 thread.has_unread_mention = false;
-                            } else if !is_open && message.user_id != Some(own) {
+                            } else if !duplicate && message.user_id != Some(own) {
                                 thread.unread_count = thread.unread_count.saturating_add(1);
                             }
                         }
-                        if is_open && followed && message.user_id != Some(own) {
+                        if is_open && followed && window_active && message.user_id != Some(own) {
                             mark_read = Some(parent);
                         }
                     }
@@ -1420,6 +1953,33 @@ impl SharkordApp {
                         }
                     }
                 }
+                SessionEvent::VoiceReaction {
+                    channel_id,
+                    user_id,
+                    emoji,
+                } => {
+                    if state.voice_view == Some(*channel_id) {
+                        let same_user = state
+                            .voice_reactions
+                            .iter()
+                            .filter(|r| r.user_id == *user_id)
+                            .count();
+                        if same_user >= 5 {
+                            if let Some(pos) = state
+                                .voice_reactions
+                                .iter()
+                                .position(|r| r.user_id == *user_id)
+                            {
+                                state.voice_reactions.remove(pos);
+                            }
+                        }
+                        state.voice_reactions.push(VoiceReactionBurst {
+                            user_id: *user_id,
+                            emoji: emoji.clone(),
+                            started: Instant::now(),
+                        });
+                    }
+                }
                 SessionEvent::ThreadFollowUpdated {
                     parent_message_id,
                     channel_id,
@@ -1448,9 +2008,50 @@ impl SharkordApp {
                             .retain(|t| t.parent_message_id != *parent_message_id);
                     }
                 }
+                SessionEvent::PluginPush { plugin_id, data } => {
+                    let vc = state.local_voice_channel;
+                    state.plugin_ui.on_push(plugin_id, data, vc, &cmd_tx);
+                }
+                SessionEvent::PluginComponentsChanged(ids) => {
+                    state.plugin_ui.set_components(ids.clone());
+                    let vc = state.local_voice_channel;
+                    state.plugin_ui.ensure_voice_state(vc, &cmd_tx);
+                }
+                _ => {}
+            }
+            match &event {
+                SessionEvent::VoiceUserJoined {
+                    user_id,
+                    state: voice_state,
+                    ..
+                }
+                | SessionEvent::VoiceUserStateUpdated {
+                    user_id,
+                    state: voice_state,
+                    ..
+                } if *user_id == state.own_user_id => {
+                    // Keep the pre-join choices in step with the server state
+                    // (including a rolled-back update); after a call in another
+                    // tab or device ends the icons keep showing the last state.
+                    state.pending_mic_muted =
+                        voice_state.mic_muted || voice_state.server_muted;
+                    state.pending_sound_muted = voice_state.sound_muted;
+                    if state.local_voice_channel.is_none() {
+                        state.deafen_restores_mic = false;
+                    }
+                }
                 _ => {}
             }
             state.apply(event);
+            if let Some((cid, prev, add)) = restore_open_channel_unread {
+                if state.selected_channel == Some(cid) {
+                    state.unread.insert(cid, prev.saturating_add(if add { 1 } else { 0 }));
+                }
+            }
+            if let Some(cid) = untracked_thread_unread {
+                let count = state.unread.get(&cid).copied().unwrap_or(0).saturating_add(1);
+                state.unread.insert(cid, count);
+            }
             if let Some(parent) = mark_read {
                 let _ = cmd_tx.send(UiCommand::RpcMutate {
                     key: "thread.read".to_string(),
@@ -1460,11 +2061,22 @@ impl SharkordApp {
                 });
             }
             if own_left {
+                state.confirm_move_call = None;
                 state.voice_view = None;
                 state.voice_joined_at = None;
                 state.voice_frames.clear();
                 state.voice_stats = None;
                 state.voice_stats_open = false;
+                state.voice_reactions.clear();
+                state.voice_reaction_picker_open = false;
+                state.voice_reaction_full_open = false;
+                state.voice_reaction_anchor = None;
+            }
+        }
+        self.sync_tray_unread();
+        if let Some(n) = pending_notification {
+            if let Some(tray) = self.tray.as_ref() {
+                tray.notify(n);
             }
         }
     }
@@ -1511,9 +2123,10 @@ impl SharkordApp {
                                     .password(!self.show_password)
                                     .desired_width(f32::INFINITY),
                             );
-                            ui.checkbox(
+                            crate::widgets::switch_row(
+                                ui,
+                                tr!("Vis adgangskode", "Show password"),
                                 &mut self.show_password,
-                                egui::RichText::new(tr!("Vis adgangskode", "Show password")).size(12.0).color(MUTED),
                             );
                             if resp.lost_focus()
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -1564,9 +2177,10 @@ impl SharkordApp {
                                     .password(!self.show_password)
                                     .desired_width(f32::INFINITY),
                             );
-                            ui.checkbox(
+                            crate::widgets::switch_row(
+                                ui,
+                                tr!("Vis adgangskode", "Show password"),
                                 &mut self.show_password,
-                                egui::RichText::new(tr!("Vis adgangskode", "Show password")).size(12.0).color(MUTED),
                             );
                             if pw.lost_focus()
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -2205,6 +2819,8 @@ impl SharkordApp {
         if let Some((channel_id, message_id, parent_id)) = jump {
             if let Some(state) = self.state.as_mut() {
                 state.voice_view = None;
+                state.confirm_move_call = None;
+                state.switch_draft_to(channel_id);
                 state.select_channel(channel_id);
                 state.thread_open = None;
                 state.thread_parent = None;
@@ -2581,27 +3197,12 @@ impl SharkordApp {
 
                         let own_name = state.user_name(state.own_user_id);
                         let own_id = state.own_user_id;
-                        let voice_channel = state.local_voice_channel;
-                        let own_state = voice_channel
-                            .and_then(|vc| {
-                                state
-                                    .voice_users
-                                    .get(&vc)
-                                    .and_then(|m| m.get(&state.own_user_id))
-                            })
-                            .cloned()
-                            .unwrap_or_default();
-                        let in_voice = voice_channel.is_some();
-                        let display_mic_muted = if in_voice {
-                            own_state.mic_muted
-                        } else {
-                            state.pending_mic_muted
-                        };
-                        let display_sound_muted = if in_voice {
-                            own_state.sound_muted
-                        } else {
-                            state.pending_sound_muted
-                        };
+                        let local_voice_channel = state.local_voice_channel;
+                        let panel = own_voice_panel(state);
+                        let own_state = panel.state.clone();
+                        let in_voice = panel.channel_id.is_some();
+                        let display_mic_muted = panel.mic_muted;
+                        let display_sound_muted = panel.sound_muted;
                         let own_status_label = state
                             .users
                             .iter()
@@ -2695,50 +3296,93 @@ impl SharkordApp {
                                                 self.admin.close();
                                                 open_user_settings = true;
                                             }
+                                            let sound_tip = if in_voice && !panel.local {
+                                                tr!(
+                                                    "Opkaldet kører i en anden fane eller på en anden enhed. Skift lyd der.",
+                                                    "The call is running in another tab or on another device. Change sound there."
+                                                )
+                                            } else if display_sound_muted {
+                                                tr!("Slå lyd til", "Unmute sound")
+                                            } else {
+                                                tr!("Slå lyd fra", "Mute sound")
+                                            };
                                             if ui_icon_button(
                                                 ui,
                                                 UiIcon::Headphones,
-                                                true,
+                                                panel.can_toggle,
                                                 display_sound_muted,
-                                                if display_sound_muted {
-                                                    tr!("Slå lyd til", "Unmute sound")
-                                                } else {
-                                                    tr!("Slå lyd fra", "Mute sound")
-                                                },
+                                                sound_tip,
                                             )
                                             .clicked()
                                             {
-                                                if in_voice {
-                                                    toggle = Some((
+                                                if panel.local {
+                                                    toggle = Some(toggle_sound_state(
                                                         own_state.mic_muted,
-                                                        !own_state.sound_muted,
+                                                        own_state.sound_muted,
+                                                        own_state.server_muted,
+                                                        &mut state.deafen_restores_mic,
+                                                        &state.prefs,
                                                     ));
-                                                } else {
-                                                    state.pending_sound_muted =
-                                                        !state.pending_sound_muted;
+                                                } else if !in_voice {
+                                                    let (mic, sound) = toggle_sound_state(
+                                                        state.pending_mic_muted,
+                                                        state.pending_sound_muted,
+                                                        false,
+                                                        &mut state.deafen_restores_mic,
+                                                        &state.prefs,
+                                                    );
+                                                    state.pending_mic_muted = mic;
+                                                    state.pending_sound_muted = sound;
                                                 }
                                             }
+                                            let mic_locked = panel.sound_muted || panel.server_muted;
+                                            let mic_tip = if in_voice && !panel.local {
+                                                tr!(
+                                                    "Opkaldet kører i en anden fane eller på en anden enhed. Skift mikrofon der.",
+                                                    "The call is running in another tab or on another device. Change microphone there."
+                                                )
+                                            } else if panel.server_muted {
+                                                tr!(
+                                                    "Du er muted af en moderator",
+                                                    "You are muted by a moderator"
+                                                )
+                                            } else if mic_locked {
+                                                tr!(
+                                                    "Slå lyden til for at bruge mikrofonen",
+                                                    "Undeafen to use the microphone"
+                                                )
+                                            } else if display_mic_muted {
+                                                tr!("Slå mikrofonen til", "Unmute microphone")
+                                            } else {
+                                                tr!("Slå mikrofonen fra", "Mute microphone")
+                                            };
                                             if ui_icon_button(
                                                 ui,
                                                 UiIcon::Mic,
-                                                true,
+                                                panel.can_toggle && !mic_locked,
                                                 display_mic_muted,
-                                                if display_mic_muted {
-                                                    tr!("Slå mikrofonen til", "Unmute microphone")
-                                                } else {
-                                                    tr!("Slå mikrofonen fra", "Mute microphone")
-                                                },
+                                                mic_tip,
                                             )
                                             .clicked()
                                             {
-                                                if in_voice {
-                                                    toggle = Some((
-                                                        !own_state.mic_muted,
+                                                if panel.local {
+                                                    if let Some(next) = toggle_mic_state(
+                                                        own_state.mic_muted,
                                                         own_state.sound_muted,
-                                                    ));
-                                                } else {
-                                                    state.pending_mic_muted =
-                                                        !state.pending_mic_muted;
+                                                        own_state.server_muted,
+                                                        &state.prefs,
+                                                    ) {
+                                                        toggle = Some(next);
+                                                    }
+                                                } else if !in_voice {
+                                                    if let Some(next) = toggle_mic_state(
+                                                        state.pending_mic_muted,
+                                                        state.pending_sound_muted,
+                                                        false,
+                                                        &state.prefs,
+                                                    ) {
+                                                        state.pending_mic_muted = next.0;
+                                                    }
                                                 }
                                             }
                                         },
@@ -2746,7 +3390,7 @@ impl SharkordApp {
                                 });
                             });
                         if let (Some(vc), Some((mic_muted, sound_muted))) =
-                            (voice_channel, toggle)
+                            (local_voice_channel, toggle)
                         {
                             state.pending_mic_muted = mic_muted;
                             state.pending_sound_muted = sound_muted;
@@ -3060,6 +3704,7 @@ impl SharkordApp {
                                                 });
                                             } else if resp.clicked() && !selected {
                                                 state.voice_view = None;
+                                                state.switch_draft_to(dm.channel_id);
                                                 state.select_channel(dm.channel_id);
                                                 state.editing = None;
                                                 state.emoji_picker_for = None;
@@ -3070,6 +3715,7 @@ impl SharkordApp {
                                                 state.thread_loading = false;
                                                 state.scroll_to_message = None;
                                                 state.confirm_delete_message = None;
+                                                state.confirm_move_call = None;
                                                 state.pinned_messages = None;
                                                 state.input_focus = true;
                                                 state.error = None;
@@ -3370,6 +4016,7 @@ impl SharkordApp {
                                             if members_resp.clicked() {
                                                 state.show_members = !state.show_members;
                                             }
+                                            plugin_topbar_buttons(ui, state, &cmd_tx);
                                             // Transport statistics.
                                             let stats_resp = voice_header_button(
                                                 ui,
@@ -3395,15 +4042,56 @@ impl SharkordApp {
                                             if search_resp.clicked() {
                                                 open_search = true;
                                             }
+                                            // Pinned messages for this channel.
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new("📌").size(15.0),
+                                                    )
+                                                    .fill(egui::Color32::TRANSPARENT)
+                                                    .stroke(egui::Stroke::NONE),
+                                                )
+                                                .on_hover_text(tr!(
+                                                    "Vis pinnede beskeder",
+                                                    "Show pinned messages"
+                                                ))
+                                                .clicked()
+                                            {
+                                                let _ = cmd_tx.send(UiCommand::GetPinned {
+                                                    channel_id: vc,
+                                                });
+                                            }
                                             // Open voice chat for this channel.
                                             let chat_resp = voice_header_button(
                                                 ui,
-                                                CallIcon::Monitor,
+                                                CallIcon::MessageSquare,
                                                 false,
                                                 tr!("Åbn stemme-chat", "Open voice chat"),
                                             );
+                                            let voice_unread =
+                                                state.unread.get(&vc).copied().unwrap_or(0);
+                                            if voice_unread > 0 {
+                                                let center = egui::pos2(
+                                                    chat_resp.rect.right() - 7.0,
+                                                    chat_resp.rect.top() + 7.0,
+                                                );
+                                                ui.painter().circle_filled(center, 7.5, RED);
+                                                let label = if voice_unread > 9 {
+                                                    "9+".to_string()
+                                                } else {
+                                                    voice_unread.to_string()
+                                                };
+                                                ui.painter().text(
+                                                    center,
+                                                    egui::Align2::CENTER_CENTER,
+                                                    label,
+                                                    egui::FontId::proportional(9.0),
+                                                    WHITE,
+                                                );
+                                            }
                                             if chat_resp.clicked() {
                                                 state.voice_view = None;
+                                                state.switch_draft_to(vc);
                                                 state.select_channel(vc);
                                                 state.editing = None;
                                                 state.emoji_picker_for = None;
@@ -3413,6 +4101,7 @@ impl SharkordApp {
                                                 state.thread_loading = false;
                                                 state.scroll_to_message = None;
                                                 state.confirm_delete_message = None;
+                                                state.confirm_move_call = None;
                                                 state.pinned_messages = None;
                                                 state.input_focus = true;
                                                 state.error = None;
@@ -3555,6 +4244,7 @@ impl SharkordApp {
                                     {
                                         state.show_members = !state.show_members;
                                     }
+                                    plugin_topbar_buttons(ui, state, &cmd_tx);
                                     if ui
                                         .add(
                                             egui::Button::new(
@@ -3875,6 +4565,11 @@ impl SharkordApp {
                 let mut keep_open = true;
                 let mut close_clicked = false;
                 let mut unpin: Option<i64> = None;
+                let mut goto_message: Option<i64> = None;
+                let pinned_channel = state
+                    .pinned_channel_id
+                    .or(state.voice_view)
+                    .or(state.selected_channel);
                 egui::Window::new(tr_fmt!("Pinnede beskeder ({})", "Pinned messages ({})", pinned.len()))
                     .title_bar(false)
                     .default_width(420.0)
@@ -3918,9 +4613,19 @@ impl SharkordApp {
                                     ui.label(text);
                                 }
                             });
-                            if can_pin && ui.small_button(tr!("Fjern pin", "Unpin")).clicked() {
-                                unpin = Some(m.id);
-                            }
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .small_button(tr!("Gå til besked", "Go to message"))
+                                    .clicked()
+                                {
+                                    goto_message = Some(m.id);
+                                }
+                                if can_pin
+                                    && ui.small_button(tr!("Fjern pin", "Unpin")).clicked()
+                                {
+                                    unpin = Some(m.id);
+                                }
+                            });
                             ui.separator();
                         }
                         if ui.button(tr!("Luk", "Close")).clicked() {
@@ -3929,6 +4634,28 @@ impl SharkordApp {
                     });
                 if let Some(message_id) = unpin {
                     let _ = cmd_tx.send(UiCommand::TogglePin { message_id });
+                }
+                if let Some(message_id) = goto_message {
+                    if let Some(channel_id) = pinned_channel {
+                        state.voice_view = None;
+                        state.confirm_move_call = None;
+                        state.thread_open = None;
+                        state.thread_parent = None;
+                        state.thread_parent_loading = false;
+                        state.thread_loading = false;
+                        state.thread_input.clear();
+                        state.reply_target = None;
+                        state.editing = None;
+                        state.emoji_picker_for = None;
+                        state.input_focus = true;
+                        if state.selected_channel != Some(channel_id) {
+                            state.switch_draft_to(channel_id);
+                            state.select_channel(channel_id);
+                            let _ = cmd_tx.send(UiCommand::SelectChannel { channel_id });
+                        }
+                        state.scroll_to_message = Some(message_id);
+                        state.pinned_messages = None;
+                    }
                 }
                 if !keep_open || close_clicked {
                     state.pinned_messages = None;
@@ -4074,6 +4801,30 @@ impl SharkordApp {
                     state.composer_emoji_open = false;
                 }
             }
+            if state.voice_reaction_full_open {
+                let screen = ctx.screen_rect();
+                let pos = state
+                    .voice_reaction_anchor
+                    .map(|r| egui::pos2(r.center().x, r.top() - 8.0))
+                    .unwrap_or_else(|| {
+                        egui::pos2(screen.center().x, screen.bottom() - 84.0)
+                    });
+                let (picked, close_req) = emoji_picker_ui(
+                    ctx,
+                    state,
+                    &cmd_tx,
+                    &mut images,
+                    "voice_reaction_emoji_picker",
+                    pos,
+                    egui::Align2::CENTER_BOTTOM,
+                );
+                if let Some(code) = picked {
+                    state.voice_reaction_full_open = false;
+                    let _ = cmd_tx.send(UiCommand::SendVoiceReaction { emoji: code });
+                } else if close_req {
+                    state.voice_reaction_full_open = false;
+                }
+            }
         }
         let mut moderate_user: Option<i64> = None;
         if let Some(state) = self.state.as_mut() {
@@ -4087,6 +4838,9 @@ impl SharkordApp {
         self.ui_search_dialog(ctx);
         if let Some(state) = self.state.as_mut() {
             voice_stats_window(ctx, state);
+        }
+        if let Some(state) = self.state.as_mut() {
+            move_call_confirm_window(ctx, state, &cmd_tx);
         }
         if let Some(state) = self.state.as_mut() {
             if let Some(viewer) = state.image_viewer.take() {
@@ -4727,6 +5481,84 @@ fn transport_stats_section(ui: &mut egui::Ui, stats: &VoiceTransportStats) {
         });
 }
 
+/// "Move call here?" confirmation, like the web client shows when the own
+/// user is already in a voice call on another tab or device. Confirming joins
+/// the target channel, which ends the call elsewhere. The modal blocks the rest
+/// of the app until the user answers.
+fn move_call_confirm_window(
+    ctx: &egui::Context,
+    state: &mut SessionState,
+    cmd_tx: &tokio::sync::mpsc::UnboundedSender<UiCommand>,
+) {
+    let Some(prompt) = state.confirm_move_call else {
+        return;
+    };
+    let elsewhere_name = state
+        .channel(prompt.elsewhere_channel_id)
+        .map(|c| c.name.clone())
+        .unwrap_or_else(|| tr!("en anden samtale", "another call").to_string());
+    let width = 420.0_f32.min((ctx.screen_rect().width() - 80.0).max(260.0));
+    let mut confirmed = false;
+    let mut cancelled = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let modal = egui::Modal::new(egui::Id::new("move_call_confirm"))
+        .frame(
+            egui::Frame::new()
+                .fill(SIDEBAR)
+                .rounding(12.0)
+                .stroke(egui::Stroke::new(1.0, BORDER))
+                .inner_margin(egui::Margin::symmetric(20, 18)),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            ui.label(
+                egui::RichText::new(tr!("Flyt opkald hertil?", "Move call here?"))
+                    .strong()
+                    .size(17.0)
+                    .color(TEXT),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(tr_fmt!(
+                    "Du er allerede i {elsewhere_name} i en anden fane eller på en anden enhed. Hvis du deltager her, slutter opkaldet der.",
+                    "You are already in {elsewhere_name} in another tab or on another device. Joining here will end the call there."
+                ))
+                .color(MUTED)
+                .size(13.0),
+            );
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(tr!("Flyt hertil", "Move here"))
+                                .color(WHITE)
+                                .strong(),
+                        )
+                        .fill(BLURPLE),
+                    )
+                    .clicked()
+                {
+                    confirmed = true;
+                }
+                if ui.button(tr!("Annuller", "Cancel")).clicked() {
+                    cancelled = true;
+                }
+            });
+        });
+    // A double-click on a voice channel row opens this prompt on the first
+    // click; the second click lands on the backdrop. Ignore backdrop clicks
+    // for the double-click window so the prompt is not dismissed at once.
+    let double_click_delay =
+        Duration::from_secs_f64(ctx.options(|o| o.input_options.max_double_click_delay));
+    let backdrop_clicked = modal.backdrop_response.clicked()
+        && state.confirm_move_call_at.elapsed() >= double_click_delay;
+    if confirmed {
+        confirm_move_call(state, cmd_tx);
+    } else if cancelled || backdrop_clicked {
+        cancel_move_call(state);
+    }
+}
+
 fn voice_stats_window(ctx: &egui::Context, state: &mut SessionState) {
     if !state.voice_stats_open {
         return;
@@ -4798,10 +5630,10 @@ fn screen_quality_controls(ui: &mut egui::Ui, prefs: &mut Prefs, id_prefix: &str
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new(tr!("Opløsning", "Resolution")).color(MUTED).size(12.0));
         let res_label = format!("{}x{}", prefs.screen_width, prefs.screen_height);
-        egui::ComboBox::from_id_salt((id_prefix, "res"))
+        crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt((id_prefix, "res"))
             .selected_text(res_label)
             .width(106.0)
-            .show_ui(ui, |ui| {
+            .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
                 for (w, h) in [
                     (1280u32, 720u32),
                     (1920, 1080),
@@ -4819,16 +5651,16 @@ fn screen_quality_controls(ui: &mut egui::Ui, prefs: &mut Prefs, id_prefix: &str
                         changed = true;
                     }
                 }
-            })
+            }) })
             .response
             .on_hover_text(
                 tr!("Hvor skarpt skærmbilledet er. Vælg 2560x1440 (1440p) for 1440p.", "How sharp the picture is. Choose 2560x1440 (1440p) for 1440p."),
             );
         ui.label(egui::RichText::new("FPS").color(MUTED).size(12.0));
-        egui::ComboBox::from_id_salt((id_prefix, "fps"))
+        crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt((id_prefix, "fps"))
             .selected_text(prefs.screen_fps.to_string())
             .width(62.0)
-            .show_ui(ui, |ui| {
+            .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
                 for fps in [15u32, 30, 60] {
                     let selected = prefs.screen_fps == fps;
                     if ui
@@ -4840,18 +5672,19 @@ fn screen_quality_controls(ui: &mut egui::Ui, prefs: &mut Prefs, id_prefix: &str
                         changed = true;
                     }
                 }
-            })
+            }) })
             .response
             .on_hover_text(tr!("Hvor mange billeder i sekundet. 60 giver mere flydende video.", "How many frames per second. 60 gives smoother video."));
         ui.label(egui::RichText::new(tr!("Internetbrug", "Internet usage")).color(MUTED).size(12.0));
-        let bitrate = ui
-            .add(
+        let bitrate = crate::widgets::with_combo_style(ui, |ui| {
+            ui.add(
                 egui::DragValue::new(&mut prefs.screen_bitrate_kbps)
                     .range(500..=50_000)
                     .speed(250.0)
                     .suffix(" kbit/s"),
             )
-            .on_hover_text(tr!("Højere tal giver skarpere video, men bruger mere internet.", "Higher numbers give sharper video but use more internet."));
+        })
+        .on_hover_text(tr!("Højere tal giver skarpere video, men bruger mere internet.", "Higher numbers give sharper video but use more internet."));
         if bitrate.changed() {
             changed = true;
         }
@@ -5330,6 +6163,7 @@ enum VoiceBadge {
     Headphones,
     Monitor,
     Camera,
+    Volume,
 }
 
 fn paint_speaker_icon(painter: &egui::Painter, center: egui::Pos2, color: egui::Color32) {
@@ -5357,7 +6191,7 @@ fn paint_speaker_icon(painter: &egui::Painter, center: egui::Pos2, color: egui::
 }
 
 #[derive(Clone, Copy)]
-enum CallIcon {
+pub(crate) enum CallIcon {
     Mic,
     MicOff,
     Headphones,
@@ -5373,10 +6207,92 @@ enum CallIcon {
     Search,
     PanelRight,
     Activity,
+    MessageSquare,
+    SpeakerOff,
+    Smile,
+    Plus,
+    MusicNote,
+    Tv,
 }
 
-/// Draw a 24x24 Lucide-style line icon (the icon set of the Sharkord web UI)
-/// centered at `center`, scaled to `size` pixels.
+const PHONE_OFF_LOWER_FILL: &[[(f32, f32); 3]] = &[
+    [(7.27, 16.73), (10.1, 13.9), (11.24, 14.92)], [(7.27, 16.73), (11.24, 14.92), (12.49, 15.82)], [(7.27, 16.73), (12.49, 15.82), (13.83, 16.57)],
+    [(7.27, 16.73), (13.83, 16.57), (13.95, 16.61)], [(7.27, 16.73), (13.95, 16.61), (14.07, 16.64)], [(7.27, 16.73), (14.07, 16.64), (14.19, 16.66)],
+    [(7.27, 16.73), (14.19, 16.66), (14.31, 16.66)], [(15.05, 16.26), (15.4, 15.8), (15.55, 15.62)], [(15.05, 16.26), (15.55, 15.62), (15.72, 15.46)],
+    [(15.05, 16.26), (15.72, 15.46), (15.9, 15.33)], [(14.96, 16.36), (15.05, 16.26), (15.9, 15.33)], [(14.96, 16.36), (15.9, 15.33), (16.11, 15.21)],
+    [(14.96, 16.36), (16.11, 15.21), (16.32, 15.12)], [(14.96, 16.36), (16.32, 15.12), (16.54, 15.05)], [(14.87, 16.44), (14.96, 16.36), (16.54, 15.05)],
+    [(14.87, 16.44), (16.54, 15.05), (16.77, 15.01)], [(14.87, 16.44), (16.77, 15.01), (17.0, 15.0)], [(14.77, 16.51), (14.87, 16.44), (17.0, 15.0)],
+    [(14.77, 16.51), (17.0, 15.0), (20.0, 15.0)], [(14.67, 16.57), (14.77, 16.51), (20.0, 15.0)], [(14.55, 16.61), (14.67, 16.57), (20.0, 15.0)],
+    [(14.55, 16.61), (20.0, 15.0), (20.26, 15.02)], [(14.55, 16.61), (20.26, 15.02), (20.52, 15.07)], [(14.55, 16.61), (20.52, 15.07), (20.77, 15.15)],
+    [(14.43, 16.64), (14.55, 16.61), (20.77, 15.15)], [(14.43, 16.64), (20.77, 15.15), (21.0, 15.27)], [(14.43, 16.64), (21.0, 15.27), (21.22, 15.41)],
+    [(14.43, 16.64), (21.22, 15.41), (21.41, 15.59)], [(14.43, 16.64), (21.41, 15.59), (21.59, 15.78)], [(14.31, 16.66), (14.43, 16.64), (21.59, 15.78)],
+    [(14.31, 16.66), (21.59, 15.78), (21.73, 16.0)], [(14.31, 16.66), (21.73, 16.0), (21.85, 16.23)], [(14.31, 16.66), (21.85, 16.23), (21.93, 16.48)],
+    [(14.31, 16.66), (21.93, 16.48), (21.98, 16.74)], [(7.27, 16.73), (14.31, 16.66), (21.98, 16.74)], [(7.27, 16.73), (21.98, 16.74), (22.0, 17.0)],
+    [(7.27, 16.73), (22.0, 17.0), (22.0, 20.0)], [(7.27, 16.73), (22.0, 20.0), (21.98, 20.26)], [(7.27, 16.73), (21.98, 20.26), (21.93, 20.52)],
+    [(7.27, 16.73), (21.93, 20.52), (21.85, 20.77)], [(7.27, 16.73), (21.85, 20.77), (21.73, 21.0)], [(7.27, 16.73), (21.73, 21.0), (21.59, 21.22)],
+    [(7.27, 16.73), (21.59, 21.22), (21.41, 21.41)], [(7.27, 16.73), (21.41, 21.41), (21.22, 21.59)], [(7.27, 16.73), (21.22, 21.59), (21.0, 21.73)],
+    [(7.27, 16.73), (21.0, 21.73), (20.77, 21.85)], [(7.27, 16.73), (20.77, 21.85), (20.52, 21.93)], [(7.27, 16.73), (20.52, 21.93), (20.26, 21.98)],
+    [(7.27, 16.73), (20.26, 21.98), (20.0, 22.0)], [(7.27, 16.73), (20.0, 22.0), (17.98, 21.89)], [(7.27, 16.73), (17.98, 21.89), (15.99, 21.55)],
+    [(7.27, 16.73), (15.99, 21.55), (14.05, 20.99)], [(7.27, 16.73), (14.05, 20.99), (12.19, 20.22)], [(7.27, 16.73), (12.19, 20.22), (10.42, 19.24)],
+    [(10.42, 19.24), (8.78, 18.07), (7.27, 16.73)],
+];
+const PHONE_OFF_UPPER_FILL: &[[(f32, f32); 3]] = &[
+    [(7.68, 10.66), (4.76, 13.58), (3.78, 11.81)], [(7.68, 10.66), (3.78, 11.81), (3.01, 9.95)], [(7.68, 10.66), (3.01, 9.95), (2.45, 8.01)],
+    [(7.68, 10.66), (2.45, 8.01), (2.11, 6.02)], [(7.68, 10.66), (2.11, 6.02), (2.0, 4.0)], [(7.68, 10.66), (2.0, 4.0), (2.02, 3.74)],
+    [(7.68, 10.66), (2.02, 3.74), (2.07, 3.48)], [(7.68, 10.66), (2.07, 3.48), (2.15, 3.23)], [(7.68, 10.66), (2.15, 3.23), (2.27, 3.0)],
+    [(7.68, 10.66), (2.27, 3.0), (2.41, 2.78)], [(7.68, 10.66), (2.41, 2.78), (2.59, 2.59)], [(7.68, 10.66), (2.59, 2.59), (2.78, 2.41)],
+    [(7.68, 10.66), (2.78, 2.41), (3.0, 2.27)], [(3.0, 2.27), (3.23, 2.15), (3.48, 2.07)], [(3.0, 2.27), (3.48, 2.07), (3.74, 2.02)],
+    [(3.0, 2.27), (3.74, 2.02), (4.0, 2.0)], [(3.0, 2.27), (4.0, 2.0), (7.0, 2.0)], [(3.0, 2.27), (7.0, 2.0), (7.26, 2.02)],
+    [(3.0, 2.27), (7.26, 2.02), (7.52, 2.07)], [(3.0, 2.27), (7.52, 2.07), (7.77, 2.15)], [(3.0, 2.27), (7.77, 2.15), (8.0, 2.27)],
+    [(3.0, 2.27), (8.0, 2.27), (8.22, 2.41)], [(3.0, 2.27), (8.22, 2.41), (8.41, 2.59)], [(3.0, 2.27), (8.41, 2.59), (8.59, 2.78)],
+    [(3.0, 2.27), (8.59, 2.78), (8.73, 3.0)], [(3.0, 2.27), (8.73, 3.0), (8.85, 3.23)], [(3.0, 2.27), (8.85, 3.23), (8.93, 3.48)],
+    [(3.0, 2.27), (8.93, 3.48), (8.98, 3.74)], [(3.0, 2.27), (8.98, 3.74), (9.0, 4.0)], [(3.0, 2.27), (9.0, 4.0), (9.0, 7.0)],
+    [(3.0, 2.27), (9.0, 7.0), (8.99, 7.23)], [(3.0, 2.27), (8.99, 7.23), (8.95, 7.46)], [(3.0, 2.27), (8.95, 7.46), (8.88, 7.68)],
+    [(3.0, 2.27), (8.88, 7.68), (8.79, 7.89)], [(3.0, 2.27), (8.79, 7.89), (8.67, 8.1)], [(3.0, 2.27), (8.67, 8.1), (8.54, 8.28)],
+    [(3.0, 2.27), (8.54, 8.28), (8.38, 8.45)], [(3.0, 2.27), (8.38, 8.45), (8.2, 8.6)], [(3.0, 2.27), (8.2, 8.6), (7.73, 8.95)],
+    [(3.0, 2.27), (7.73, 8.95), (7.64, 9.03)], [(3.0, 2.27), (7.64, 9.03), (7.55, 9.13)], [(3.0, 2.27), (7.55, 9.13), (7.48, 9.23)],
+    [(3.0, 2.27), (7.48, 9.23), (7.43, 9.34)], [(3.0, 2.27), (7.43, 9.34), (7.38, 9.46)], [(3.0, 2.27), (7.38, 9.46), (7.35, 9.58)],
+    [(3.0, 2.27), (7.35, 9.58), (7.34, 9.7)], [(3.0, 2.27), (7.34, 9.7), (7.34, 9.83)], [(3.0, 2.27), (7.34, 9.83), (7.36, 9.95)],
+    [(3.0, 2.27), (7.36, 9.95), (7.39, 10.07)], [(3.0, 2.27), (7.39, 10.07), (7.44, 10.18)], [(3.0, 2.27), (7.44, 10.18), (7.56, 10.42)],
+    [(3.0, 2.27), (7.56, 10.42), (7.68, 10.66)],
+];
+const PHONE_OFF_LOWER_STROKE: &[(f32, f32)] = &[(10.1, 13.9), (11.24, 14.92), (12.49, 15.82), (13.83, 16.57), (13.95, 16.61), (14.07, 16.64), (14.19, 16.66), (14.31, 16.66), (14.43, 16.64), (14.55, 16.61), (14.67, 16.57), (14.77, 16.51), (14.87, 16.44), (14.96, 16.36), (15.05, 16.26), (15.4, 15.8), (15.55, 15.62), (15.72, 15.46), (15.9, 15.33), (16.11, 15.21), (16.32, 15.12), (16.54, 15.05), (16.77, 15.01), (17.0, 15.0), (20.0, 15.0), (20.26, 15.02), (20.52, 15.07), (20.77, 15.15), (21.0, 15.27), (21.22, 15.41), (21.41, 15.59), (21.59, 15.78), (21.73, 16.0), (21.85, 16.23), (21.93, 16.48), (21.98, 16.74), (22.0, 17.0), (22.0, 20.0), (21.98, 20.26), (21.93, 20.52), (21.85, 20.77), (21.73, 21.0), (21.59, 21.22), (21.41, 21.41), (21.22, 21.59), (21.0, 21.73), (20.77, 21.85), (20.52, 21.93), (20.26, 21.98), (20.0, 22.0), (17.98, 21.89), (15.99, 21.55), (14.05, 20.99), (12.19, 20.22), (10.42, 19.24), (8.78, 18.07), (7.27, 16.73)];
+const PHONE_OFF_UPPER_STROKE: &[(f32, f32)] = &[(4.76, 13.58), (3.78, 11.81), (3.01, 9.95), (2.45, 8.01), (2.11, 6.02), (2.0, 4.0), (2.02, 3.74), (2.07, 3.48), (2.15, 3.23), (2.27, 3.0), (2.41, 2.78), (2.59, 2.59), (2.78, 2.41), (3.0, 2.27), (3.23, 2.15), (3.48, 2.07), (3.74, 2.02), (4.0, 2.0), (7.0, 2.0), (7.26, 2.02), (7.52, 2.07), (7.77, 2.15), (8.0, 2.27), (8.22, 2.41), (8.41, 2.59), (8.59, 2.78), (8.73, 3.0), (8.85, 3.23), (8.93, 3.48), (8.98, 3.74), (9.0, 4.0), (9.0, 7.0), (8.99, 7.23), (8.95, 7.46), (8.88, 7.68), (8.79, 7.89), (8.67, 8.1), (8.54, 8.28), (8.38, 8.45), (8.2, 8.6), (7.73, 8.95), (7.64, 9.03), (7.55, 9.13), (7.48, 9.23), (7.43, 9.34), (7.38, 9.46), (7.35, 9.58), (7.34, 9.7), (7.34, 9.83), (7.36, 9.95), (7.39, 10.07), (7.44, 10.18), (7.56, 10.42), (7.68, 10.66)];
+
+
+/// Filled Lucide 1.70 `phone-off` icon, copied from the web client's
+/// hang-up button (`<PhoneOff fill="currentColor" />` in ControlsBar).
+/// The handset halves are filled triangles sampled from the SVG arcs, then
+/// stroked, and the slash is drawn with round caps.
+fn paint_phone_off(painter: &egui::Painter, center: egui::Pos2, s: f32, color: egui::Color32) {
+    let pt = |x: f32, y: f32| egui::pos2(center.x + (x - 12.0) * s, center.y + (y - 12.0) * s);
+    let mut mesh = egui::Mesh::default();
+    for tris in [PHONE_OFF_LOWER_FILL, PHONE_OFF_UPPER_FILL] {
+        for tri in tris {
+            let base = mesh.vertices.len() as u32;
+            for &(x, y) in tri {
+                mesh.colored_vertex(pt(x, y), color);
+            }
+            mesh.add_triangle(base, base + 1, base + 2);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    let stroke = egui::Stroke::new((2.0 * s).max(1.25), color);
+    for outline in [PHONE_OFF_LOWER_STROKE, PHONE_OFF_UPPER_STROKE] {
+        let points: Vec<egui::Pos2> = outline.iter().map(|&(x, y)| pt(x, y)).collect();
+        painter.add(egui::Shape::line(points, stroke));
+    }
+    let (a, b) = (pt(22.0, 2.0), pt(2.0, 22.0));
+    painter.line_segment([a, b], stroke);
+    let cap = (stroke.width * 0.5).max(0.6);
+    painter.circle_filled(a, cap, color);
+    painter.circle_filled(b, cap, color);
+}
+
+/// Draw a 24x24 Lucide icon (the icon set of the Sharkord web UI) centered at
+/// `center`, scaled to `size` pixels. The line icons match Lucide's outline
+/// set; `PhoneOff` uses the exact filled Lucide 1.70 shape the web hang-up
+/// button renders.
 fn paint_call_icon(
     painter: &egui::Painter,
     center: egui::Pos2,
@@ -5467,26 +6383,7 @@ fn paint_call_icon(
             monitor();
             slash();
         }
-        CallIcon::PhoneOff => {
-            // Receiver cut in two by the diagonal line, like lucide phone-off.
-            poly(&[
-                (2.4, 4.8),
-                (2.4, 2.4),
-                (4.8, 2.4),
-                (8.8, 5.5),
-                (8.8, 7.8),
-                (7.4, 9.0),
-            ]);
-            poly(&[
-                (21.6, 19.2),
-                (21.6, 21.6),
-                (19.2, 21.6),
-                (15.2, 18.5),
-                (15.2, 16.2),
-                (16.6, 15.0),
-            ]);
-            line((22.0, 2.0), (2.0, 22.0));
-        }
+        CallIcon::PhoneOff => paint_phone_off(painter, center, s, color),
         CallIcon::Speaker => {
             closed(&[
                 (11.0, 4.6),
@@ -5544,6 +6441,46 @@ fn paint_call_icon(
                 (2.0, 12.0),
             ]);
         }
+        CallIcon::MessageSquare => {
+            rrect(3.5, 4.0, 17.0, 13.0, 2.5);
+            line((8.0, 17.0), (7.0, 21.0));
+            line((7.0, 21.0), (12.5, 17.0));
+            line((7.0, 9.0), (17.0, 9.0));
+            line((7.0, 12.5), (14.0, 12.5));
+        }
+        CallIcon::SpeakerOff => {
+            closed(&[
+                (11.0, 4.6),
+                (6.2, 7.8),
+                (3.0, 7.8),
+                (3.0, 16.2),
+                (6.2, 16.2),
+                (11.0, 19.4),
+            ]);
+            line((15.0, 9.0), (21.0, 15.0));
+            line((21.0, 9.0), (15.0, 15.0));
+        }
+        CallIcon::Smile => {
+            circle_arc(12.0, 12.0, 9.0, 0.0, std::f32::consts::TAU, 28);
+            painter.circle_filled(p(8.5, 9.5), (1.1 * s).max(1.0), color);
+            painter.circle_filled(p(15.5, 9.5), (1.1 * s).max(1.0), color);
+            circle_arc(12.0, 12.0, 4.6, 0.35, std::f32::consts::PI - 0.35, 12);
+        }
+        CallIcon::Plus => {
+            line((12.0, 5.0), (12.0, 19.0));
+            line((5.0, 12.0), (19.0, 12.0));
+        }
+        CallIcon::MusicNote => {
+            circle_arc(6.0, 18.0, 3.0, 0.0, std::f32::consts::TAU, 18);
+            circle_arc(18.0, 16.0, 3.0, 0.0, std::f32::consts::TAU, 18);
+            line((9.0, 18.0), (9.0, 5.0));
+            line((9.0, 5.0), (21.0, 3.0));
+            line((21.0, 3.0), (21.0, 16.0));
+        }
+        CallIcon::Tv => {
+            rrect(2.0, 7.0, 20.0, 14.0, 2.0);
+            poly(&[(17.0, 2.0), (12.0, 7.0), (7.0, 2.0)]);
+        }
     }
 }
 
@@ -5576,6 +6513,22 @@ fn voice_header_button(
     resp.on_hover_text(tooltip)
 }
 
+fn plugin_topbar_buttons(
+    ui: &mut egui::Ui,
+    state: &mut SessionState,
+    cmd_tx: &tokio::sync::mpsc::UnboundedSender<UiCommand>,
+) {
+    if !has_permission(&state.permissions, "USE_PLUGINS") {
+        state.plugin_ui.close();
+        return;
+    }
+    let vc = state.local_voice_channel;
+    let plugin_ui = &mut state.plugin_ui;
+    crate::plugins::topbar_buttons(ui, plugin_ui, vc, cmd_tx, |ui, icon, active, tip| {
+        voice_header_button(ui, icon, active, tip)
+    });
+}
+
 /// 32x32 icon button in the floating call bar (web client style). When
 /// `active` is set the button gets the web client's tinted active look
 /// (red for muted audio, green for camera, blue for screen sharing).
@@ -5585,24 +6538,31 @@ fn call_bar_button(
     id: &str,
     icon: CallIcon,
     active: Option<egui::Color32>,
+    enabled: bool,
     tooltip: &str,
 ) -> bool {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
     let resp = ui
-        .interact(
-            rect,
-            ui.id().with(("voice_call_btn", id)),
-            egui::Sense::click(),
-        )
+        .interact(rect, ui.id().with(("voice_call_btn", id)), sense)
         .on_hover_text(tooltip);
-    let hovered = resp.hovered();
-    let (fill, icon_color) = match active {
-        Some(color) => {
-            (tint(color, if hovered { 77 } else { 51 }), color)
+    let hovered = enabled && resp.hovered();
+    let (fill, icon_color) = if !enabled {
+        match active {
+            Some(color) => (tint(color, 26), tint(color, 140)),
+            None => (egui::Color32::TRANSPARENT, WEB_MUTED),
         }
-        None => (
-            if hovered { WEB_HOVER } else { egui::Color32::TRANSPARENT },
-            WEB_TEXT,
-        ),
+    } else {
+        match active {
+            Some(color) => (tint(color, if hovered { 77 } else { 51 }), color),
+            None => (
+                if hovered { WEB_HOVER } else { egui::Color32::TRANSPARENT },
+                WEB_TEXT,
+            ),
+        }
     };
     if fill != egui::Color32::TRANSPARENT {
         ui.painter().rect_filled(rect, 5.0, fill);
@@ -5611,7 +6571,7 @@ fn call_bar_button(
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp.clicked()
+    enabled && resp.clicked()
 }
 
 /// 32x32 quick button in the sidebar voice panel (camera / screen share),
@@ -5698,6 +6658,7 @@ fn paint_voice_badge(
         (VoiceBadge::Monitor, true) => CallIcon::MonitorOff,
         (VoiceBadge::Camera, false) => CallIcon::Video,
         (VoiceBadge::Camera, true) => CallIcon::VideoOff,
+        (VoiceBadge::Volume, _) => CallIcon::SpeakerOff,
     };
     paint_call_icon(painter, center, 15.0, icon, color);
 }
@@ -5710,6 +6671,7 @@ fn voice_channel_row(
     joined: bool,
     name: &str,
     elapsed: Option<&str>,
+    unread: u64,
 ) -> egui::Response {
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
@@ -5737,7 +6699,35 @@ fn voice_channel_row(
     let time_w = elapsed
         .map(|t| t.chars().count() as f32 * 7.2 + 10.0)
         .unwrap_or(0.0);
-    let max_chars = ((rect.width() - 30.0 - time_w - 8.0) / 7.4).max(4.0) as usize;
+    let unread_label = if unread > 99 {
+        "99+".to_string()
+    } else {
+        unread.to_string()
+    };
+    let unread_w = if unread > 0 {
+        let label_chars = unread_label.chars().count() as f32;
+        let w = (label_chars * 6.4 + 10.0).max(18.0);
+        let badge = egui::Rect::from_min_size(
+            egui::pos2(
+                rect.right() - 8.0 - time_w - w,
+                rect.center().y - 9.0,
+            ),
+            egui::vec2(w, 18.0),
+        );
+        painter.rect_filled(badge, 9.0, BLURPLE);
+        painter.text(
+            badge.center(),
+            egui::Align2::CENTER_CENTER,
+            &unread_label,
+            egui::FontId::proportional(10.5),
+            WHITE,
+        );
+        w + 6.0
+    } else {
+        0.0
+    };
+    let max_chars =
+        ((rect.width() - 30.0 - time_w - unread_w - 8.0) / 7.4).max(4.0) as usize;
     painter.text(
         egui::pos2(rect.left() + 30.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
@@ -5755,6 +6745,70 @@ fn voice_channel_row(
         );
     }
     resp
+}
+
+/// Join a voice channel right away with the mute choices made before joining,
+/// and show the call view.
+fn join_voice_now(
+    state: &mut SessionState,
+    cmd_tx: &tokio::sync::mpsc::UnboundedSender<UiCommand>,
+    channel_id: i64,
+) {
+    state.confirm_move_call = None;
+    state.error = None;
+    state.voice_view = Some(channel_id);
+    // Already in this channel, or a join for it is on the way: a second click
+    // (for example the second half of a double-click) must not join twice.
+    if state.local_voice_channel == Some(channel_id) || state.joining_voice_to(channel_id) {
+        return;
+    }
+    state.joining_voice = Some((channel_id, Instant::now()));
+    let _ = cmd_tx.send(UiCommand::JoinVoice {
+        channel_id,
+        mic_muted: state.pending_mic_muted,
+        sound_muted: state.pending_sound_muted,
+    });
+}
+
+/// Join a voice channel from a click. When the own user is already in a call
+/// on another tab or device, ask first because joining here ends that call.
+fn request_join_voice(
+    state: &mut SessionState,
+    cmd_tx: &tokio::sync::mpsc::UnboundedSender<UiCommand>,
+    channel_id: i64,
+) {
+    // In this channel, or already joining it from here: another click (or the
+    // second click of a double-click) only makes sure the call view is shown.
+    if state.local_voice_channel == Some(channel_id) || state.joining_voice_to(channel_id) {
+        state.voice_view = Some(channel_id);
+        return;
+    }
+    if state.local_voice_channel.is_none() {
+        if let Some(elsewhere) = state.own_voice_channel() {
+            state.confirm_move_call = Some(MoveCallPrompt {
+                target_channel_id: channel_id,
+                elsewhere_channel_id: elsewhere,
+            });
+            state.confirm_move_call_at = Instant::now();
+            return;
+        }
+    }
+    join_voice_now(state, cmd_tx, channel_id);
+}
+
+/// The user accepted "move call here": join the target channel.
+fn confirm_move_call(
+    state: &mut SessionState,
+    cmd_tx: &tokio::sync::mpsc::UnboundedSender<UiCommand>,
+) {
+    if let Some(prompt) = state.confirm_move_call.take() {
+        join_voice_now(state, cmd_tx, prompt.target_channel_id);
+    }
+}
+
+/// The user dismissed "move call here": stay where they are.
+fn cancel_move_call(state: &mut SessionState) {
+    state.confirm_move_call = None;
 }
 
 fn channel_row(
@@ -5778,6 +6832,7 @@ fn channel_row(
         .on_hover_text(format!("#{}", channel.name));
         if resp.clicked() && !selected {
             state.voice_view = None;
+            state.switch_draft_to(channel.id);
             state.select_channel(channel.id);
             state.editing = None;
             state.emoji_picker_for = None;
@@ -5787,6 +6842,7 @@ fn channel_row(
             state.thread_loading = false;
             state.scroll_to_message = None;
             state.confirm_delete_message = None;
+            state.confirm_move_call = None;
             state.pinned_messages = None;
             state.input_focus = true;
             state.error = None;
@@ -5798,7 +6854,7 @@ fn channel_row(
         let joined = state.local_voice_channel == Some(channel.id);
         let selected = state.voice_view == Some(channel.id)
             || state.selected_channel == Some(channel.id);
-        let members: Vec<(i64, String, egui::Color32, bool, bool, bool, bool)> = state
+        let members: Vec<(i64, String, egui::Color32, bool, bool, bool, bool, bool)> = state
             .voice_members(channel.id)
             .into_iter()
             .map(|(user_id, st)| {
@@ -5806,10 +6862,11 @@ fn channel_row(
                     user_id,
                     state.user_name(user_id),
                     user_profile_color(state, user_id),
-                    st.mic_muted || st.server_muted,
+                    st.mic_muted,
+                    st.server_muted,
                     st.sound_muted,
-                    st.sharing_screen,
                     st.webcam_enabled,
+                    st.sharing_screen,
                 )
             })
             .collect();
@@ -5818,30 +6875,40 @@ fn channel_row(
         } else {
             None
         };
+        let unread = state.unread.get(&channel.id).copied().unwrap_or(0).max(0) as u64;
         let resp = voice_channel_row(
             ui,
             selected,
             joined,
             &channel.name,
             elapsed.as_deref(),
+            unread,
         )
         .on_hover_text(if joined {
             tr!("Du er i denne stemmekanal", "You are in this voice channel")
         } else {
             tr!("Klik for at deltage", "Click to join")
         });
+        // A single click joins. The second release of a double-click counts as
+        // a click too; the join guard ignores the repeat.
         if resp.clicked() {
-            state.voice_view = Some(channel.id);
-            if !joined {
-                state.error = None;
-                let _ = cmd_tx.send(UiCommand::JoinVoice {
-                    channel_id: channel.id,
-                    mic_muted: state.pending_mic_muted,
-                    sound_muted: state.pending_sound_muted,
-                });
+            if joined {
+                state.voice_view = Some(channel.id);
+            } else {
+                request_join_voice(state, cmd_tx, channel.id);
             }
         }
-        for (id, name, color, mic_muted, sound_muted, sharing_screen, webcam_enabled) in members {
+        for (
+            id,
+            name,
+            color,
+            mic_muted,
+            server_muted,
+            sound_muted,
+            webcam_enabled,
+            sharing_screen,
+        ) in members
+        {
             let clickable = !state.is_deleted_user(id);
             let sense = if clickable {
                 egui::Sense::click()
@@ -5883,24 +6950,44 @@ fn channel_row(
                     MUTED
                 },
             );
-            let badges: Vec<(VoiceBadge, egui::Color32, bool)> = vec![
-                (
-                    VoiceBadge::Mic,
-                    if mic_muted { RED } else { VOICE_ON },
-                    mic_muted,
-                ),
-                (
-                    VoiceBadge::Headphones,
-                    if sound_muted { RED } else { VOICE_ON },
-                    sound_muted,
-                ),
-            ];
-            let mut badges = badges;
+            let locally_muted = state.local_voice_channel == Some(channel.id)
+                && id != state.own_user_id
+                && state
+                    .prefs
+                    .user_volumes
+                    .get(&id.to_string())
+                    .is_some_and(|v| *v <= 0.001);
+            let mut badges: Vec<(VoiceBadge, egui::Color32, bool)> = Vec::new();
+            if locally_muted {
+                badges.push((VoiceBadge::Volume, RED, true));
+            }
+            badges.push((
+                VoiceBadge::Mic,
+                if mic_muted {
+                    if server_muted {
+                        egui::Color32::from_rgb(249, 115, 22)
+                    } else {
+                        RED
+                    }
+                } else {
+                    VOICE_ON
+                },
+                mic_muted,
+            ));
+            badges.push((
+                VoiceBadge::Headphones,
+                if sound_muted { RED } else { VOICE_ON },
+                sound_muted,
+            ));
+            if webcam_enabled {
+                badges.push((
+                    VoiceBadge::Camera,
+                    egui::Color32::from_rgb(59, 130, 246),
+                    false,
+                ));
+            }
             if sharing_screen {
                 badges.push((VoiceBadge::Monitor, SHARE_PURPLE, false));
-            }
-            if webcam_enabled {
-                badges.push((VoiceBadge::Camera, VOICE_ON, false));
             }
             let mut cx = rect.right() - 15.0;
             for (kind, col, crossed) in badges.iter().rev() {
@@ -5914,11 +7001,16 @@ fn channel_row(
                 cx -= 17.0;
             }
             let mut tip = Vec::new();
-            tip.push(if mic_muted {
+            tip.push(if mic_muted && server_muted {
+                tr!("Dæmpet af en moderator", "Muted by a moderator")
+            } else if mic_muted {
                 tr!("Mikrofon slået fra", "Microphone muted")
             } else {
                 tr!("Mikrofonen er slået til", "Microphone unmuted")
             });
+            if locally_muted {
+                tip.push(tr!("Lyd slået fra lokalt", "Muted locally"));
+            }
             tip.push(if sound_muted {
                 tr!("Lyd slået fra", "Sound muted")
             } else {
@@ -6211,15 +7303,15 @@ fn render_share_picker(
                         .iter()
                         .map(|a| (a.pid, a.name.clone()))
                         .collect();
-                    egui::ComboBox::from_id_salt("share-audio-source")
+                    crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt("share-audio-source")
                         .selected_text(selected)
                         .width(210.0)
-                        .show_ui(ui, |ui| {
+                        .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
                             ui.selectable_value(&mut state.share_audio_pid, None, tr!("Hele systemet", "Entire system"));
                             for (pid, name) in apps {
                                 ui.selectable_value(&mut state.share_audio_pid, Some(pid), name);
                             }
-                        })
+                        }) })
                         .response
                         .on_hover_text(
                             tr!("Al systemlyd undtagen Sharkord. Vælg et spil eller en app for kun at dele dens lyd.", "All system audio except Sharkord. Choose a game or app to share only its audio."),
@@ -6356,7 +7448,7 @@ fn render_voice_view(
         .and_then(|m| m.get(&own_user_id))
         .cloned()
         .unwrap_or_default();
-    let mut members: Vec<(i64, String, egui::Color32, bool, bool, bool, bool)> = state
+    let mut members: Vec<(i64, String, egui::Color32, bool, bool, bool, bool, bool)> = state
         .voice_members(channel_id)
         .into_iter()
         .map(|(id, st)| {
@@ -6364,7 +7456,8 @@ fn render_voice_view(
                 id,
                 state.user_name(id),
                 user_profile_color(state, id),
-                st.mic_muted || st.server_muted,
+                st.mic_muted,
+                st.server_muted,
                 st.sound_muted,
                 st.webcam_enabled,
                 st.sharing_screen,
@@ -6372,10 +7465,13 @@ fn render_voice_view(
         })
         .collect();
     let total_members = members.len();
-    if state.prefs.hide_non_video_participants {
-        members.retain(|m| m.5 || m.6);
-    }
     let mut frames = std::mem::take(&mut state.voice_frames);
+    // Like the web client, only hide non-video participants when somebody is
+    // actually sharing video; otherwise the whole call would go blank.
+    let has_any_video = members.iter().any(|m| m.6 || m.7) || !frames.is_empty();
+    if state.prefs.hide_non_video_participants && has_any_video {
+        members.retain(|m| m.6 || m.7);
+    }
     let mut frame_keys: Vec<String> = frames.keys().cloned().collect();
     if state.prefs.hide_own_screen_share {
         frame_keys.retain(|k| k != "own-screen");
@@ -6442,8 +7538,24 @@ fn render_voice_view(
                 let strip = ui.available_rect_before_wrap();
                 // Controls card, then a separate red hang-up button to its
                 // right, like the web client's call bar.
-                let bar_w =
-                    6.0 + 32.0 + 8.0 + 32.0 + 8.0 + 2.0 + 8.0 + 32.0 + 8.0 + 32.0 + 6.0;
+                let reactions_enabled =
+                    has_permission(&state.permissions, "SEND_VOICE_REACTION");
+                let bar_w = 6.0
+                    + 32.0
+                    + 8.0
+                    + 32.0
+                    + 8.0
+                    + 2.0
+                    + 8.0
+                    + 32.0
+                    + 8.0
+                    + 32.0
+                    + 6.0
+                    + if reactions_enabled {
+                        8.0 + 2.0 + 8.0 + 32.0
+                    } else {
+                        0.0
+                    };
                 let hang_w = 44.0;
                 let gap = 8.0;
                 let total_w = bar_w + gap + hang_w;
@@ -6466,9 +7578,11 @@ fn render_voice_view(
                 let by = bar.top() + (bar_h - 32.0) / 2.0;
                 let mut x = bar.left() + 6.0;
 
-                // Microphone (red when muted).
+                // Microphone (red when muted). Disabled while deafened or
+                // muted by a moderator, like the web client.
                 let mic_rect =
                     egui::Rect::from_min_size(egui::pos2(x, by), egui::vec2(32.0, 32.0));
+                let mic_enabled = !own_state.sound_muted && !own_state.server_muted;
                 if call_bar_button(
                     ui,
                     mic_rect,
@@ -6483,13 +7597,31 @@ fn render_voice_view(
                     } else {
                         None
                     },
-                    if own_state.mic_muted {
+                    mic_enabled,
+                    if own_state.server_muted {
+                        tr!(
+                            "Du er muted af en moderator",
+                            "You are muted by a moderator"
+                        )
+                    } else if own_state.sound_muted {
+                        tr!(
+                            "Slå lyden til for at bruge mikrofonen",
+                            "Undeafen to use the microphone"
+                        )
+                    } else if own_state.mic_muted {
                         tr!("Slå mikrofonen til", "Unmute microphone")
                     } else {
                         tr!("Slå mikrofonen fra", "Mute microphone")
                     },
                 ) {
-                    update = Some((!own_state.mic_muted, own_state.sound_muted));
+                    if let Some(next) = toggle_mic_state(
+                        own_state.mic_muted,
+                        own_state.sound_muted,
+                        own_state.server_muted,
+                        &state.prefs,
+                    ) {
+                        update = Some(next);
+                    }
                 }
                 x += 32.0 + 8.0;
 
@@ -6510,13 +7642,20 @@ fn render_voice_view(
                     } else {
                         None
                     },
+                    true,
                     if own_state.sound_muted {
                         tr!("Slå lyden til", "Unmute sound")
                     } else {
                         tr!("Slå lyden fra", "Mute sound")
                     },
                 ) {
-                    update = Some((own_state.mic_muted, !own_state.sound_muted));
+                    update = Some(toggle_sound_state(
+                        own_state.mic_muted,
+                        own_state.sound_muted,
+                        own_state.server_muted,
+                        &mut state.deafen_restores_mic,
+                        &state.prefs,
+                    ));
                 }
                 x += 32.0 + 8.0;
 
@@ -6545,6 +7684,7 @@ fn render_voice_view(
                     } else {
                         None
                     },
+                    true,
                     if own_state.webcam_enabled {
                         tr!("Slå kameraet fra", "Turn camera off")
                     } else {
@@ -6572,6 +7712,7 @@ fn render_voice_view(
                     } else {
                         None
                     },
+                    true,
                     if own_state.sharing_screen {
                         tr!("Stop skærmdelingen", "Stop screen sharing")
                     } else {
@@ -6579,6 +7720,39 @@ fn render_voice_view(
                     },
                 ) {
                     toggle_my_screen_share(state, cmd_tx, own_state.sharing_screen);
+                }
+
+                // Reactions, like the web client's call bar (connected users
+                // with SEND_VOICE_REACTION only).
+                if reactions_enabled {
+                    x += 32.0 + 8.0;
+                    painter.rect_filled(
+                        egui::Rect::from_min_size(egui::pos2(x, by), egui::vec2(2.0, 32.0)),
+                        0.0,
+                        WEB_BORDER,
+                    );
+                    x += 2.0 + 8.0;
+                    let react_rect =
+                        egui::Rect::from_min_size(egui::pos2(x, by), egui::vec2(32.0, 32.0));
+                    if call_bar_button(
+                        ui,
+                        react_rect,
+                        "voice_reactions",
+                        CallIcon::Smile,
+                        None,
+                        true,
+                        if state.voice_reaction_picker_open {
+                            tr!("Luk stemmereaktioner", "Close voice reactions")
+                        } else {
+                            tr!("Send en stemmereaktion", "Send a voice reaction")
+                        },
+                    ) {
+                        state.voice_reaction_full_open = false;
+                        state.voice_reaction_picker_open = !state.voice_reaction_picker_open;
+                        state.voice_options_open = false;
+                        state.audio_controls_open = false;
+                    }
+                    state.voice_reaction_anchor = Some(react_rect);
                 }
 
                 // Separate red hang-up button, as tall as the controls card.
@@ -6624,6 +7798,7 @@ fn render_voice_view(
     // Call stage, like the web client: dark background, a 12 px gutter and
     // bordered cards; a lone participant is a small avatar in the centre.
     let mut pending_popover: Option<(i64, egui::Pos2)> = None;
+    let mut reaction_centers: HashMap<i64, egui::Pos2> = HashMap::new();
     egui::Frame::none()
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
@@ -6663,7 +7838,7 @@ fn render_voice_view(
                         h = max_h;
                     }
                     let w = (h * aspect).min(card_w - 20.0);
-                    egui::Frame::none()
+                    let frame_card = egui::Frame::none()
                         .fill(WEB_CARD)
                         .stroke(egui::Stroke::new(1.0, WEB_BORDER))
                         .rounding(6.0)
@@ -6684,6 +7859,16 @@ fn render_voice_view(
                                 }
                             });
                         });
+                    let card_user = if key == "own-screen" || key == "own-camera" {
+                        Some(state.own_user_id)
+                    } else {
+                        key.strip_prefix("screen:")
+                            .or_else(|| key.strip_prefix("video:"))
+                            .and_then(|rest| rest.parse::<i64>().ok())
+                    };
+                    if let Some(uid) = card_user {
+                        reaction_centers.insert(uid, frame_card.response.rect.center());
+                    }
                     ui.add_space(spacing);
                 }
             } else if members.is_empty() {
@@ -6731,7 +7916,16 @@ fn render_voice_view(
                     .show(ui, |ui| {
                         for (
                             i,
-                            (id, name, color, mic_muted, sound_muted, _webcam, _sharing),
+                            (
+                                id,
+                                name,
+                                color,
+                                mic_muted,
+                                server_muted,
+                                sound_muted,
+                                webcam_enabled,
+                                sharing_screen,
+                            ),
                         ) in members.iter().enumerate()
                         {
                             let banner_url = if state.prefs.display_user_banners {
@@ -6803,15 +7997,83 @@ fn render_voice_view(
                                         },
                                     );
                                 });
+                            reaction_centers.insert(*id, tile.response.rect.center());
+                            // Bottom-left status badges and name, like the web voice card.
+                            {
+                                let rect = tile.response.rect;
+                                let clip_painter = ui.painter().with_clip_rect(rect);
+                                let mut bx = rect.left() + 10.0;
+                                let by = rect.bottom() - 12.0;
+                                let mut badges: Vec<(VoiceBadge, egui::Color32, bool)> =
+                                    Vec::new();
+                                if *sound_muted {
+                                    badges.push((VoiceBadge::Headphones, RED, true));
+                                } else if *mic_muted {
+                                    badges.push((
+                                        VoiceBadge::Mic,
+                                        if *server_muted {
+                                            egui::Color32::from_rgb(251, 146, 60)
+                                        } else {
+                                            RED
+                                        },
+                                        true,
+                                    ));
+                                }
+                                if *webcam_enabled {
+                                    badges.push((
+                                        VoiceBadge::Camera,
+                                        egui::Color32::from_rgb(190, 190, 195),
+                                        false,
+                                    ));
+                                }
+                                if *sharing_screen {
+                                    badges.push((VoiceBadge::Monitor, SHARE_PURPLE, false));
+                                }
+                                for (kind, col, crossed) in &badges {
+                                    paint_voice_badge(
+                                        &clip_painter,
+                                        egui::pos2(bx + 6.0, by),
+                                        *kind,
+                                        *col,
+                                        *crossed,
+                                    );
+                                    bx += 16.0;
+                                }
+                                if bx > rect.left() + 10.0 {
+                                    bx += 2.0;
+                                }
+                                let max_w = (rect.right() - 8.0 - bx).max(0.0);
+                                if max_w > 12.0 {
+                                    let max_chars = ((max_w / 6.2).floor() as usize).max(1);
+                                    clip_painter.text(
+                                        egui::pos2(bx, by),
+                                        egui::Align2::LEFT_CENTER,
+                                        truncate_chars(name, max_chars),
+                                        egui::FontId::proportional(11.5),
+                                        WEB_TEXT,
+                                    );
+                                }
+                            }
                             let mut tip = vec![name.clone()];
                             if *id == own_user_id {
                                 tip.push(tr!("dig", "you").to_string());
                             }
                             if *mic_muted {
-                                tip.push(tr!("mikrofon fra", "mic off").to_string());
+                                tip.push(if *server_muted {
+                                    tr!("dæmpet af en moderator", "muted by a moderator")
+                                        .to_string()
+                                } else {
+                                    tr!("mikrofon fra", "mic off").to_string()
+                                });
                             }
                             if *sound_muted {
                                 tip.push(tr!("lyd fra", "sound off").to_string());
+                            }
+                            if *webcam_enabled {
+                                tip.push(tr!("kamera til", "camera on").to_string());
+                            }
+                            if *sharing_screen {
+                                tip.push(tr!("deler skærm", "sharing screen").to_string());
                             }
                             let tip = tip.join(" · ");
                             if !state.is_deleted_user(*id) {
@@ -6845,8 +8107,54 @@ fn render_voice_view(
     if let Some((id, pos)) = pending_popover {
         open_user_popover(state, id, pos, egui::Align2::LEFT_TOP);
     }
+    // Floating voice reactions over the reacting user's card (web: 2.6 s rise).
+    if !state.voice_reactions.is_empty() {
+        state
+            .voice_reactions
+            .retain(|r| r.started.elapsed() < Duration::from_millis(2600));
+        if !state.voice_reactions.is_empty() {
+            ui.ctx().request_repaint();
+        }
+        let stage_center = full_area.center();
+        let clip_painter = ui.painter().with_clip_rect(full_area);
+        let mut per_user_slot: HashMap<i64, usize> = HashMap::new();
+        for burst in &state.voice_reactions {
+            let t = burst.started.elapsed().as_secs_f32().min(2.6);
+            let slot = {
+                let entry = per_user_slot.entry(burst.user_id).or_insert(0);
+                let s = *entry;
+                *entry += 1;
+                s
+            };
+            let base = reaction_centers
+                .get(&burst.user_id)
+                .copied()
+                .unwrap_or(stage_center);
+            let drift = (((burst.user_id * 37) % 41) as f32 - 20.0) * (t / 2.6);
+            let dx = drift + slot as f32 * 26.0;
+            let rise = 14.0 + t * 34.0 + slot as f32 * 8.0;
+            let alpha = if t < 1.9 {
+                1.0
+            } else {
+                ((2.6 - t) / 0.7).clamp(0.0, 1.0)
+            };
+            let pop = if t < 0.16 {
+                0.65 + 0.35 * (t / 0.16)
+            } else {
+                1.0
+            };
+            let color = egui::Color32::from_rgba_unmultiplied(255, 255, 255, (alpha * 255.0) as u8);
+            clip_painter.text(
+                egui::pos2(base.x + dx, base.y - rise),
+                egui::Align2::CENTER_CENTER,
+                emoji_display(&burst.emoji),
+                egui::FontId::proportional(38.0 * pop),
+                color,
+            );
+        }
+    }
     state.voice_frames = frames;
-    render_voice_popups(ui.ctx(), state, channel_id, cmd_tx);
+    render_voice_popups(ui.ctx(), state, channel_id, cmd_tx, images);
 
     if !joined {
         ui.add_space(6.0);
@@ -6865,18 +8173,15 @@ fn render_voice_view(
                 .on_hover_text(tr!("Prøv at deltage igen", "Try joining again"))
                 .clicked()
             {
-                state.error = None;
-                let _ = cmd_tx.send(UiCommand::JoinVoice {
-                    channel_id,
-                    mic_muted: state.pending_mic_muted,
-                    sound_muted: state.pending_sound_muted,
-                });
+                request_join_voice(state, cmd_tx, channel_id);
             }
             let mut pending_mic = state.pending_mic_muted;
             let mut pending_sound = state.pending_sound_muted;
+            let mut restore_mic = state.deafen_restores_mic;
             ui.horizontal(|ui| {
                 if ui
-                    .add(
+                    .add_enabled(
+                        !pending_sound,
                         egui::Button::new(if pending_mic {
                             tr!("Mikrofon fra", "Microphone off")
                         } else {
@@ -6884,10 +8189,18 @@ fn render_voice_view(
                         })
                         .fill(if pending_mic { RED_BG } else { CARD }),
                     )
+                    .on_disabled_hover_text(tr!(
+                        "Slå lyden til for at bruge mikrofonen",
+                        "Undeafen to use the microphone"
+                    ))
                     .on_hover_text(tr!("Vælg om din mikrofon skal være slået fra, når du deltager", "Choose whether your microphone is muted when you join"))
                     .clicked()
                 {
-                    pending_mic = !pending_mic;
+                    if let Some(next) =
+                        toggle_mic_state(pending_mic, pending_sound, false, &state.prefs)
+                    {
+                        pending_mic = next.0;
+                    }
                 }
                 if ui
                     .add(
@@ -6901,11 +8214,20 @@ fn render_voice_view(
                     .on_hover_text(tr!("Vælg om du vil høre lyd, når du deltager", "Choose whether you hear sound when you join"))
                     .clicked()
                 {
-                    pending_sound = !pending_sound;
+                    let (mic, sound) = toggle_sound_state(
+                        pending_mic,
+                        pending_sound,
+                        false,
+                        &mut restore_mic,
+                        &state.prefs,
+                    );
+                    pending_mic = mic;
+                    pending_sound = sound;
                 }
             });
             state.pending_mic_muted = pending_mic;
             state.pending_sound_muted = pending_sound;
+            state.deafen_restores_mic = restore_mic;
         });
     }
     if let Some((mic_muted, sound_muted)) = update {
@@ -6958,10 +8280,10 @@ fn voice_popover_area(
         .order(egui::Order::Foreground)
         .fixed_pos(pos)
         .show(ctx, |ui| {
-            egui::Frame::none()
+            egui::Frame::new()
                 .fill(WEB_CARD)
-                .stroke(egui::Stroke::new(1.0, WEB_BORDER))
-                .rounding(8.0)
+                .stroke(egui::Stroke::new(1.0_f32, WEB_BORDER))
+                .corner_radius(6.0)
                 .inner_margin(egui::Margin::same(16))
                 .show(ui, |ui| {
                     ui.set_width(width - 32.0);
@@ -6980,7 +8302,135 @@ fn render_voice_popups(
     state: &mut SessionState,
     channel_id: i64,
     cmd_tx: &tokio::sync::mpsc::UnboundedSender<UiCommand>,
+    images: &mut ImageCache,
 ) {
+    if state.voice_reaction_picker_open {
+        let anchor = state.voice_reaction_anchor;
+        let screen = ctx.screen_rect();
+        let (pos, pivot) = match anchor {
+            Some(r) => (
+                egui::pos2(
+                    r.center().x.clamp(screen.left() + 210.0, screen.right() - 210.0),
+                    r.top() - 10.0,
+                ),
+                egui::Align2::CENTER_BOTTOM,
+            ),
+            None => (
+                egui::pos2(screen.center().x, screen.bottom() - 84.0),
+                egui::Align2::CENTER_BOTTOM,
+            ),
+        };
+        let mut send_reaction: Option<String> = None;
+        let mut open_full = false;
+        let area = egui::Area::new(egui::Id::new("voice_reaction_popover"))
+            .order(egui::Order::Foreground)
+            .pivot(pivot)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(WEB_CARD)
+                    .stroke(egui::Stroke::new(1.0, WEB_BORDER))
+                    .rounding(8.0)
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for code in [
+                                "sparkling_heart",
+                                "+1",
+                                "tada",
+                                "clap",
+                                "smile",
+                                "open_mouth",
+                                "cry",
+                                "thinking",
+                                "-1",
+                            ] {
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(32.0, 32.0),
+                                    egui::Sense::click(),
+                                );
+                                if resp.hovered() {
+                                    ui.painter().rect_filled(rect, 5.0, HOVER);
+                                    ui.ctx()
+                                        .set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                ui.painter().text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    emoji_display(code),
+                                    egui::FontId::proportional(20.0),
+                                    WEB_TEXT,
+                                );
+                                if resp.on_hover_text(code).clicked() {
+                                    send_reaction = Some(code.to_string());
+                                }
+                            }
+                            let (vr, _) = ui.allocate_exact_size(
+                                egui::vec2(10.0, 24.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_size(
+                                    egui::pos2(vr.center().x - 0.5, vr.top() + 4.0),
+                                    egui::vec2(1.0, 16.0),
+                                ),
+                                0.0,
+                                WEB_BORDER,
+                            );
+                            let (plus_rect, plus_resp) = ui.allocate_exact_size(
+                                egui::vec2(32.0, 32.0),
+                                egui::Sense::click(),
+                            );
+                            if plus_resp.hovered() {
+                                ui.painter().rect_filled(plus_rect, 5.0, HOVER);
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            paint_call_icon(
+                                ui.painter(),
+                                plus_rect.center(),
+                                14.0,
+                                CallIcon::Plus,
+                                if plus_resp.hovered() {
+                                    WEB_TEXT
+                                } else {
+                                    WEB_MUTED
+                                },
+                            );
+                            if plus_resp
+                                .on_hover_text(tr!("Flere reaktioner", "More reactions"))
+                                .clicked()
+                            {
+                                open_full = true;
+                            }
+                        });
+                    });
+            });
+        let rect = area.response.rect;
+        let pointer = ctx.input(|i| i.pointer.interact_pos());
+        let clicked = ctx.input(|i| i.pointer.any_click());
+        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let closed = escape
+            || (clicked
+                && pointer.map_or(true, |p| {
+                    !rect.contains(p) && !anchor.map_or(false, |a| a.contains(p))
+                }));
+        if let Some(emoji) = send_reaction {
+            let _ = cmd_tx.send(UiCommand::SendVoiceReaction { emoji });
+            state.voice_reaction_picker_open = false;
+        }
+        if open_full {
+            state.voice_reaction_picker_open = false;
+            state.voice_reaction_full_open = true;
+            state.emoji_search.clear();
+            state.emoji_ignore_outside_click = true;
+            if state.emoji_category == 0 && state.recent_emojis.is_empty() {
+                state.emoji_category = 1;
+            }
+        } else if closed {
+            state.voice_reaction_picker_open = false;
+        }
+    }
     if state.voice_options_open {
         let anchor = state.voice_options_anchor;
         let closed = {
@@ -6989,36 +8439,34 @@ fn render_voice_popups(
                     ui.label(
                         egui::RichText::new(tr!("Stemmeindstillinger", "Voice settings"))
                             .strong()
-                            .size(14.5)
+                            .size(14.0)
                             .color(WEB_TEXT),
                     );
-                    ui.add_space(10.0);
-                    let options: [(&mut bool, &str, &str); 4] = [
+                    ui.add_space(12.0);
+                    let options: [(&mut bool, &str); 4] = [
                         (
                             &mut prefs.hide_non_video_participants,
                             tr!("Skjul deltagere uden video", "Hide participants without video"),
-                            tr!("Vis kun deltagere, der deler kamera eller skærm.", "Show only participants sharing camera or screen."),
                         ),
                         (
                             &mut prefs.display_user_banners,
                             tr!("Vis brugerbannere", "Show user banners"),
-                            tr!("Vis deltagernes banner som baggrund i opkaldsflisen.", "Show the participants' banner as the background of the call tile."),
                         ),
                         (
                             &mut prefs.always_show_voice_controls,
                             tr!("Vis altid opkaldsknapper", "Always show call buttons"),
-                            tr!("Slå fra for at skjule knapperne, når musen ikke rører sig.", "Turn off to hide the buttons when the mouse is not moving."),
                         ),
                         (
                             &mut prefs.hide_own_screen_share,
                             tr!("Skjul egen skærmdeling", "Hide own screen share"),
-                            tr!("Vis ikke din egen skærmdeling i opkaldet.", "Do not show your own screen share in the call."),
                         ),
                     ];
-                    for (value, label, hint) in options {
-                        ui.checkbox(value, egui::RichText::new(label).size(13.5).color(WEB_TEXT))
-                            .on_hover_text(hint);
-                        ui.add_space(8.0);
+                    let option_count = options.len();
+                    for (index, (value, label)) in options.into_iter().enumerate() {
+                        crate::widgets::switch_row(ui, label, value);
+                        if index + 1 < option_count {
+                            ui.add_space(12.0);
+                        }
                     }
             })
         };
@@ -7028,79 +8476,188 @@ fn render_voice_popups(
     }
     if state.audio_controls_open {
         let anchor = state.audio_controls_anchor;
-        let remote: Vec<(i64, String)> = state
+        let remote: Vec<(i64, String, egui::Color32, Option<egui::TextureId>)> = state
             .voice_members(channel_id)
             .into_iter()
             .filter(|(id, _)| *id != state.own_user_id)
-            .map(|(id, _)| (id, state.user_name(id)))
+            .map(|(id, _)| {
+                let name = state.user_name(id);
+                let color = user_profile_color(state, id);
+                let tex = state
+                    .users
+                    .iter()
+                    .find(|u| u.id == id)
+                    .and_then(|u| images::user_avatar_url(&state.base_url, u))
+                    .and_then(|url| images.texture(ctx, cmd_tx, &url));
+                (id, name, color, tex)
+            })
             .collect();
         let mut changed: Vec<(i64, f32)> = Vec::new();
         let closed = {
             let prefs = &mut state.prefs;
             voice_popover_area(ctx, "audio_controls_popover", anchor, 320.0, |ui| {
+                ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(tr!("Lydstyrke", "Volume"))
                             .strong()
-                            .size(14.5)
+                            .size(14.0)
                             .color(WEB_TEXT),
                     );
-                    ui.add_space(2.0);
-                    ui.label(
-                        egui::RichText::new(tr_fmt!("{} deltagere", "{} participants", remote.len()))
-                            .size(12.0)
-                            .color(WEB_MUTED),
-                    );
-                    ui.add_space(10.0);
-                    ui.spacing_mut().slider_width = 100.0;
-                    if remote.is_empty() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            egui::RichText::new(tr!("Ingen andre deltagere i kanalen.", "No other participants in the channel."))
-                                .size(13.0)
-                                .color(WEB_MUTED),
+                            egui::RichText::new(tr_fmt!(
+                                "{} deltagere",
+                                "{} participants",
+                                remote.len()
+                            ))
+                            .size(11.0)
+                            .color(WEB_MUTED),
                         );
-                    } else {
-                        egui::ScrollArea::vertical()
-                            .max_height(300.0)
-                            .show(ui, |ui| {
-                                for (user_id, name) in &remote {
-                                    let key = user_id.to_string();
-                                    let mut volume = prefs
-                                        .user_volumes
-                                        .get(&key)
-                                        .copied()
-                                        .unwrap_or(1.0)
-                                        .clamp(0.0, 2.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(truncate_chars(name, 14))
-                                                .size(13.0)
-                                                .color(WEB_TEXT),
-                                        );
-                                        let slider = ui.add(
-                                            egui::Slider::new(&mut volume, 0.0..=2.0)
-                                                .show_value(false),
-                                        );
-                                        if slider.changed() {
-                                            if (volume - 1.0).abs() < 0.005 {
-                                                prefs.user_volumes.remove(&key);
-                                            } else {
-                                                prefs.user_volumes.insert(key.clone(), volume);
-                                            }
-                                            changed.push((*user_id, volume));
+                    });
+                });
+                ui.add_space(8.0);
+                if remote.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(12.0);
+                        ui.label(
+                            egui::RichText::new(tr!(
+                                "Ingen andre deltagere i kanalen.",
+                                "No other participants in the channel."
+                            ))
+                            .size(13.0)
+                            .color(WEB_MUTED),
+                        );
+                        ui.add_space(12.0);
+                    });
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("audio_controls_scroll")
+                        .max_height(384.0)
+                        .show(ui, |ui| {
+                            for (user_id, name, color, tex) in &remote {
+                                let key = user_id.to_string();
+                                let mut volume = prefs
+                                    .user_volumes
+                                    .get(&key)
+                                    .copied()
+                                    .unwrap_or(1.0)
+                                    .clamp(0.0, 2.0);
+                                ui.add_space(5.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    let total_w = ui.available_width();
+                                    let name_w = (total_w
+                                        - 24.0
+                                        - 8.0
+                                        - 12.0
+                                        - 24.0
+                                        - 8.0
+                                        - 96.0
+                                        - 8.0
+                                        - 34.0)
+                                        .max(40.0);
+                                    let (avatar_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(24.0, 24.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    images::paint_avatar(
+                                        ui.painter(),
+                                        avatar_rect.center(),
+                                        12.0,
+                                        name,
+                                        *color,
+                                        true,
+                                        false,
+                                        *tex,
+                                        WEB_CARD,
+                                    );
+                                    ui.add_space(8.0);
+                                    let max_chars =
+                                        ((name_w / 6.6).floor() as usize).clamp(4, 24);
+                                    let (name_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(name_w, 24.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(name_rect.left(), name_rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        truncate_chars(name, max_chars),
+                                        egui::FontId::proportional(13.5),
+                                        WEB_TEXT,
+                                    );
+                                    ui.add_space(12.0);
+                                    let muted = volume <= 0.001;
+                                    let (mute_rect, mute_resp) = ui.allocate_exact_size(
+                                        egui::vec2(24.0, 24.0),
+                                        egui::Sense::click(),
+                                    );
+                                    if mute_resp.hovered() {
+                                        ui.painter().rect_filled(mute_rect, 5.0, HOVER);
+                                        ui.ctx()
+                                            .set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    paint_call_icon(
+                                        ui.painter(),
+                                        mute_rect.center(),
+                                        15.0,
+                                        if muted {
+                                            CallIcon::SpeakerOff
+                                        } else {
+                                            CallIcon::Speaker
+                                        },
+                                        if muted { RED } else { WEB_TEXT },
+                                    );
+                                    let mute_clicked = mute_resp
+                                        .on_hover_text(if muted {
+                                            tr!("Slå lyd til igen", "Unmute")
+                                        } else {
+                                            tr!("Dæmp deltager", "Mute")
+                                        })
+                                        .clicked();
+                                    ui.add_space(8.0);
+                                    let mut vol_f32 = volume;
+                                    let result = crate::widgets::slider(
+                                        ui,
+                                        96.0,
+                                        true,
+                                        &mut vol_f32,
+                                        0.0,
+                                        2.0,
+                                        0.01,
+                                    );
+                                    let mut row_changed = result.changed;
+                                    if result.changed {
+                                        volume = vol_f32;
+                                    }
+                                    if mute_clicked {
+                                        volume = if muted { 1.0 } else { 0.0 };
+                                        row_changed = true;
+                                    }
+                                    if row_changed {
+                                        if (volume - 1.0).abs() < 0.005 {
+                                            prefs.user_volumes.remove(&key);
+                                        } else {
+                                            prefs.user_volumes.insert(key.clone(), volume);
                                         }
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "{} %",
-                                                (volume * 100.0).round() as i32
-                                            ))
-                                            .size(12.0)
-                                            .color(WEB_MUTED),
-                                        );
-                                    });
-                                    ui.add_space(6.0);
-                                }
-                            });
-                    }
+                                        changed.push((*user_id, volume));
+                                    }
+                                    ui.add_space(8.0);
+                                    let (pct_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(34.0, 24.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(pct_rect.right(), pct_rect.center().y),
+                                        egui::Align2::RIGHT_CENTER,
+                                        format!("{}%", (volume * 100.0).round() as i32),
+                                        egui::FontId::proportional(11.0),
+                                        WEB_MUTED,
+                                    );
+                                });
+                                ui.add_space(5.0);
+                            }
+                        });
+                }
             })
         };
         for (user_id, volume) in changed {
@@ -8328,7 +9885,11 @@ fn render_message_ex(
     // Discord-style hover toolbar: actions only show for the message under the pointer.
     let can_actions = can_manage || can_edit || can_pin || can_react || can_send;
     let msg_rect = msg_resp.response.rect;
-    let direct_hover = msg_resp.response.hovered();
+    // `contains_pointer()` and not `hovered()`: clickable embeds, link previews and
+    // images inside the row sit above the row widget in egui's hit-test order, so
+    // `hovered()` is false while the pointer is over them. `!is_using_pointer()`
+    // keeps the toolbar hidden while the scrollbar or text is being dragged.
+    let direct_hover = msg_resp.response.contains_pointer() && !ctx.is_using_pointer();
     let was_hovered = state.hovered_message == Some(message.id);
     if direct_hover {
         state.hovered_message = Some(message.id);
@@ -8339,6 +9900,11 @@ fn render_message_ex(
         && !editing_this
         && can_actions
         && (direct_hover || was_hovered || picking);
+    let quick_reacts: Vec<String> = if can_react {
+        state.recent_emojis.iter().take(4).cloned().collect()
+    } else {
+        Vec::new()
+    };
     let mut toolbar_hovered = false;
     if show_actions {
         let top = msg_rect
@@ -8375,8 +9941,26 @@ fn render_message_ex(
                                     .on_hover_text(label)
                                     .clicked()
                                 };
-                                if can_react && action(ui, tr!("Reager", "React")) {
-                                    start_react_pick = true;
+                                if can_react {
+                                    for emoji_code in &quick_reacts {
+                                        let glyph = emoji_display(emoji_code);
+                                        if ui
+                                            .add(egui::Button::new(
+                                                egui::RichText::new(&glyph).size(14.0),
+                                            ))
+                                            .on_hover_text(tr_fmt!(
+                                                "Reager med {}",
+                                                "React with {}",
+                                                glyph
+                                            ))
+                                            .clicked()
+                                        {
+                                            click_reaction = Some(emoji_code.clone());
+                                        }
+                                    }
+                                    if action(ui, tr!("Reager", "React")) {
+                                        start_react_pick = true;
+                                    }
                                 }
                                 if can_send
                                     && !in_thread
@@ -8811,8 +10395,198 @@ fn next_reconnect_delay(attempts: u8) -> Duration {
     reconnect_delay(attempts, jitter)
 }
 
+impl SharkordApp {
+    /// Tray menu events, close-to-tray and minimize-to-tray.
+    fn handle_tray_and_window(&mut self, ctx: &egui::Context) {
+        let mut show = false;
+        let mut quit = false;
+        let mut open_target: Option<(i64, Option<i64>, Option<i64>)> = None;
+        if let Some(tray) = self.tray.as_ref() {
+            while let Some(event) = tray.try_recv() {
+                match event {
+                    crate::tray::TrayEvent::Show => show = true,
+                    crate::tray::TrayEvent::Open {
+                        channel_id,
+                        message_id,
+                        thread_parent_id,
+                    } => {
+                        show = true;
+                        open_target = Some((channel_id, message_id, thread_parent_id));
+                    }
+                    crate::tray::TrayEvent::Quit => quit = true,
+                }
+            }
+        }
+        if self.tray_start_hidden {
+            self.tray_start_hidden = false;
+            if self.tray.is_none() {
+                // No tray icon: never leave the user without a window.
+                self.window_hidden = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            } else {
+                // eframe shows the window after its first painted frame despite
+                // ViewportBuilder::with_visible(false); hide it on the next frame.
+                self.window_hidden = true;
+                self.tray_pending_hide = true;
+                ctx.request_repaint();
+            }
+        } else if self.tray_pending_hide {
+            self.tray_pending_hide = false;
+            self.window_hidden = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        if show {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.window_hidden = false;
+            self.tray_pending_hide = false;
+            // Keep the latch until the viewport reports that it is restored,
+            // so a stale minimized state cannot hide the window again.
+            self.tray_minimized_latched = true;
+            ctx.request_repaint();
+        }
+        if let Some((channel_id, message_id, thread_parent_id)) = open_target {
+            if let Some(state) = self.state.as_mut() {
+                state.voice_view = None;
+                state.confirm_move_call = None;
+                state.pinned_messages = None;
+                state.reply_target = None;
+                state.editing = None;
+                state.emoji_picker_for = None;
+                state.thread_open = None;
+                state.thread_parent = None;
+                state.thread_parent_loading = false;
+                state.thread_loading = false;
+                state.thread_input.clear();
+                state.scroll_to_message = None;
+                state.input_focus = true;
+                state.error = None;
+                if state.selected_channel != Some(channel_id) {
+                    state.switch_draft_to(channel_id);
+                    state.select_channel(channel_id);
+                    let _ = self.cmd_tx.send(UiCommand::SelectChannel { channel_id });
+                }
+                if let Some(parent_id) = thread_parent_id {
+                    open_thread_by_id(state, &self.cmd_tx, parent_id);
+                } else if let Some(message_id) = message_id {
+                    state.scroll_to_message = Some(message_id);
+                }
+            }
+        }
+        if quit {
+            self.quitting = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            ctx.request_repaint();
+            return;
+        }
+        if show {
+            self.mark_active_view_read();
+        }
+        let (close_requested, minimized) = ctx.input(|i| {
+            let viewport = i.viewport();
+            (viewport.close_requested(), viewport.minimized.unwrap_or(false))
+        });
+        if close_requested
+            && !self.quitting
+            && self.config.prefs.close_to_tray
+            && self.tray.is_some()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.window_hidden = true;
+        }
+        if !minimized {
+            self.tray_minimized_latched = false;
+        } else if !self.tray_minimized_latched {
+            self.tray_minimized_latched = true;
+            if self.config.prefs.minimize_to_tray && self.tray.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.window_hidden = true;
+                self.tray_pending_hide = false;
+            }
+        }
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
+        self.window_focused = focused && !self.window_hidden;
+        if self.window_focused {
+            self.mark_active_view_read();
+        }
+    }
+
+    /// Clear unread state for the channel and thread the user can see right
+    /// now, and tell the server they have been read.
+    fn mark_active_view_read(&mut self) {
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        if state.voice_view.is_some() {
+            return;
+        }
+        if let Some(channel_id) = state.selected_channel {
+            let unread = state.unread.get(&channel_id).copied().unwrap_or(0);
+            if unread > 0 {
+                state.unread.insert(channel_id, 0);
+                let _ = self.cmd_tx.send(UiCommand::MarkRead { channel_id });
+            }
+        }
+        if let Some(parent) = state.thread_open {
+            if let Some(thread) = state
+                .followed_threads
+                .iter_mut()
+                .find(|t| t.parent_message_id == parent)
+            {
+                if thread.unread_count > 0 || thread.has_unread_mention {
+                    thread.unread_count = 0;
+                    thread.has_unread_mention = false;
+                    let _ = self.cmd_tx.send(UiCommand::RpcMutate {
+                        key: "thread.read".to_string(),
+                        path: "threads.markAsRead".to_string(),
+                        input: Some(serde_json::json!({ "parentMessageId": parent })),
+                        ok: String::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Total unread count shown on the tray icon.
+    fn tray_unread_total(&self) -> i64 {
+        let Some(state) = self.state.as_ref() else {
+            return 0;
+        };
+        let channel_unread: i64 = state
+            .unread
+            .iter()
+            .filter(|(id, count)| {
+                **count > 0
+                    && (state.channels.iter().any(|c| c.id == **id)
+                        || state.direct_messages.iter().any(|d| d.channel_id == **id))
+            })
+            .map(|(_, count)| *count)
+            .sum();
+        let thread_unread: i64 = state
+            .followed_threads
+            .iter()
+            .map(|t| t.unread_count.max(0))
+            .sum();
+        channel_unread.saturating_add(thread_unread).clamp(0, 9999)
+    }
+
+    /// Push the unread count to the tray icon when it changes.
+    fn sync_tray_unread(&mut self) {
+        let total = self.tray_unread_total();
+        if total != self.tray_unread_sent {
+            if let Some(tray) = self.tray.as_ref() {
+                tray.set_unread(total);
+            }
+            self.tray_unread_sent = total;
+        }
+    }
+}
+
 impl eframe::App for SharkordApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_tray_and_window(ctx);
         // Take the newest video frame per stream. The engine overwrites older
         // frames in this map, so a slow UI never builds up a frame queue.
         let ready = crate::voice_engine::take_frames(&self.pending_frames);
@@ -8850,6 +10624,10 @@ impl eframe::App for SharkordApp {
         // In-app keyboard shortcuts (work while the window has focus).
         if self.config.prefs.hotkeys_enabled && !ctx.wants_keyboard_input() {
             if let Some(state) = self.state.as_mut() {
+                // A call running in another tab or device can only be changed
+                // there, so the hotkeys leave the hidden pending choices alone.
+                let remote_call =
+                    state.local_voice_channel.is_none() && state.own_voice_channel().is_some();
                 if let Some(vc) = state.local_voice_channel {
                     let own = state
                         .voice_users
@@ -8859,9 +10637,20 @@ impl eframe::App for SharkordApp {
                         .unwrap_or_default();
                     let mut toggle: Option<(bool, bool)> = None;
                     if combo_matches(ctx, &self.config.prefs.hotkey_toggle_mic) {
-                        toggle = Some((!own.mic_muted, own.sound_muted));
+                        toggle = toggle_mic_state(
+                            own.mic_muted,
+                            own.sound_muted,
+                            own.server_muted,
+                            &self.config.prefs,
+                        );
                     } else if combo_matches(ctx, &self.config.prefs.hotkey_toggle_sound) {
-                        toggle = Some((own.mic_muted, !own.sound_muted));
+                        toggle = Some(toggle_sound_state(
+                            own.mic_muted,
+                            own.sound_muted,
+                            own.server_muted,
+                            &mut state.deafen_restores_mic,
+                            &self.config.prefs,
+                        ));
                     }
                     if let Some((mic_muted, sound_muted)) = toggle {
                         state.pending_mic_muted = mic_muted;
@@ -8874,12 +10663,27 @@ impl eframe::App for SharkordApp {
                             sharing_screen: own.sharing_screen,
                         });
                     }
-                } else {
+                } else if !remote_call {
                     if combo_matches(ctx, &self.config.prefs.hotkey_toggle_mic) {
-                        state.pending_mic_muted = !state.pending_mic_muted;
+                        if let Some(next) = toggle_mic_state(
+                            state.pending_mic_muted,
+                            state.pending_sound_muted,
+                            false,
+                            &self.config.prefs,
+                        ) {
+                            state.pending_mic_muted = next.0;
+                        }
                     }
                     if combo_matches(ctx, &self.config.prefs.hotkey_toggle_sound) {
-                        state.pending_sound_muted = !state.pending_sound_muted;
+                        let (mic, sound) = toggle_sound_state(
+                            state.pending_mic_muted,
+                            state.pending_sound_muted,
+                            false,
+                            &mut state.deafen_restores_mic,
+                            &self.config.prefs,
+                        );
+                        state.pending_mic_muted = mic;
+                        state.pending_sound_muted = sound;
                     }
                 }
             }
@@ -8958,16 +10762,343 @@ impl eframe::App for SharkordApp {
 
         if self.state.is_some() {
             self.ui_session(ctx);
+            let cmd_tx = self.cmd_tx.clone();
+            if let Some(state) = self.state.as_mut() {
+                if state.plugin_ui.panel.is_some() {
+                    let mut plugin_ui = std::mem::take(&mut state.plugin_ui);
+                    let vc = state.local_voice_channel;
+                    let base_url = state.base_url.clone();
+                    crate::plugins::render_popup(
+                        ctx,
+                        &mut plugin_ui,
+                        vc,
+                        &base_url,
+                        &state.users,
+                        &mut self.images,
+                        &cmd_tx,
+                    );
+                    state.plugin_ui = plugin_ui;
+                }
+            }
         } else {
             egui::CentralPanel::default().show(ctx, |ui| {
                 self.ui_connect(ui);
             });
         }
 
+        self.sync_tray_unread();
+
         // The worker and the voice threads ask for a repaint as soon as an
         // event or video frame arrives. This slow timer only covers local
         // timers such as the reconnect countdown and the controls auto-hide.
         ctx.request_repaint_after(Duration::from_millis(500));
+    }
+}
+
+
+
+#[cfg(test)]
+mod move_call_tests {
+    use super::*;
+
+    fn test_state(own_in_voice: Option<i64>) -> SessionState {
+        let join = JoinData {
+            own_user_id: 1,
+            ..Default::default()
+        };
+        let mut state = SessionState::from_join(
+            join,
+            "https://chat.example".to_string(),
+            "token".to_string(),
+            Prefs::default(),
+        );
+        if let Some(channel_id) = own_in_voice {
+            state.voice_users.insert(
+                channel_id,
+                HashMap::from([(1, sharkord_core::state::VoiceUserState::default())]),
+            );
+        }
+        state
+    }
+
+    #[test]
+    fn joining_while_in_a_call_elsewhere_asks_first() {
+        let mut state = test_state(Some(10));
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        request_join_voice(&mut state, &cmd_tx, 20);
+        assert_eq!(
+            state.confirm_move_call,
+            Some(MoveCallPrompt {
+                target_channel_id: 20,
+                elsewhere_channel_id: 10,
+            })
+        );
+        assert_eq!(state.voice_view, None, "the view must wait for the answer");
+        assert!(cmd_rx.try_recv().is_err(), "no join before the user confirms");
+
+        confirm_move_call(&mut state, &cmd_tx);
+        assert_eq!(state.confirm_move_call, None);
+        assert_eq!(state.voice_view, Some(20));
+        match cmd_rx.try_recv() {
+            Ok(UiCommand::JoinVoice { channel_id, .. }) => assert_eq!(channel_id, 20),
+            _ => panic!("expected JoinVoice for the confirmed channel"),
+        }
+    }
+
+    #[test]
+    fn cancelling_leaves_the_view_and_sends_nothing() {
+        let mut state = test_state(Some(10));
+        state.voice_view = Some(5);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        request_join_voice(&mut state, &cmd_tx, 20);
+        assert_eq!(state.voice_view, Some(5), "the prompt must not switch the view");
+        cancel_move_call(&mut state);
+        assert_eq!(state.confirm_move_call, None);
+        assert_eq!(state.voice_view, Some(5));
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn joining_locally_or_without_another_call_joins_at_once() {
+        // Not in a call anywhere.
+        let mut state = test_state(None);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        request_join_voice(&mut state, &cmd_tx, 20);
+        assert_eq!(state.confirm_move_call, None);
+        assert_eq!(state.voice_view, Some(20));
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(UiCommand::JoinVoice {
+                channel_id: 20,
+                ..
+            })
+        ));
+
+        // Already in a call in this window: switching channels is local.
+        let mut state = test_state(Some(10));
+        state.local_voice_channel = Some(10);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        request_join_voice(&mut state, &cmd_tx, 20);
+        assert_eq!(state.confirm_move_call, None);
+        assert_eq!(state.voice_view, Some(20));
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(UiCommand::JoinVoice {
+                channel_id: 20,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_double_click_joins_once_and_never_asks_to_move_the_call() {
+        let mut state = test_state(None);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        request_join_voice(&mut state, &cmd_tx, 20);
+        assert!(state.joining_voice_to(20));
+
+        // Second click of a double-click before the join answers. The server
+        // may already list the own user in channel 20, but this client is the
+        // one joining, so there must be no "move call here" prompt.
+        state.voice_users.insert(
+            20,
+            HashMap::from([(1, sharkord_core::state::VoiceUserState::default())]),
+        );
+        request_join_voice(&mut state, &cmd_tx, 20);
+        assert_eq!(state.confirm_move_call, None);
+        assert_eq!(state.voice_view, Some(20));
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(UiCommand::JoinVoice {
+                channel_id: 20,
+                ..
+            })
+        ));
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "one click sequence must send only one JoinVoice"
+        );
+
+        // Once joined here, another click on the same channel only shows the
+        // call view and sends nothing.
+        state.local_voice_channel = Some(20);
+        state.joining_voice = None;
+        request_join_voice(&mut state, &cmd_tx, 20);
+        assert_eq!(state.confirm_move_call, None);
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_stalled_join_can_be_retried() {
+        let mut state = test_state(None);
+        state.joining_voice = Some((20, Instant::now() - Duration::from_secs(20)));
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        request_join_voice(&mut state, &cmd_tx, 20);
+        assert_eq!(state.confirm_move_call, None);
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(UiCommand::JoinVoice {
+                channel_id: 20,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_call_in_the_same_channel_on_another_device_still_asks() {
+        let mut state = test_state(Some(20));
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        request_join_voice(&mut state, &cmd_tx, 20);
+        assert_eq!(
+            state.confirm_move_call,
+            Some(MoveCallPrompt {
+                target_channel_id: 20,
+                elsewhere_channel_id: 20,
+            })
+        );
+        assert!(cmd_rx.try_recv().is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod voice_panel_tests {
+    use super::*;
+    use sharkord_core::state::VoiceUserState;
+
+    fn test_state(own_in_voice: Option<(i64, VoiceUserState)>) -> SessionState {
+        let join = JoinData {
+            own_user_id: 1,
+            ..Default::default()
+        };
+        let mut state = SessionState::from_join(
+            join,
+            "https://chat.example".to_string(),
+            "token".to_string(),
+            Prefs::default(),
+        );
+        if let Some((channel_id, voice_state)) = own_in_voice {
+            state
+                .voice_users
+                .insert(channel_id, HashMap::from([(1, voice_state)]));
+        }
+        state
+    }
+
+    #[test]
+    fn remote_call_state_is_shown_and_follows_updates() {
+        let mut state = test_state(Some((
+            10,
+            VoiceUserState {
+                mic_muted: true,
+                sound_muted: true,
+                ..Default::default()
+            },
+        )));
+        let panel = own_voice_panel(&state);
+        assert_eq!(panel.channel_id, Some(10));
+        assert!(!panel.local);
+        assert!(panel.mic_muted, "muted in the web call must show as muted");
+        assert!(panel.sound_muted);
+        assert!(!panel.can_toggle, "only the client in the call can change it");
+
+        // Muting in the web client arrives as a voice state update.
+        state.apply(SessionEvent::VoiceUserStateUpdated {
+            channel_id: 10,
+            user_id: 1,
+            state: VoiceUserState::default(),
+        });
+        let panel = own_voice_panel(&state);
+        assert!(!panel.mic_muted);
+        assert!(!panel.sound_muted);
+    }
+
+    #[test]
+    fn server_mute_shows_on_the_mic_icon() {
+        let state = test_state(Some((
+            10,
+            VoiceUserState {
+                server_muted: true,
+                ..Default::default()
+            },
+        )));
+        let panel = own_voice_panel(&state);
+        assert!(panel.mic_muted);
+        assert!(panel.server_muted);
+    }
+
+    #[test]
+    fn local_call_and_no_call_keep_their_controls() {
+        let mut state = test_state(Some((
+            10,
+            VoiceUserState {
+                mic_muted: true,
+                ..Default::default()
+            },
+        )));
+        state.local_voice_channel = Some(10);
+        let panel = own_voice_panel(&state);
+        assert!(panel.local);
+        assert!(panel.can_toggle);
+        assert!(panel.mic_muted);
+
+        let mut state = test_state(None);
+        state.pending_sound_muted = true;
+        let panel = own_voice_panel(&state);
+        assert_eq!(panel.channel_id, None);
+        assert!(panel.can_toggle);
+        assert!(!panel.mic_muted);
+        assert!(panel.sound_muted, "no call shows the pending choice");
+    }
+}
+
+
+#[cfg(test)]
+mod sound_toggle_tests {
+    use super::*;
+
+    #[test]
+    fn deafen_mutes_mic_and_undeafen_restores_it() {
+        let mut restore = false;
+        let (mic, sound) = next_sound_state(false, false, false, &mut restore);
+        assert!(mic, "deafen also mutes the microphone");
+        assert!(sound);
+        assert!(restore);
+        let (mic, sound) = next_sound_state(mic, sound, false, &mut restore);
+        assert!(!mic, "undeafen restores the microphone");
+        assert!(!sound);
+        assert!(!restore);
+    }
+
+    #[test]
+    fn undeafen_keeps_a_manual_mic_mute() {
+        let mut restore = false;
+        let (mic, sound) = next_sound_state(true, false, false, &mut restore);
+        assert!(mic);
+        assert!(sound);
+        assert!(!restore);
+        let (mic, sound) = next_sound_state(mic, sound, false, &mut restore);
+        assert!(mic, "a manual mute stays after undeafen");
+        assert!(!sound);
+    }
+
+    #[test]
+    fn undeafen_does_not_lift_a_moderator_mute() {
+        let mut restore = false;
+        let (mic, sound) = next_sound_state(false, false, false, &mut restore);
+        assert!(mic && sound && restore);
+        let (mic, sound) = next_sound_state(mic, sound, true, &mut restore);
+        assert!(mic, "moderator mute stays");
+        assert!(!sound);
+        assert!(!restore);
+    }
+
+    #[test]
+    fn mic_cannot_be_unmuted_while_deafened_or_server_muted() {
+        assert_eq!(next_mic_state(true, true, false), None);
+        assert_eq!(next_mic_state(true, false, true), None);
+        assert_eq!(next_mic_state(true, false, false), Some((false, false)));
+        assert_eq!(next_mic_state(false, false, false), Some((true, false)));
     }
 }
 
@@ -9096,5 +11227,164 @@ mod connect_error_tests {
         let text = friendly_connect_error("channel 403 not found");
         assert!(!text.contains("adgang"), "unexpected: {text}");
         assert!(friendly_connect_error("HTTP 403 Forbidden").contains("ikke adgang"));
+    }
+}
+
+#[cfg(test)]
+mod notification_tests {
+    use super::*;
+    use sharkord_core::model::{Channel, DirectMessage, User};
+
+    fn client() -> ClientState {
+        ClientState {
+            own_user_id: 1,
+            users: vec![
+                User { id: 1, name: "Alice".into(), ..Default::default() },
+                User { id: 2, name: "Bob".into(), ..Default::default() },
+            ],
+            channels: vec![
+                Channel { id: 10, kind: "TEXT".into(), name: "general".into(), ..Default::default() },
+                Channel { id: 20, kind: "TEXT".into(), is_dm: true, ..Default::default() },
+            ],
+            direct_messages: vec![DirectMessage { channel_id: 20, user_id: 2, ..Default::default() }],
+            ..Default::default()
+        }
+    }
+
+    fn msg(id: i64, ch: i64, uid: Option<i64>, content: &str) -> Message {
+        Message { id, channel_id: ch, user_id: uid, content: Some(content.into()), ..Default::default() }
+    }
+
+    fn prefs() -> Prefs {
+        Prefs {
+            notify_all_messages: false,
+            notify_mentions_only: true,
+            notify_dms: true,
+            notify_replies: true,
+            notify_plugins: true,
+            notification_sounds: true,
+            ..Prefs::default()
+        }
+    }
+
+    #[test]
+    fn mentions_and_preferences_gate_notifications() {
+        let c = client();
+        assert!(message_mentions_own(&c, &msg(1, 10, Some(2), "<p>hej @alice!</p>")));
+        assert!(message_mentions_own(&c, &msg(1, 10, Some(2), "<span data-id=\"1\">@Alice</span>")));
+        assert!(!message_mentions_own(&c, &msg(1, 10, Some(2), "<p>hej @alice2</p>")));
+        let p = prefs();
+        assert!(message_notification(&c, &p, &[], None, &msg(1, 10, Some(2), "<p>hej</p>")).is_none());
+        let n = message_notification(&c, &p, &[], None, &msg(2, 10, Some(2), "<p>hej @alice!</p>")).expect("mention");
+        assert!(n.title.contains("Bob") && n.title.contains("#general"), "{}", n.title);
+        assert_eq!(n.body, "hej @alice!");
+        assert!(n.sound);
+        assert_eq!(n.channel_id, Some(10));
+        assert_eq!(n.message_id, Some(2));
+        assert!(message_notification(&c, &p, &[], None, &msg(3, 10, Some(1), "<p>@alice</p>")).is_none());
+        let all = Prefs { notify_all_messages: true, notify_mentions_only: false, notify_dms: false, notify_replies: false, ..prefs() };
+        assert!(message_notification(&c, &all, &[], None, &msg(4, 10, Some(2), "<p>hej</p>")).is_some());
+    }
+
+    #[test]
+    fn replies_dm_and_plugin_notifications() {
+        let mut c = client();
+        c.messages.push(Message { id: 5, channel_id: 10, user_id: Some(1), ..Default::default() });
+        let p = Prefs { notify_mentions_only: false, ..prefs() };
+        let reply = Message { reply_to_message_id: Some(5), ..msg(6, 10, Some(2), "<p>svar</p>") };
+        let n = message_notification(&c, &p, &[], None, &reply).expect("reply");
+        assert!(n.body.contains("svar"));
+        let no_reply = Prefs { notify_replies: false, notify_dms: false, ..p.clone() };
+        assert!(message_notification(&c, &no_reply, &[], None, &reply).is_none());
+        let thread = Message { parent_message_id: Some(5), ..msg(7, 10, Some(2), "<p>tråd svar</p>") };
+        let n = message_notification(&c, &p, &[], None, &thread).expect("thread reply");
+        assert!(n.title.contains("tråd"), "{}", n.title);
+        assert_eq!(n.thread_parent_id, Some(5));
+        assert_eq!(n.message_id, Some(7));
+        let dm = msg(8, 20, Some(2), "<p>hemmeligt</p>");
+        let n = message_notification(&c, &p, &[], None, &dm).expect("dm");
+        assert!(n.title.contains("Privat besked"), "{}", n.title);
+        let no_dm = Prefs { notify_dms: false, notify_replies: false, ..p.clone() };
+        assert!(message_notification(&c, &no_dm, &[], None, &dm).is_none());
+        let plugin = Message { plugin_id: Some("bot".into()), ..msg(9, 10, None, "<p>bot</p>") };
+        assert!(message_notification(&c, &p, &[], None, &plugin).is_some());
+        let no_plugin = Prefs { notify_plugins: false, ..p.clone() };
+        assert!(message_notification(&c, &no_plugin, &[], None, &plugin).is_none());
+        let all_no_plugin = Prefs { notify_all_messages: true, notify_plugins: false, ..p.clone() };
+        assert!(message_notification(&c, &all_no_plugin, &[], None, &plugin).is_none());
+    }
+}
+#[cfg(test)]
+mod embed_hover_tests {
+    use super::*;
+
+    /// Renders one message with an OpenGraph link preview in a headless egui
+    /// context, moves the pointer to `pointer` and returns the hovered message id.
+    fn hovered_message_at(pointer: egui::Pos2) -> Option<i64> {
+        let message = Message {
+            id: 7,
+            channel_id: 1,
+            user_id: Some(1),
+            content: Some("https://sharkord.com/#download".to_string()),
+            created_at: 1_700_000_000_000,
+            metadata: Some(serde_json::json!([{
+                "kind": "open_graph",
+                "title": "Sharkord",
+                "description": "Self-hosted voice and text chat",
+                "url": "https://sharkord.com/#download",
+                "siteName": "Sharkord"
+            }])),
+            ..Default::default()
+        };
+        let users: HashMap<i64, User> = HashMap::new();
+        let (cmd_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0));
+        let ctx = egui::Context::default();
+        let join = JoinData {
+            own_user_id: 1,
+            ..Default::default()
+        };
+        let mut state = SessionState::from_join(
+            join,
+            "https://chat.example".to_string(),
+            "token".to_string(),
+            Prefs::default(),
+        );
+        state.permissions = vec!["*".to_string()];
+        let mut images = ImageCache::new();
+        for _ in 0..4 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            input.events.push(egui::Event::PointerMoved(pointer));
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_message_ex(
+                        ui,
+                        &message,
+                        &users,
+                        &mut state,
+                        ctx,
+                        &cmd_tx,
+                        &mut images,
+                        false,
+                    );
+                });
+            });
+        }
+        state.hovered_message
+    }
+
+    #[test]
+    fn the_action_toolbar_shows_over_a_link_preview_embed() {
+        // Headless 1000x700 layout: the OpenGraph card covers roughly
+        // x 60..307, y 50..139 in the message column. The card senses clicks,
+        // which makes the row's hovered() false there.
+        assert_eq!(hovered_message_at(egui::pos2(180.0, 100.0)), Some(7));
+        // Plain text at the top of the message column still works.
+        assert_eq!(hovered_message_at(egui::pos2(120.0, 28.0)), Some(7));
+        // Empty space below the message must not activate the toolbar.
+        assert_eq!(hovered_message_at(egui::pos2(180.0, 300.0)), None);
     }
 }

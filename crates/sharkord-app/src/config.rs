@@ -46,7 +46,12 @@ pub struct Prefs {
     pub notify_replies: bool,
     pub notify_plugins: bool,
     pub notification_sounds: bool,
+    /// Internal: old default configs were migrated to notify every message.
+    #[serde(default)]
+    pub notify_all_migrated: bool,
     pub message_sent_sound: bool,
+    /// Play a short local tone when muting or unmuting the microphone.
+    pub mute_sounds: bool,
     // Others
     pub auto_join_last_channel: bool,
     pub voice_chat_follows_voice: bool,
@@ -66,6 +71,10 @@ pub struct Prefs {
     pub pause_new_streams_by_default: bool,
     pub mute_stream_audio_by_default: bool,
     pub start_on_channel_list: bool,
+    // System tray and Windows startup
+    pub minimize_to_tray: bool,
+    pub close_to_tray: bool,
+    pub start_with_windows: bool,
     pub language: String,
     /// True once the user picked a language in settings. Older builds stored
     /// `"en"` as a default although the UI was always Danish; without this
@@ -106,13 +115,15 @@ impl Default for Prefs {
             hotkey_toggle_mic: String::new(),
             hotkey_toggle_sound: String::new(),
             hotkey_push_to_talk: String::new(),
-            notify_all_messages: false,
+            notify_all_messages: true,
             notify_mentions_only: true,
             notify_dms: true,
             notify_replies: true,
             notify_plugins: true,
             notification_sounds: true,
+            notify_all_migrated: false,
             message_sent_sound: false,
+            mute_sounds: true,
             auto_join_last_channel: false,
             voice_chat_follows_voice: true,
             close_voice_chat_on_leave: false,
@@ -129,6 +140,9 @@ impl Default for Prefs {
             pause_new_streams_by_default: false,
             mute_stream_audio_by_default: false,
             start_on_channel_list: false,
+            minimize_to_tray: true,
+            close_to_tray: true,
+            start_with_windows: false,
             language: "da".to_string(),
             language_explicit: false,
             last_channel_id: None,
@@ -156,12 +170,19 @@ pub struct StoredConfig {
     pub prefs: Prefs,
 }
 
-fn config_path() -> PathBuf {
+/// App data folder: `%APPDATA%\sharkord-rust` (or `$HOME/sharkord-rust`).
+/// Holds the config and the disk cache, so both survive restarts and temp
+/// cleanups.
+pub(crate) fn app_data_dir() -> PathBuf {
     let dir = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("."));
-    dir.join("sharkord-rust").join("config.json")
+    dir.join("sharkord-rust")
+}
+
+fn config_path() -> PathBuf {
+    app_data_dir().join("config.json")
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -300,6 +321,20 @@ pub fn load() -> StoredConfig {
     } else {
         "h264".to_string()
     };
+    // The first tray build saved the old defaults (all off, mentions on).
+    // Turn on all-message notifications once for those configs only; an
+    // explicit later choice is kept because the marker is saved with it.
+    if !cfg.prefs.notify_all_migrated {
+        if !cfg.prefs.notify_all_messages
+            && cfg.prefs.notify_mentions_only
+            && cfg.prefs.notify_dms
+            && cfg.prefs.notify_replies
+            && cfg.prefs.notify_plugins
+        {
+            cfg.prefs.notify_all_messages = true;
+        }
+        cfg.prefs.notify_all_migrated = true;
+    }
     normalize_language(&mut cfg.prefs);
     cfg
 }
@@ -334,6 +369,7 @@ pub fn save(config: &StoredConfig) {
         let _ = std::fs::create_dir_all(parent);
     }
     let mut out = config.clone();
+    out.prefs.notify_all_migrated = true;
     let token = config.token.as_deref().filter(|t| !t.is_empty());
     let protected = token.and_then(protect_token);
     seal_token(&mut out, token, protected);
@@ -391,6 +427,17 @@ mod compat_tests {
             serde_json::from_str(r#"{"base_url": "https://chat.example"}"#).expect("minimal config loads");
         assert_eq!(cfg.prefs, Prefs::default());
         assert_eq!(cfg.prefs.language, "da");
+    }
+
+    #[test]
+    fn mute_sounds_default_on_and_can_be_turned_off() {
+        let defaults: StoredConfig =
+            serde_json::from_str(r#"{"prefs":{}}"#).expect("prefs defaults load");
+        assert!(defaults.prefs.mute_sounds);
+
+        let off: StoredConfig = serde_json::from_str(r#"{"prefs":{"mute_sounds":false}}"#)
+            .expect("explicit mute_sounds loads");
+        assert!(!off.prefs.mute_sounds);
     }
 
     #[test]

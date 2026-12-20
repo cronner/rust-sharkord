@@ -134,7 +134,7 @@ impl Attachment {
     }
 
     pub fn cache_path(&self) -> PathBuf {
-        let dir = std::env::temp_dir().join("sharkord-rust").join("media");
+        let dir = crate::disk_cache::media_dir();
         let safe_name: String = self
             .name
             .chars()
@@ -228,6 +228,7 @@ impl MediaStore {
         if !self.downloads.contains_key(&url) {
             let dest = att.cache_path();
             if dest.exists() {
+                crate::disk_cache::touch(&dest);
                 self.downloads.insert(url.clone(), DownloadEntry::Ready(dest.clone()));
                 return Some(dest);
             }

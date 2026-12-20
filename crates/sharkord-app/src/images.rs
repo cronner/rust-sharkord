@@ -12,6 +12,9 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::worker::UiCommand;
 
+/// Key prefix for image fetch commands and URL events.
+pub const IMAGE_KEY_PREFIX: &str = "img:";
+
 /// Upper bound for cached image textures; the least recently used are dropped.
 const MAX_CACHE_ENTRIES: usize = 512;
 /// Limits checked before an image is decoded, to stop decompression bombs.
@@ -87,7 +90,7 @@ impl ImageCache {
             self.entries.insert(url.to_string(), Entry::Loading);
             self.touch(url);
             let _ = cmd_tx.send(UiCommand::FetchUrl {
-                key: format!("img:{url}"),
+                key: format!("{IMAGE_KEY_PREFIX}{url}"),
                 url: url.to_string(),
             });
             self.evict();
@@ -137,7 +140,7 @@ impl ImageCache {
 
     /// Handle `UiEvent::UrlData` for an image key. Returns true when the key was an image.
     pub fn on_data(&mut self, ctx: &egui::Context, key: &str, bytes: &[u8]) -> bool {
-        let Some(url) = key.strip_prefix("img:") else {
+        let Some(url) = key.strip_prefix(IMAGE_KEY_PREFIX) else {
             return false;
         };
         match decode_texture(ctx, url, bytes) {
@@ -145,6 +148,8 @@ impl ImageCache {
                 self.entries.insert(url.to_string(), Entry::Ready(tex));
             }
             None => {
+                // Do not keep bytes that cannot be decoded as an image.
+                crate::disk_cache::remove_cached_image(url);
                 self.entries.insert(url.to_string(), Entry::Failed);
             }
         }
@@ -154,7 +159,7 @@ impl ImageCache {
     }
 
     pub fn on_error(&mut self, key: &str) -> bool {
-        let Some(url) = key.strip_prefix("img:") else {
+        let Some(url) = key.strip_prefix(IMAGE_KEY_PREFIX) else {
             return false;
         };
         self.entries.insert(url.to_string(), Entry::Failed);

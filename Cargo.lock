@@ -3494,7 +3494,7 @@ dependencies = [
 
 [[package]]
 name = "sharkord-app"
-version = "0.1.0"
+version = "2026.12.1"
 dependencies = [
  "chrono",
  "cpal",
@@ -3512,7 +3512,7 @@ dependencies = [
 
 [[package]]
 name = "sharkord-core"
-version = "0.1.0"
+version = "2026.12.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3521,7 +3521,7 @@ dependencies = [
 
 [[package]]
 name = "sharkord-native"
-version = "0.1.0"
+version = "2026.12.1"
 dependencies = [
  "futures-util",
  "reqwest",
@@ -3536,7 +3536,7 @@ dependencies = [
 
 [[package]]
 name = "sharkord-wasm"
-version = "0.1.0"
+version = "2026.12.1"
 dependencies = [
  "serde_json",
  "sharkord-core",

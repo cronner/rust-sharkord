@@ -1622,14 +1622,18 @@ impl AdminPanel {
             match typ {
                 "boolean" => {
                     let mut b = current.as_bool().unwrap_or(false);
-                    if ui.checkbox(&mut b, "").changed() {
+                    if crate::widgets::switch(ui, &mut b).changed() {
                         form.insert(k.to_string(), json!(b));
                         changed = true;
                     }
                 }
                 "number" => {
                     let mut n = current.as_f64().unwrap_or(0.0);
-                    if ui.add(egui::DragValue::new(&mut n).speed(0.1)).changed() {
+                    if crate::widgets::with_combo_style(ui, |ui| {
+                        ui.add(egui::DragValue::new(&mut n).speed(0.1))
+                    })
+                    .changed()
+                    {
                         let v = if n.fract() == 0.0 {
                             json!(n as i64)
                         } else {
@@ -1681,7 +1685,7 @@ impl AdminPanel {
                             let val = opt.get("value").and_then(Value::as_str).unwrap_or("");
                             let lab = opt.get("label").and_then(Value::as_str).unwrap_or(val);
                             let mut on = selected.iter().any(|s| s == val);
-                            if ui.checkbox(&mut on, lab).changed() {
+                            if crate::widgets::switch_row(ui, &lab, &mut on).changed() {
                                 if on {
                                     selected.push(val.to_string());
                                 } else {
@@ -1703,10 +1707,10 @@ impl AdminPanel {
                             .unwrap_or(&cur)
                             .to_string();
                         let mut picked: Option<String> = None;
-                        egui::ComboBox::from_id_salt(format!("pset_{k}"))
+                        crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt(format!("pset_{k}"))
                             .selected_text(cur_label)
                             .width((ui.available_width() - 8.0).clamp(140.0, 320.0))
-                            .show_ui(ui, |ui| {
+                            .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
                                 for opt in &options {
                                     let val = opt.get("value").and_then(Value::as_str).unwrap_or("");
                                     let lab = opt.get("label").and_then(Value::as_str).unwrap_or(val);
@@ -1714,7 +1718,7 @@ impl AdminPanel {
                                         picked = Some(val.to_string());
                                     }
                                 }
-                            });
+                            }) });
                         if let Some(v) = picked {
                             form.insert(k.to_string(), json!(v));
                             changed = true;
@@ -1741,7 +1745,7 @@ impl AdminPanel {
                         let mut any_changed = false;
                         for (id, name) in &opts {
                             let mut on = selected.contains(id);
-                            if ui.checkbox(&mut on, name).changed() {
+                            if crate::widgets::switch_row(ui, &name, &mut on).changed() {
                                 if on {
                                     selected.push(*id);
                                 } else {
@@ -1762,10 +1766,10 @@ impl AdminPanel {
                             .map(|(_, n)| n.clone())
                             .unwrap_or_else(|| tr!("Ingen", "None").to_string());
                         let mut picked: Option<i64> = None;
-                        egui::ComboBox::from_id_salt(format!("pref_{k}"))
+                        crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt(format!("pref_{k}"))
                             .selected_text(cur_label)
                             .width((ui.available_width() - 8.0).clamp(140.0, 320.0))
-                            .show_ui(ui, |ui| {
+                            .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
                                 if ui.selectable_label(cur == 0, tr!("Ingen", "None")).clicked() {
                                     picked = Some(0);
                                 }
@@ -1774,7 +1778,7 @@ impl AdminPanel {
                                         picked = Some(*id);
                                     }
                                 }
-                            });
+                            }) });
                         if let Some(v) = picked {
                             form.insert(k.to_string(), json!(v));
                             changed = true;
@@ -1895,10 +1899,10 @@ impl AdminPanel {
         hint(ui, tr!("Vælg en kommando fra tilføjelsen. Udfyld de felter, den beder om, og tryk Kør kommando.", "Choose a command from the extension. Fill in the fields it asks for and press Run command."));
         ui.horizontal(|ui| {
             ui.label(tr!("Kommando:", "Command:"));
-            egui::ComboBox::from_id_salt("plugin_cmd_select")
+            crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt("plugin_cmd_select")
                 .selected_text(selected.clone())
                 .width((ui.available_width() - 80.0).clamp(140.0, 300.0))
-                .show_ui(ui, |ui| {
+                .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
                     for n in &names {
                         if ui.selectable_label(selected == *n, n).clicked() {
                             self.plugin_selected_command = Some(n.clone());
@@ -1906,7 +1910,7 @@ impl AdminPanel {
                             self.plugin_command_result = None;
                         }
                     }
-                });
+                }) });
         });
         let Some(cmd) = cmds
             .iter()
@@ -1954,17 +1958,17 @@ impl AdminPanel {
                     .unwrap_or_default()
             };
             if atype == "boolean" {
-                egui::ComboBox::from_id_salt(format!("pcmd_arg_{aname}"))
+                crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt(format!("pcmd_arg_{aname}"))
                     .selected_text(if val == "true" { tr!("Ja", "Yes") } else { tr!("Nej", "No") })
                     .width(120.0)
-                    .show_ui(ui, |ui| {
+                    .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
                         if ui.selectable_label(val == "true", tr!("Ja", "Yes")).clicked() {
                             val = "true".to_string();
                         }
                         if ui.selectable_label(val == "false", tr!("Nej", "No")).clicked() {
                             val = "false".to_string();
                         }
-                    });
+                    }) });
             } else {
                 ui.add(
                     egui::TextEdit::singleline(&mut val)
@@ -2172,15 +2176,15 @@ impl AdminPanel {
                 .and_then(|id| roles.iter().find(|(rid, _)| *rid == id))
                 .map(|(_, name)| name.clone())
                 .unwrap_or_else(|| tr!("Alle", "Everyone").to_string());
-            egui::ComboBox::from_id_salt("plugin_cap_audience")
+            crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt("plugin_cap_audience")
                 .selected_text(selected)
                 .width((ui.available_width() - 100.0).clamp(140.0, 260.0))
-                .show_ui(ui, |ui| {
+                .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
                     ui.selectable_value(&mut self.plugin_cap_audience, None, tr!("Alle", "Everyone"));
                     for (rid, name) in &roles {
                         ui.selectable_value(&mut self.plugin_cap_audience, Some(*rid), name);
                     }
-                });
+                }) });
         });
         ui.label(
             egui::RichText::new(
@@ -2222,8 +2226,7 @@ impl AdminPanel {
             if let Some(rid) = self.plugin_cap_audience {
                 if let Some((_, role_name)) = roles.iter().find(|(id, _)| *id == rid) {
                     let mut on = role_ids.contains(&rid);
-                    if ui
-                        .checkbox(&mut on, tr_fmt!("Tillad for rollen {role_name}", "Allow for role {role_name}"))
+                    if crate::widgets::switch_row(ui, &tr_fmt!("Tillad for rollen {role_name}", "Allow for role {role_name}"), &mut on)
                         .changed()
                     {
                         if on {
@@ -2240,7 +2243,7 @@ impl AdminPanel {
                 }
             } else {
                 let mut public = mode == "public";
-                if ui.checkbox(&mut public, tr!("Offentlig for alle", "Public for everyone")).changed() {
+                if crate::widgets::switch_row(ui, tr!("Offentlig for alle", "Public for everyone"), &mut public).changed() {
                     new_entry = Some(json!({
                         "configured": true,
                         "mode": if public { "public" } else { "restricted" },
@@ -2498,26 +2501,23 @@ impl AdminPanel {
             }
         });
         ui.add_space(10.0);
-        ui.checkbox(&mut self.allow_new_users, tr!("Tillad nye brugere", "Allow new users"));
+        crate::widgets::switch_row(ui, tr!("Tillad nye brugere", "Allow new users"), &mut self.allow_new_users);
         hint(ui, tr!("Lad nye personer oprette en konto på serveren uden invitation.", "Let new people create an account on the server without an invite."));
-        ui.checkbox(
-            &mut self.only_ask_password_first_join,
-            tr!("Spørg kun om adgangskode ved første login", "Ask for password only on first login"),
-        );
+        crate::widgets::switch_row(ui, tr!("Spørg kun om adgangskode ved første login", "Ask for password only on first login"), &mut self.only_ask_password_first_join);
         hint(ui, tr!("Spørg kun om serverens adgangskode første gang, en bruger logger ind.", "Ask for the server password only the first time a user logs in."));
-        ui.checkbox(&mut self.direct_messages, tr!("Tillad direkte beskeder", "Allow direct messages"));
+        crate::widgets::switch_row(ui, tr!("Tillad direkte beskeder", "Allow direct messages"), &mut self.direct_messages);
         hint(ui, tr!("Lad brugere sende private beskeder til hinanden.", "Let users send private messages to each other."));
-        ui.checkbox(&mut self.enable_plugins, tr!("Aktivér udvidelser", "Enable plugins"));
+        crate::widgets::switch_row(ui, tr!("Aktivér udvidelser", "Enable plugins"), &mut self.enable_plugins);
         hint(ui, tr!("Slå serverens tilføjelser til eller fra. En udvidelse er et ekstra program, der giver nye funktioner.", "Turn the server's extensions on or off. An extension is an extra program that adds new features."));
-        ui.checkbox(&mut self.simulcast, tr!("Send video i flere kvaliteter (simulcast)", "Send video in several qualities (simulcast)"));
+        crate::widgets::switch_row(ui, tr!("Send video i flere kvaliteter (simulcast)", "Send video in several qualities (simulcast)"), &mut self.simulcast);
         hint(ui, tr!("Sender videoen i flere kvaliteter, så brugere med dårligt internet kan vælge en lavere kvalitet.", "Sends the video in several qualities so users with a slow connection can choose a lower quality."));
-        ui.checkbox(&mut self.enable_search, tr!("Aktivér søgning", "Enable search"));
+        crate::widgets::switch_row(ui, tr!("Aktivér søgning", "Enable search"), &mut self.enable_search);
         hint(ui, tr!("Lad brugere søge i beskeder og filer på serveren.", "Let users search messages and files on the server."));
-        ui.checkbox(&mut self.link_previews, tr!("Aktivér link-forhåndsvisning", "Enable link previews"));
+        crate::widgets::switch_row(ui, tr!("Aktivér link-forhåndsvisning", "Enable link previews"), &mut self.link_previews);
         hint(ui, tr!("Vis et lille billede og en titel fra links, som folk skriver.", "Show a small image and a title from links people write."));
-        ui.checkbox(&mut self.welcome_dialog, tr!("Vis velkomstvindue", "Show welcome window"));
+        crate::widgets::switch_row(ui, tr!("Vis velkomstvindue", "Show welcome window"), &mut self.welcome_dialog);
         hint(ui, tr!("Vis en lille velkomst til nye brugere første gang, de logger ind.", "Show a small welcome to new users the first time they log in."));
-        ui.checkbox(&mut self.metrics, tr!("Indsaml statistik om serveren", "Collect server statistics"));
+        crate::widgets::switch_row(ui, tr!("Indsaml statistik om serveren", "Collect server statistics"), &mut self.metrics);
         hint(ui, tr!("Gemmer tal om serverens forbrug, fx hvor hårdt computeren arbejder, og hvor mange beskeder der sendes. Tallene vises under fanen Statistik.", "Saves figures about server usage, such as how hard the computer works and how many messages are sent. The figures are shown on the Metrics tab."));
         ui.add_space(12.0);
         if ui
@@ -2697,9 +2697,11 @@ impl AdminPanel {
                         for (perm, label_da, label_en) in all_perms.iter().copied() {
                             let label = crate::lang::tr(label_da, label_en);
                             let mut checked = is_owner || self.role_permissions.contains(perm);
-                            let resp = ui.add_enabled(
+                            let resp = crate::widgets::switch_row_enabled(
+                                ui,
                                 !is_owner,
-                                egui::Checkbox::new(&mut checked, label),
+                                label,
+                                &mut checked,
                             );
                             if resp.changed() {
                                 if checked {
@@ -2712,20 +2714,20 @@ impl AdminPanel {
                         }
                     });
                 ui.add_space(6.0);
-                ui.checkbox(
-                    &mut self.role_quota_override,
-                    tr!("Tilsidesæt brugerens lagerkvote", "Override user storage quota"),
-                );
+                crate::widgets::switch_row(ui, tr!("Tilsidesæt brugerens lagerkvote", "Override user storage quota"), &mut self.role_quota_override);
                 hint(ui, tr!("Slå til for at give brugere med rollen en anden grænse for, hvor meget de må uploade, end standarden.", "Turn on to give users with the role a different upload limit than the default."));
                 hint(ui, tr!("Største samlede mængde filer, hver bruger med rollen må uploade. 0 betyder ingen grænse. 1 GB er ca. 1.000 billeder.", "Maximum total amount of files each user with the role may upload. 0 means no limit. 1 GB is about 1,000 images."));
                 ui.horizontal(|ui| {
                     ui.label(tr!("Lagerkvote pr. bruger (GB, 0 = ubegrænset)", "Storage quota per user (GB, 0 = unlimited)"));
-                    ui.add_enabled(
-                        self.role_quota_override,
-                        egui::DragValue::new(&mut self.role_quota_gb)
-                            .range(0.0..=1024.0)
-                            .speed(0.5),
-                    );
+                    let quota_enabled = self.role_quota_override;
+                    crate::widgets::with_combo_style(ui, |ui| {
+                        ui.add_enabled(
+                            quota_enabled,
+                            egui::DragValue::new(&mut self.role_quota_gb)
+                                .range(0.0..=1024.0)
+                                .speed(0.5),
+                        );
+                    });
                 });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -3042,7 +3044,7 @@ impl AdminPanel {
                         .get(field)
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    if ui.checkbox(&mut checked, label).changed() {
+                    if crate::widgets::switch_row(ui, &label, &mut checked).changed() {
                         self.storage_form.insert(field.to_string(), json!(checked));
                     }
                     hint(ui, storage_field_hint(field));
@@ -3061,9 +3063,9 @@ impl AdminPanel {
                     };
                     ui.horizontal(|ui| {
                         ui.label(label);
-                        egui::ComboBox::from_id_salt(format!("storage_{field}"))
+                        crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt(format!("storage_{field}"))
                             .selected_text(selected)
-                            .show_ui(ui, |ui| {
+                            .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
                                 if ui
                                     .selectable_label(current == "prevent", tr!("Forhindr nye uploads", "Block new uploads"))
                                     .clicked()
@@ -3078,7 +3080,7 @@ impl AdminPanel {
                                     self.storage_form
                                         .insert(field.to_string(), json!("delete"));
                                 }
-                            });
+                            }) });
                     });
                     hint(ui, storage_field_hint(field));
                 }
@@ -3197,7 +3199,7 @@ impl AdminPanel {
         }
         let rl = self.rl_form.clone().unwrap_or_else(|| json!({}));
         let mut enabled = rl.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-        if ui.checkbox(&mut enabled, tr!("Aktivér grænser", "Enable limits")).changed() {
+        if crate::widgets::switch_row(ui, tr!("Aktivér grænser", "Enable limits"), &mut enabled).changed() {
             if let Some(obj) = self.rl_form.as_mut().and_then(Value::as_object_mut) {
                 obj.insert("enabled".to_string(), json!(enabled));
             }
@@ -3523,7 +3525,11 @@ impl AdminPanel {
                     let rid = role.get("id").and_then(Value::as_i64).unwrap_or(0);
                     let rname = role.get("name").and_then(Value::as_str).unwrap_or("");
                     let mut has = user_roles.contains(&rid);
-                    let resp = ui.add(egui::Checkbox::new(&mut has, format!("{rname} (#{rid})")));
+                    let resp = crate::widgets::switch_row(
+                        ui,
+                        &format!("{rname} (#{rid})"),
+                        &mut has,
+                    );
                     if resp.changed() {
                         let (path, ok) = if has {
                             ("users.addRole", tr!("Rollen er tilføjet.", "The role was added."))
@@ -3665,8 +3671,7 @@ impl AdminPanel {
                     {
                         self.confirm_delete_user = true;
                     }
-                    if ui
-                        .checkbox(&mut self.user_wipe, tr!("Slet også alle brugerens beskeder og filer (wipe)", "Also delete all the user's messages and files (wipe)"))
+                    if crate::widgets::switch_row(ui, tr!("Slet også alle brugerens beskeder og filer (wipe)", "Also delete all the user's messages and files (wipe)"), &mut self.user_wipe)
                         .on_hover_text(tr!("Sletter alt brugeren har skrevet og uploadet. Ellers vises beskeder som 'Slettet bruger'.", "Deletes everything the user wrote and uploaded. Otherwise messages appear as 'Deleted user'."))
                         .changed()
                     {
@@ -3838,16 +3843,16 @@ impl AdminPanel {
                             .map(str::to_string)
                     })
                     .unwrap_or_else(|| tr!("Standardrolle", "Default role").to_string());
-                egui::ComboBox::from_id_salt("invite_role")
+                crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt("invite_role")
                     .selected_text(current)
-                    .show_ui(ui, |ui| {
+                    .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
                         ui.selectable_value(&mut self.invite_role, None, tr!("Standardrolle", "Default role"));
                         for role in &roles_source {
                             let rid = role.get("id").and_then(Value::as_i64).unwrap_or(0);
                             let rname = role.get("name").and_then(Value::as_str).unwrap_or("");
                             ui.selectable_value(&mut self.invite_role, Some(rid), rname);
                         }
-                    });
+                    }) });
                 ui.end_row();
             });
         ui.add_space(6.0);
@@ -3983,9 +3988,9 @@ impl AdminPanel {
         ui.horizontal(|ui| {
             ui.label(tr!("Tidsrum", "Period"));
             let old_range = self.metrics_range.clone();
-            egui::ComboBox::from_id_salt("metrics_range")
+            crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt("metrics_range")
                 .selected_text(metric_range_label(&self.metrics_range))
-                .show_ui(ui, |ui| {
+                .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
                     for r in METRIC_RANGES {
                         ui.selectable_value(
                             &mut self.metrics_range,
@@ -3993,7 +3998,7 @@ impl AdminPanel {
                             metric_range_label(r),
                         );
                     }
-                });
+                }) });
             // The dropdown chooses the time range that the numbers below cover.
             if self.metrics_range != old_range {
                 self.data.remove("admin.metrics");
@@ -4233,7 +4238,7 @@ impl AdminPanel {
                                 }
                             });
                         });
-                        if ui.checkbox(&mut enabled, tr!("Aktivér udvidelse", "Enable extension")).on_hover_text(tr!("Slå til for at bruge tilføjelsen, slå fra for at stoppe den.", "Turn on to use the extension, turn off to stop it.")).changed() {
+                        if crate::widgets::switch_row(ui, tr!("Aktivér udvidelse", "Enable extension"), &mut enabled).on_hover_text(tr!("Slå til for at bruge tilføjelsen, slå fra for at stoppe den.", "Turn on to use the extension, turn off to stop it.")).changed() {
                             self.mutate(
                                 cmd_tx,
                                 "admin.plugins.edit",
@@ -4789,7 +4794,7 @@ impl AdminPanel {
                     let new_topic = topic_buf.trim().to_string();
                     let topic_changed = new_topic != ch.topic.clone().unwrap_or_default();
                     let mut private_val = *self.channel_private.entry(ch.id).or_insert(ch.private);
-                    let private_changed = ui.checkbox(&mut private_val, tr!("Privat", "Private")).changed();
+                    let private_changed = crate::widgets::switch_row(ui, tr!("Privat", "Private"), &mut private_val).changed();
                     if private_changed {
                         self.channel_private.insert(ch.id, private_val);
                     }
@@ -4878,7 +4883,7 @@ impl AdminPanel {
                 let new_topic = topic_buf.trim().to_string();
                 let topic_changed = new_topic != ch.topic.clone().unwrap_or_default();
                 let mut private_val = *self.channel_private.entry(ch.id).or_insert(ch.private);
-                let private_changed = ui.checkbox(&mut private_val, tr!("Privat", "Private")).changed();
+                let private_changed = crate::widgets::switch_row(ui, tr!("Privat", "Private"), &mut private_val).changed();
                 if private_changed {
                     self.channel_private.insert(ch.id, private_val);
                 }
@@ -4987,9 +4992,9 @@ impl AdminPanel {
                     .find(|c| Some(c.id) == self.new_channel_category)
                     .map(|c| c.name.clone())
                     .unwrap_or_default();
-                egui::ComboBox::from_id_salt("admin_new_channel_category")
+                crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt("admin_new_channel_category")
                     .selected_text(selected_cat)
-                    .show_ui(ui, |ui| {
+                    .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
                         for c in &categories {
                             ui.selectable_value(
                                 &mut self.new_channel_category,
@@ -4997,15 +5002,15 @@ impl AdminPanel {
                                 &c.name,
                             );
                         }
-                    });
+                    }) });
                 let kind_label = if self.new_channel_kind == "VOICE" {
                     tr!("Stemme", "Voice")
                 } else {
                     tr!("Tekst", "Text")
                 };
-                egui::ComboBox::from_id_salt("admin_new_channel_kind")
+                crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt("admin_new_channel_kind")
                     .selected_text(kind_label)
-                    .show_ui(ui, |ui| {
+                    .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
                         ui.selectable_value(
                             &mut self.new_channel_kind,
                             "TEXT".to_string(),
@@ -5016,7 +5021,7 @@ impl AdminPanel {
                             "VOICE".to_string(),
                             tr!("Stemme", "Voice"),
                         );
-                    });
+                    }) });
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_channel_name)
                         .hint_text(tr!("Kanalnavn", "Channel name"))
@@ -5181,13 +5186,13 @@ impl AdminPanel {
                             .perm_user_id
                             .map(|id| state.user_name(id))
                             .unwrap_or_else(|| tr!("Vælg bruger", "Choose user").to_string());
-                        egui::ComboBox::from_id_salt("perm_user")
+                        crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt("perm_user")
                             .selected_text(current)
-                            .show_ui(ui, |ui| {
+                            .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
                                 for (id, name) in &users {
                                     ui.selectable_value(&mut self.perm_user_id, Some(*id), name);
                                 }
-                            });
+                            }) });
                     } else {
                         let current = self
                             .perm_role_id
@@ -5200,22 +5205,22 @@ impl AdminPanel {
                                     .map(str::to_string)
                             })
                             .unwrap_or_else(|| tr!("Vælg rolle", "Choose role").to_string());
-                        egui::ComboBox::from_id_salt("perm_role")
+                        crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt("perm_role")
                             .selected_text(current)
-                            .show_ui(ui, |ui| {
+                            .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
                                 for role in &state.roles {
                                     let rid = role.get("id").and_then(Value::as_i64).unwrap_or(0);
                                     let rname = role.get("name").and_then(Value::as_str).unwrap_or("");
                                     ui.selectable_value(&mut self.perm_role_id, Some(rid), rname);
                                 }
-                            });
+                            }) });
                     }
                 });
                 hint(ui, tr!("Se kanal lader brugeren se kanalen. Send beskeder gælder tekstkanaler. Deltag, Tal, Del skærm og webkamera gælder stemmekanaler.", "View channel lets the user see the channel. Send messages applies to text channels. Join, Speak, Share screen and Webcam apply to voice channels."));
                 ui.horizontal_wrapped(|ui| {
                     for (perm, label_da, label_en) in CHANNEL_PERMISSIONS {
                         let mut checked = self.perm_selected.contains(perm);
-                        if ui.checkbox(&mut checked, crate::lang::tr(label_da, label_en)).changed() {
+                        if crate::widgets::switch_row(ui, crate::lang::tr(label_da, label_en), &mut checked).changed() {
                             if checked {
                                 self.perm_selected.insert(perm.to_string());
                             } else {

@@ -8,6 +8,7 @@ use sharkord_native::session::Session;
 use sharkord_native::NetError;
 use tokio::sync::{mpsc, watch};
 
+use crate::disk_cache;
 use crate::voice_engine::{self, EngineCommand, EngineEvent, ScreenQuality, VoiceEngine};
 
 #[allow(dead_code)]
@@ -42,6 +43,8 @@ pub enum UiCommand {
     SetMicFilters(crate::audio_engine::MicFilterConfig),
     /// Live update of one remote user's playback volume.
     SetUserVolume { user_id: i64, volume: f32 },
+    /// Send a floating emoji reaction to the current voice channel.
+    SendVoiceReaction { emoji: String },
     UpdateVoiceState {
         channel_id: i64,
         mic_muted: bool,
@@ -75,6 +78,13 @@ pub enum UiCommand {
         plugin_id: String,
         command_name: String,
         args: Value,
+    },
+    /// Run a plugin action (music-bot/IPtv topbar panels) via plugins.executeAction.
+    PluginAction {
+        plugin_id: String,
+        action_name: String,
+        payload: Value,
+        generation: u64,
     },
     /// Generic tRPC mutation whose result is routed back by `key`.
     RpcMutate {
@@ -186,6 +196,7 @@ pub enum UiEvent {
         channel_id: i64,
     },
     VoiceLeft,
+    VoiceJoinFailed(String),
     VoiceEngine(EngineEvent),
     ActionError(String),
     Disconnected(String),
@@ -206,6 +217,12 @@ pub enum UiEvent {
     },
     PluginCommandResult {
         plugin_id: String,
+        result: Result<Value, String>,
+    },
+    PluginActionResult {
+        plugin_id: String,
+        action_name: String,
+        generation: u64,
         result: Result<Value, String>,
     },
     DmOpened {
@@ -250,7 +267,7 @@ impl UiSender {
     pub fn send(&self, ev: UiEvent) -> Result<(), std::sync::mpsc::SendError<UiEvent>> {
         let res = self.tx.send(ev);
         if let Some(ctx) = &self.ctx {
-            ctx.request_repaint();
+            crate::tray::wake_ui(ctx);
         }
         res
     }
@@ -451,6 +468,16 @@ async fn worker_main(
     ev_tx: &UiSender,
     frames: crate::voice_engine::SharedFrames,
 ) {
+    // Move cache files from the old `%TEMP%` folder into the app data cache,
+    // then trim both caches so a large cache left by an earlier session is
+    // brought back under the limit right away. Run on the blocking pool so a
+    // one-time cross-drive copy cannot stall the async worker loop.
+    let _ = tokio::task::spawn_blocking(|| {
+        disk_cache::migrate_legacy_temp_cache();
+        disk_cache::prune(&disk_cache::media_dir(), disk_cache::CACHE_LIMIT_BYTES, None);
+        disk_cache::prune(&disk_cache::images_dir(), disk_cache::CACHE_LIMIT_BYTES, None);
+    })
+    .await;
     let mut session: Option<Session> = None;
     let mut events: Option<mpsc::UnboundedReceiver<SessionEvent>> = None;
     let mut closed: Option<watch::Receiver<Option<String>>> = None;
@@ -461,6 +488,7 @@ async fn worker_main(
     let mut webcam_enabled = false;
     let mut mic_muted = false;
     let mut sound_muted = false;
+    let mut server_muted = false;
     // One task serializes voice.updateState mutations and drops stale snapshots,
     // so rapid toggles cannot reach the server out of order or block the loop.
     let (voice_state_tx, mut voice_state_rx) = mpsc::unbounded_channel::<(
@@ -583,6 +611,7 @@ async fn worker_main(
                                     webcam_enabled = false;
                                     mic_muted = want_mic;
                                     sound_muted = want_sound;
+                                    server_muted = false;
                                     engine_reported_error = false;
                                     suppress_own_left_until = Some(
                                         tokio::time::Instant::now()
@@ -627,14 +656,14 @@ async fn worker_main(
                                                 sound_muted: sound_muted,
                                                 webcam_enabled: false,
                                                 sharing_screen: false,
-                                                ..Default::default()
+                                                server_muted,
                                             },
                                         },
                                     ));
                                 }
                                 Err(e) => {
                                     joined_channel = None;
-                                    let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!(
+                                    let _ = ev_tx.send(UiEvent::VoiceJoinFailed(tr_fmt!(
                                         "kunne ikke deltage i stemmekanalen: {e}",
                                         "could not join the voice channel: {e}"
                                     )));
@@ -649,6 +678,10 @@ async fn worker_main(
                         webcam_enabled: new_cam,
                         sharing_screen: new_screen,
                     } => {
+                        let prev_mic = mic_muted;
+                        let prev_sound = sound_muted;
+                        let prev_cam = webcam_enabled;
+                        let prev_screen = sharing_screen;
                         mic_muted = new_mic;
                         sound_muted = new_sound;
                         webcam_enabled = new_cam;
@@ -658,6 +691,25 @@ async fn worker_main(
                             let _ = eng.cmd_tx.send(EngineCommand::SetSoundMuted(new_sound));
                         }
                         if let Some(s) = session.as_ref() {
+                            let own_state = |mic: bool, sound: bool, cam: bool, screen: bool| {
+                                SessionEvent::VoiceUserStateUpdated {
+                                    channel_id,
+                                    user_id: s.join.own_user_id,
+                                    state: VoiceUserState {
+                                        mic_muted: mic,
+                                        sound_muted: sound,
+                                        webcam_enabled: cam,
+                                        sharing_screen: screen,
+                                        server_muted,
+                                    },
+                                }
+                            };
+                            // Apply the new state right away so repeated clicks
+                            // (for example undeafen right after deafen) build on
+                            // the new values instead of the stale server state.
+                            let _ = ev_tx.send(UiEvent::Session(own_state(
+                                new_mic, new_sound, new_cam, new_screen,
+                            )));
                             match s
                                 .trpc()
                                 .mutate(
@@ -671,22 +723,23 @@ async fn worker_main(
                                 )
                                 .await
                             {
-                                Ok(_) => {
-                                    let _ = ev_tx.send(UiEvent::Session(
-                                        SessionEvent::VoiceUserStateUpdated {
-                                            channel_id,
-                                            user_id: s.join.own_user_id,
-                                            state: VoiceUserState {
-                                                mic_muted: new_mic,
-                                                sound_muted: new_sound,
-                                                webcam_enabled: new_cam,
-                                                sharing_screen: new_screen,
-                                                ..Default::default()
-                                            },
-                                        },
-                                    ));
-                                }
+                                Ok(_) => {}
                                 Err(e) => {
+                                    mic_muted = prev_mic;
+                                    sound_muted = prev_sound;
+                                    webcam_enabled = prev_cam;
+                                    sharing_screen = prev_screen;
+                                    if let Some(eng) = engine.as_ref() {
+                                        let _ = eng
+                                            .cmd_tx
+                                            .send(EngineCommand::SetMicMuted(prev_mic));
+                                        let _ = eng
+                                            .cmd_tx
+                                            .send(EngineCommand::SetSoundMuted(prev_sound));
+                                    }
+                                    let _ = ev_tx.send(UiEvent::Session(own_state(
+                                        prev_mic, prev_sound, prev_cam, prev_screen,
+                                    )));
                                     let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!(
                                         "kunne ikke ændre stemmetilstand: {e}",
                                         "could not change the voice state: {e}"
@@ -782,6 +835,20 @@ async fn worker_main(
                                 .send(EngineCommand::SetUserVolume { user_id, volume });
                         }
                     }
+                    UiCommand::SendVoiceReaction { emoji } => {
+                        if let Some(s) = session.as_ref() {
+                            if let Err(e) = s
+                                .trpc()
+                                .mutate("voice.sendReaction", Some(json!({ "emoji": emoji })))
+                                .await
+                            {
+                                let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!(
+                                    "kunne ikke sende stemmereaktionen: {e}",
+                                    "could not send the voice reaction: {e}"
+                                )));
+                            }
+                        }
+                    }
                     UiCommand::Disconnect => {
                         if let Some(eng) = engine.take() {
                             eng.shutdown().await;
@@ -797,9 +864,20 @@ async fn worker_main(
                     }
                     UiCommand::FetchUrl { key, url } => {
                         let ev = ev_tx.clone();
+                        // Image keys cover avatars, banners, server logos and emojis.
+                        let image = key.starts_with(crate::images::IMAGE_KEY_PREFIX);
                         tokio::spawn(async move {
+                            if image {
+                                if let Some(bytes) = disk_cache::load_cached_image(&url) {
+                                    let _ = ev.send(UiEvent::UrlData { key, bytes });
+                                    return;
+                                }
+                            }
                             match http::fetch_bytes(&url).await {
                                 Ok(bytes) => {
+                                    if image {
+                                        disk_cache::store_image(&url, &bytes);
+                                    }
                                     let _ = ev.send(UiEvent::UrlData { key, bytes });
                                 }
                                 Err(e) => {
@@ -885,6 +963,47 @@ async fn worker_main(
                         } else {
                             let _ = ev_tx.send(UiEvent::PluginCommandResult {
                                 plugin_id,
+                                result: Err(tr!("ikke forbundet", "not connected").to_string()),
+                            });
+                        }
+                    }
+                    UiCommand::PluginAction {
+                        plugin_id,
+                        action_name,
+                        payload,
+                        generation,
+                    } => {
+                        if let Some(s) = session.as_ref() {
+                            // Run off the worker loop: playlist reloads and music
+                            // searches can be slow and must not stall voice or chat.
+                            let trpc = s.trpc().clone();
+                            let ev_tx = ev_tx.clone();
+                            tokio::spawn(async move {
+                                let mut obj = serde_json::Map::new();
+                                obj.insert("pluginId".to_string(), json!(plugin_id));
+                                obj.insert("actionName".to_string(), json!(action_name));
+                                if !payload.is_null() {
+                                    obj.insert("payload".to_string(), payload);
+                                }
+                                let result = match trpc
+                                    .mutate("plugins.executeAction", Some(Value::Object(obj)))
+                                    .await
+                                {
+                                    Ok(v) => Ok(v),
+                                    Err(e) => Err(e.to_string()),
+                                };
+                                let _ = ev_tx.send(UiEvent::PluginActionResult {
+                                    plugin_id,
+                                    action_name,
+                                    generation,
+                                    result,
+                                });
+                            });
+                        } else {
+                            let _ = ev_tx.send(UiEvent::PluginActionResult {
+                                plugin_id,
+                                action_name,
+                                generation,
                                 result: Err(tr!("ikke forbundet", "not connected").to_string()),
                             });
                         }
@@ -1109,6 +1228,11 @@ async fn worker_main(
                         tokio::spawn(async move {
                             match http::download_to(&url, std::path::Path::new(&dest)).await {
                                 Ok(()) => {
+                                    disk_cache::prune(
+                                        &disk_cache::media_dir(),
+                                        disk_cache::CACHE_LIMIT_BYTES,
+                                        Some(std::path::Path::new(&dest)),
+                                    );
                                     let _ = ev_tx.send(UiEvent::AttachmentReady { url, path: dest });
                                 }
                                 Err(e) => {
@@ -1154,7 +1278,29 @@ async fn worker_main(
                         webcam_enabled = false;
                         mic_muted = false;
                         sound_muted = false;
+                        server_muted = false;
                         let _ = ev_tx.send(UiEvent::VoiceLeft);
+                    }
+                    if let SessionEvent::VoiceUserJoined {
+                        channel_id,
+                        user_id,
+                        state: voice_state,
+                    }
+                    | SessionEvent::VoiceUserStateUpdated {
+                        channel_id,
+                        user_id,
+                        state: voice_state,
+                    } = &ev
+                    {
+                        if joined_channel == Some(*channel_id)
+                            && session
+                                .as_ref()
+                                .is_some_and(|s| s.join.own_user_id == *user_id)
+                        {
+                            // Keep the synthetic UI state below in step with a
+                            // moderator mute until the server's own update lands.
+                            server_muted = voice_state.server_muted;
+                        }
                     }
                     let _ = ev_tx.send(UiEvent::Session(ev));
                 }
