@@ -40,17 +40,7 @@ enum WebcamPreviewMsg {
     Error(String),
 }
 
-const LOCALES: [(&str, &str); 9] = [
-    ("en", "English"),
-    ("cs", "Čeština"),
-    ("es", "Español"),
-    ("fr", "Français"),
-    ("it", "Italiano"),
-    ("ru", "Русский"),
-    ("zh", "中文"),
-    ("pt-BR", "Português (Brasil)"),
-    ("tr", "Türkçe"),
-];
+const LOCALES: [(&str, &str); 2] = [("da", "Dansk"), ("en", "English")];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UserTab {
@@ -225,7 +215,7 @@ impl UserSettingsPanel {
         ok: &str,
     ) {
         self.error = None;
-        self.message = Some("Gemmer...".to_string());
+        self.message = Some(tr!("Gemmer...", "Saving...").to_string());
         self.send(
             cmd_tx,
             UiCommand::RpcMutate {
@@ -323,7 +313,7 @@ impl UserSettingsPanel {
                 ui.set_min_width((win_w - 40.0).max(360.0));
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("Brugerindstillinger")
+                        egui::RichText::new(tr!("Brugerindstillinger", "User settings"))
                             .color(TEXT)
                             .strong()
                             .size(15.0),
@@ -364,14 +354,14 @@ impl UserSettingsPanel {
                                 .show(ui, |ui| {
                                     ui.set_width(168.0);
                                     let tabs = [
-                                        (UserTab::Profile, "Profil", LineIcon::Person),
-                                        (UserTab::Devices, "Enheder", LineIcon::Headphones),
-                                        (UserTab::Hotkeys, "Hotkeys", LineIcon::Keyboard),
-                                        (UserTab::Password, "Adgangskode", LineIcon::Key),
-                                        (UserTab::Sessions, "Sessioner", LineIcon::Sessions),
-                                        (UserTab::Notifications, "Notifikationer", LineIcon::Bell),
-                                        (UserTab::Others, "Andre", LineIcon::Sliders),
-                                        (UserTab::DeleteAccount, "Slet konto", LineIcon::Trash),
+                                        (UserTab::Profile, tr!("Profil", "Profile"), LineIcon::Person),
+                                        (UserTab::Devices, tr!("Enheder", "Devices"), LineIcon::Headphones),
+                                        (UserTab::Hotkeys, tr!("Genvejstaster", "Shortcuts"), LineIcon::Keyboard),
+                                        (UserTab::Password, tr!("Adgangskode", "Password"), LineIcon::Key),
+                                        (UserTab::Sessions, tr!("Sessioner", "Sessions"), LineIcon::Sessions),
+                                        (UserTab::Notifications, tr!("Notifikationer", "Notifications"), LineIcon::Bell),
+                                        (UserTab::Others, tr!("Andre", "Other"), LineIcon::Sliders),
+                                        (UserTab::DeleteAccount, tr!("Slet konto", "Delete account"), LineIcon::Trash),
                                     ];
                                     for (tab, label, icon) in tabs {
                                         let selected = self.tab == tab;
@@ -448,9 +438,9 @@ impl UserSettingsPanel {
         base_url: &str,
         images: &mut ImageCache,
     ) {
-        ui.heading(egui::RichText::new("Din profil").color(TEXT));
+        ui.heading(egui::RichText::new(tr!("Din profil", "Your profile")).color(TEXT));
         ui.label(
-            egui::RichText::new("Opdater dine personlige oplysninger og dit udseende.")
+            egui::RichText::new(tr!("Opdater dine personlige oplysninger og dit udseende.", "Update your personal details and appearance."))
                 .color(MUTED)
                 .size(12.0),
         );
@@ -505,24 +495,24 @@ impl UserSettingsPanel {
         ui.add_space(8.0);
 
         ui.label(egui::RichText::new("Avatar").color(MUTED).size(12.0).strong());
-        hint(ui, "Dit profilbillede. Skriv stien til en billedfil på computeren og tryk Upload avatar.");
+        hint(ui, tr!("Dit profilbillede. Skriv stien til en billedfil på computeren og tryk Upload avatar.", "Your profile picture. Enter the path to an image file on the computer and click Upload avatar."));
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(
                 if has_avatar { GREEN } else { MUTED },
-                if has_avatar { "Avatar er sat" } else { "Intet avatar" },
+                if has_avatar { tr!("Avatar er sat", "Avatar is set") } else { tr!("Intet avatar", "No avatar") },
             );
             ui.add(
                 egui::TextEdit::singleline(&mut self.avatar_path)
-                    .hint_text("Sti til billedfil (fx C:\\billede.png)")
+                    .hint_text(tr!("Sti til billedfil (fx C:\\billede.png)", "Path to image file (e.g. C:\\picture.png)"))
                     .desired_width(320.0),
             );
             let path = self.avatar_path.trim().to_string();
             if ui
-                .add_enabled(!path.is_empty(), egui::Button::new("Upload avatar"))
+                .add_enabled(!path.is_empty(), egui::Button::new(tr!("Upload avatar", "Upload avatar")))
                 .clicked()
             {
                 self.error = None;
-                self.message = Some("Uploader avatar...".to_string());
+                self.message = Some(tr!("Uploader avatar...", "Uploading avatar...").to_string());
                 self.send(
                     cmd_tx,
                     UiCommand::UploadProfileImage {
@@ -532,11 +522,11 @@ impl UserSettingsPanel {
                 );
             }
             if ui
-                .add_enabled(has_avatar, egui::Button::new("Fjern"))
+                .add_enabled(has_avatar, egui::Button::new(tr!("Fjern", "Remove")))
                 .clicked()
             {
                 self.error = None;
-                self.message = Some("Fjerner avatar...".to_string());
+                self.message = Some(tr!("Fjerner avatar...", "Removing avatar...").to_string());
                 self.send(
                     cmd_tx,
                     UiCommand::UploadProfileImage {
@@ -547,26 +537,26 @@ impl UserSettingsPanel {
             }
         });
         ui.add_space(6.0);
-        ui.label(egui::RichText::new("Banner").color(MUTED).size(12.0).strong());
-        hint(ui, "Det brede billede øverst på din profil. Samme fremgangsmåde som avatar.");
+        ui.label(egui::RichText::new(tr!("Banner", "Banner")).color(MUTED).size(12.0).strong());
+        hint(ui, tr!("Det brede billede øverst på din profil. Samme fremgangsmåde som avatar.", "The wide image at the top of your profile. Same procedure as the avatar."));
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(
                 if has_banner { GREEN } else { MUTED },
-                if has_banner { "Banner er sat" } else { "Intet banner" },
+                if has_banner { tr!("Banner er sat", "Banner is set") } else { tr!("Intet banner", "No banner") },
             );
             let edit_w = (ui.available_width() - 190.0).clamp(120.0, 320.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.banner_path)
-                    .hint_text("Sti til billedfil")
+                    .hint_text(tr!("Sti til billedfil", "Path to image file"))
                     .desired_width(edit_w),
             );
             let path = self.banner_path.trim().to_string();
             if ui
-                .add_enabled(!path.is_empty(), egui::Button::new("Upload banner"))
+                .add_enabled(!path.is_empty(), egui::Button::new(tr!("Upload banner", "Upload banner")))
                 .clicked()
             {
                 self.error = None;
-                self.message = Some("Uploader banner...".to_string());
+                self.message = Some(tr!("Uploader banner...", "Uploading banner...").to_string());
                 self.send(
                     cmd_tx,
                     UiCommand::UploadProfileImage {
@@ -576,11 +566,11 @@ impl UserSettingsPanel {
                 );
             }
             if ui
-                .add_enabled(has_banner, egui::Button::new("Fjern"))
+                .add_enabled(has_banner, egui::Button::new(tr!("Fjern", "Remove")))
                 .clicked()
             {
                 self.error = None;
-                self.message = Some("Fjerner banner...".to_string());
+                self.message = Some(tr!("Fjerner banner...", "Removing banner...").to_string());
                 self.send(
                     cmd_tx,
                     UiCommand::UploadProfileImage {
@@ -599,8 +589,8 @@ impl UserSettingsPanel {
             .spacing([12.0, 8.0])
             .show(ui, |ui| {
                 ui.vertical(|ui| {
-                    ui.label("Brugernavn");
-                    hint(ui, "Det navn andre ser på serveren. 1-24 tegn.");
+                    ui.label(tr!("Brugernavn", "Username"));
+                    hint(ui, tr!("Det navn andre ser på serveren. 1-24 tegn.", "The name others see on the server. 1-24 characters."));
                 });
                 ui.add(
                     egui::TextEdit::singleline(&mut self.name)
@@ -609,20 +599,20 @@ impl UserSettingsPanel {
                 );
                 ui.end_row();
                 ui.vertical(|ui| {
-                    ui.label("Bio");
-                    hint(ui, "En kort tekst om dig, som vises på din profil.");
+                    ui.label(tr!("Bio", "Bio"));
+                    hint(ui, tr!("En kort tekst om dig, som vises på din profil.", "A short text about you shown on your profile."));
                 });
                 ui.add(
                     egui::TextEdit::multiline(&mut self.bio)
                         .desired_width(field_w)
                         .desired_rows(3)
                         .char_limit(160)
-                        .hint_text("Fortæl lidt om dig selv..."),
+                        .hint_text(tr!("Fortæl lidt om dig selv...", "Tell us a little about yourself...")),
                 );
                 ui.end_row();
                 ui.vertical(|ui| {
-                    ui.label("Profilfarve");
-                    hint(ui, "Farven på dit profilbillede og dit navn. Skriv en farvekode, fx #5865f2, eller vælg en nedenfor.");
+                    ui.label(tr!("Profilfarve", "Profile colour"));
+                    hint(ui, tr!("Farven på dit profilbillede og dit navn. Skriv en farvekode, fx #5865f2, eller vælg en nedenfor.", "The colour of your profile picture and name. Enter a colour code, e.g. #5865f2, or pick one below."));
                 });
                 ui.horizontal(|ui| {
                     ui.add(
@@ -639,8 +629,8 @@ impl UserSettingsPanel {
                 ui.end_row();
             });
         ui.add_space(8.0);
-        ui.label(egui::RichText::new("Farvepalet").color(MUTED).size(12.0).strong());
-        hint(ui, "Klik på en farve for at bruge den som profilfarve.");
+        ui.label(egui::RichText::new(tr!("Farvepalet", "Colour palette")).color(MUTED).size(12.0).strong());
+        hint(ui, tr!("Klik på en farve for at bruge den som profilfarve.", "Click a colour to use it as your profile colour."));
         ui.horizontal_wrapped(|ui| {
             for hex in PROFILE_COLORS {
                 let selected = self.profile_color.eq_ignore_ascii_case(hex);
@@ -661,7 +651,7 @@ impl UserSettingsPanel {
         ui.add_space(12.0);
         if ui
             .add(
-                egui::Button::new(egui::RichText::new("Gem profil").color(WHITE).strong())
+                egui::Button::new(egui::RichText::new(tr!("Gem profil", "Save profile")).color(WHITE).strong())
                     .fill(BLURPLE),
             )
             .clicked()
@@ -670,13 +660,13 @@ impl UserSettingsPanel {
             let color = self.profile_color.trim().to_string();
             if name.is_empty() || name.chars().count() > 24 {
                 self.message = None;
-                self.error = Some("Brugernavnet skal være 1-24 tegn.".to_string());
+                self.error = Some(tr!("Brugernavnet skal være 1-24 tegn.", "The username must be 1-24 characters.").to_string());
             } else if parse_hex_color(&color).is_none()
                 || !(color.len() == 4 || color.len() == 7)
                 || !color.starts_with('#')
             {
                 self.message = None;
-                self.error = Some("Farvekoden skal se ud som fx #5865f2.".to_string());
+                self.error = Some(tr!("Farvekoden skal se ud som fx #5865f2.", "The colour code must look like e.g. #5865f2.").to_string());
             } else {
                 self.mutate(
                     cmd_tx,
@@ -687,7 +677,7 @@ impl UserSettingsPanel {
                         "profileColor": color,
                         "bio": self.bio.trim(),
                     }),
-                    "Profilen er opdateret.",
+                    tr!("Profilen er opdateret.", "Profile updated."),
                 );
             }
         }
@@ -695,9 +685,9 @@ impl UserSettingsPanel {
     }
 
     fn ui_devices(&mut self, ui: &mut egui::Ui, saved: &mut Option<Prefs>) {
-        ui.heading(egui::RichText::new("Enheder").color(TEXT));
+        ui.heading(egui::RichText::new(tr!("Enheder", "Devices")).color(TEXT));
         ui.label(
-            egui::RichText::new("Administrer dine enheder og deres indstillinger.")
+            egui::RichText::new(tr!("Administrer dine enheder og deres indstillinger.", "Manage your devices and their settings."))
                 .color(MUTED)
                 .size(12.0),
         );
@@ -706,10 +696,10 @@ impl UserSettingsPanel {
             self.load_devices();
         }
 
-        ui.label(egui::RichText::new("Højttaler / afspilning").color(MUTED).size(12.0).strong());
-        hint(ui, "Den enhed hvor du hører stemmekanaler og videoer.");
+        ui.label(egui::RichText::new(tr!("Højttaler / afspilning", "Speaker / playback")).color(MUTED).size(12.0).strong());
+        hint(ui, tr!("Den enhed hvor du hører stemmekanaler og videoer.", "The device where you hear voice channels and videos."));
         let current = if self.prefs.playback_id.is_empty() {
-            "Standardenhed".to_string()
+            tr!("Standardenhed", "Default device").to_string()
         } else {
             self.prefs.playback_id.clone()
         };
@@ -717,17 +707,17 @@ impl UserSettingsPanel {
             .selected_text(current)
             .width((ui.available_width() - 8.0).clamp(180.0, 360.0))
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.prefs.playback_id, String::new(), "Standardenhed");
+                ui.selectable_value(&mut self.prefs.playback_id, String::new(), tr!("Standardenhed", "Default device"));
                 for name in &self.output_devices {
                     ui.selectable_value(&mut self.prefs.playback_id, name.clone(), name);
                 }
             });
         ui.add_space(6.0);
 
-        ui.label(egui::RichText::new("Mikrofon").color(MUTED).size(12.0).strong());
-        hint(ui, "Den enhed der optager din stemme, når du taler.");
+        ui.label(egui::RichText::new(tr!("Mikrofon", "Microphone")).color(MUTED).size(12.0).strong());
+        hint(ui, tr!("Den enhed der optager din stemme, når du taler.", "The device that records your voice when you speak."));
         let current = if self.prefs.microphone_id.is_empty() {
-            "Standardenhed".to_string()
+            tr!("Standardenhed", "Default device").to_string()
         } else {
             self.prefs.microphone_id.clone()
         };
@@ -735,19 +725,19 @@ impl UserSettingsPanel {
             .selected_text(current)
             .width((ui.available_width() - 8.0).clamp(180.0, 360.0))
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.prefs.microphone_id, String::new(), "Standardenhed");
+                ui.selectable_value(&mut self.prefs.microphone_id, String::new(), tr!("Standardenhed", "Default device"));
                 for name in &self.input_devices {
                     ui.selectable_value(&mut self.prefs.microphone_id, name.clone(), name);
                 }
             });
         ui.add_space(6.0);
 
-        ui.label(egui::RichText::new("Støjfilter").color(MUTED).size(12.0).strong());
-        hint(ui, "Fjerner baggrundsstøj fra mikrofonen, fx ventilator og tastelyd. Vælg Fra for at slå dette filter fra.");
+        ui.label(egui::RichText::new(tr!("Støjfilter", "Noise filter")).color(MUTED).size(12.0).strong());
+        hint(ui, tr!("Fjerner baggrundsstøj fra mikrofonen, fx ventilator og tastelyd. Vælg Fra for at slå dette filter fra.", "Removes background noise from the microphone, e.g. fans and key clicks. Choose Off to turn this filter off."));
         let noise_label = if self.prefs.noise_suppression == "none" {
-            "Fra"
+            tr!("Fra", "Off")
         } else {
-            "Standard (fjerner baggrundsstøj)"
+            tr!("Standard (fjerner baggrundsstøj)", "Standard (removes background noise)")
         };
         egui::ComboBox::from_id_salt("dev_noise")
             .selected_text(noise_label)
@@ -756,16 +746,16 @@ impl UserSettingsPanel {
                 ui.selectable_value(
                     &mut self.prefs.noise_suppression,
                     "none".to_string(),
-                    "Fra",
+                    tr!("Fra", "Off"),
                 );
                 ui.selectable_value(
                     &mut self.prefs.noise_suppression,
                     "standard".to_string(),
-                    "Standard (fjerner baggrundsstøj)",
+                    tr!("Standard (fjerner baggrundsstøj)", "Standard (removes background noise)"),
                 );
             });
         ui.label(
-            egui::RichText::new("Støjfiltret virker med det samme – også mens du er i en stemmekanal. Skift af mikrofon eller højttaler bruger du ved at forlade og genindtræde i kanalen.")
+            egui::RichText::new(tr!("Støjfiltret virker med det samme – også mens du er i en stemmekanal. Skift af mikrofon eller højttaler bruger du ved at forlade og genindtræde i kanalen.", "The noise filter takes effect at once, also while you are in a voice channel. To change microphone or speaker, leave and rejoin the channel."))
                 .color(MUTED)
                 .size(11.0),
         );
@@ -774,30 +764,30 @@ impl UserSettingsPanel {
             false,
             egui::Checkbox::new(
                 &mut self.prefs.echo_cancellation,
-                "Fjern ekko fra højttalere (ikke klar endnu)",
+                tr!("Fjern ekko fra højttalere (ikke klar endnu)", "Remove echo from speakers (not ready yet)"),
             ),
         );
-        hint(ui, "Fjerner din egen stemme, når den kommer tilbage fra højttalerne. Virker ikke i denne klient endnu.");
+        hint(ui, tr!("Fjerner din egen stemme, når den kommer tilbage fra højttalerne. Virker ikke i denne klient endnu.", "Removes your own voice when it comes back from the speakers. Does not work in this client yet."));
         ui.checkbox(
             &mut self.prefs.auto_gain_control,
-            "Juster mikrofonstyrken automatisk",
+            tr!("Juster mikrofonstyrken automatisk", "Adjust microphone level automatically"),
         );
-        hint(ui, "Justerer mikrofonlyden automatisk, så du høres lige højt hele tiden.");
-        ui.checkbox(&mut self.prefs.noise_gate_enabled, "Dæmp mikrofonen, når du ikke taler");
-        hint(ui, "Dæmper mikrofonen, når du ikke taler, så baggrundslyd ikke kommer med.");
+        hint(ui, tr!("Justerer mikrofonlyden automatisk, så du høres lige højt hele tiden.", "Adjusts the microphone level automatically so you are heard at the same volume all the time."));
+        ui.checkbox(&mut self.prefs.noise_gate_enabled, tr!("Dæmp mikrofonen, når du ikke taler", "Mute the microphone when you are not speaking"));
+        hint(ui, tr!("Dæmper mikrofonen, når du ikke taler, så baggrundslyd ikke kommer med.", "Lowers the microphone when you are not speaking so background sound does not come through."));
         ui.horizontal(|ui| {
             ui.add_enabled_ui(self.prefs.noise_gate_enabled, |ui| {
-                ui.label("Lydgrænse");
+                ui.label(tr!("Lydgrænse", "Sound threshold"));
                 ui.add(egui::DragValue::new(&mut self.prefs.noise_gate_threshold_db).range(-80..=0));
             });
         });
-        hint(ui, "Bestemmer hvor stille der skal være, før mikrofonen dæmpes. Lavere tal gør mikrofonen mere følsom.");
+        hint(ui, tr!("Bestemmer hvor stille der skal være, før mikrofonen dæmpes. Lavere tal gør mikrofonen mere følsom.", "Sets how quiet it must be before the microphone is lowered. A lower number makes the microphone more sensitive."));
         ui.add_space(6.0);
-        ui.label(egui::RichText::new("Mikrofontest").color(MUTED).size(12.0).strong());
-        hint(ui, "Vis mikrofonens niveau, så du kan se om den virker. Grøn betyder et godt niveau, og rød betyder, at lyden er for høj. Testen bruger de valgte filtre.");
+        ui.label(egui::RichText::new(tr!("Mikrofontest", "Microphone test")).color(MUTED).size(12.0).strong());
+        hint(ui, tr!("Vis mikrofonens niveau, så du kan se om den virker. Grøn betyder et godt niveau, og rød betyder, at lyden er for høj. Testen bruger de valgte filtre.", "Shows the microphone level so you can see if it works. Green means a good level and red means the sound is too loud. The test uses the selected filters."));
         ui.horizontal(|ui| {
             if self.mic_testing {
-                if ui.button("Stop test").clicked() {
+                if ui.button(tr!("Stop test", "Stop test")).clicked() {
                     if let Some(stop) = self.mic_test_stop.take() {
                         stop.store(true, Ordering::Relaxed);
                     }
@@ -821,7 +811,7 @@ impl UserSettingsPanel {
                         .size(12.0),
                 );
                 ui.ctx().request_repaint_after(Duration::from_millis(50));
-            } else if ui.button("Start mikrofontest").clicked() {
+            } else if ui.button(tr!("Start mikrofontest", "Start microphone test")).clicked() {
                 if let Some(stop) = self.mic_test_stop.take() {
                     stop.store(true, Ordering::Relaxed);
                 }
@@ -856,11 +846,11 @@ impl UserSettingsPanel {
 
         ui.add_space(8.0);
         ui.separator();
-        ui.label(egui::RichText::new("Webcam og video").color(TEXT).strong());
-        ui.label(egui::RichText::new("Kamera").color(MUTED).size(12.0).strong());
-        hint(ui, "Det kamera der bruges, når du slår video til i en stemmekanal.");
+        ui.label(egui::RichText::new(tr!("Webkamera og video", "Webcam and video")).color(TEXT).strong());
+        ui.label(egui::RichText::new(tr!("Kamera", "Camera")).color(MUTED).size(12.0).strong());
+        hint(ui, tr!("Det kamera der bruges, når du slår video til i en stemmekanal.", "The camera used when you turn on video in a voice channel."));
         let current_cam = if self.prefs.webcam_id.is_empty() {
-            "Standardkamera".to_string()
+            tr!("Standardkamera", "Default camera").to_string()
         } else {
             self.prefs.webcam_id.clone()
         };
@@ -868,21 +858,21 @@ impl UserSettingsPanel {
             .selected_text(current_cam)
             .width((ui.available_width() - 8.0).clamp(180.0, 360.0))
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.prefs.webcam_id, String::new(), "Standardkamera");
+                ui.selectable_value(&mut self.prefs.webcam_id, String::new(), tr!("Standardkamera", "Default camera"));
                 for name in &self.cameras {
                     ui.selectable_value(&mut self.prefs.webcam_id, name.clone(), name);
                 }
             });
         if self.cameras.is_empty() {
             ui.label(
-                egui::RichText::new("Ingen kamera fundet på denne computer.")
+                egui::RichText::new(tr!("Ingen kamera fundet på denne computer.", "No camera found on this computer."))
                     .color(MUTED)
                     .size(11.5),
             );
         }
-        hint(ui, "Opløsning er hvor skarpt billedet er. FPS er antal billeder i sekundet – højere giver mere flydende video.");
+        hint(ui, tr!("Opløsning er hvor skarpt billedet er. FPS er antal billeder i sekundet – højere giver mere flydende video.", "Resolution is how sharp the image is. FPS is frames per second – higher gives smoother video."));
         ui.horizontal_wrapped(|ui| {
-            ui.label("Opløsning");
+            ui.label(tr!("Opløsning", "Resolution"));
             let res_label = format!("{}x{}", self.prefs.webcam_width, self.prefs.webcam_height);
             egui::ComboBox::from_id_salt("dev_webcam_res")
                 .selected_text(res_label)
@@ -899,7 +889,7 @@ impl UserSettingsPanel {
                         }
                     }
                 });
-            ui.label("Billeder pr. sekund");
+            ui.label(tr!("Billeder pr. sekund", "Frames per second"));
             egui::ComboBox::from_id_salt("dev_webcam_fps")
                 .selected_text(self.prefs.webcam_fps.to_string())
                 .width(70.0)
@@ -909,33 +899,33 @@ impl UserSettingsPanel {
                     }
                 });
         });
-        ui.checkbox(&mut self.prefs.mirror_own_video, "Spejlvend dit eget video-billede");
-        hint(ui, "Vender dit eget kamerabillede i forhåndsvisningen i indstillingerne. Andre ser dig normalt.");
+        ui.checkbox(&mut self.prefs.mirror_own_video, tr!("Spejlvend dit eget video-billede", "Mirror your own video image"));
+        hint(ui, tr!("Vender dit eget kamerabillede i forhåndsvisningen i indstillingerne. Andre ser dig normalt.", "Flips your own camera image in the preview in settings. Others see you normally."));
         ui.add_enabled_ui(true, |ui| {
             ui.checkbox(
                 &mut self.prefs.simulcast_enabled,
-                "Send flere videokvaliteter",
+                tr!("Send flere videokvaliteter", "Send multiple video qualities"),
             );
         });
-        hint(ui, "Sender videoen i flere kvaliteter, så personer med dårligt internet kan se en lavere kvalitet. Virker kun, hvis serveren tillader det. Gemmes kun endnu.");
+        hint(ui, tr!("Sender videoen i flere kvaliteter, så personer med dårligt internet kan se en lavere kvalitet. Virker kun, hvis serveren tillader det. Gemmes kun endnu.", "Sends the video in several qualities so people with a slow connection can watch a lower quality. Only works if the server allows it. Saved only for now."));
         ui.add_space(6.0);
-        ui.label(egui::RichText::new("Hardwareacceleration").color(MUTED).size(12.0).strong());
+        ui.label(egui::RichText::new(tr!("Hardwareacceleration", "Hardware acceleration")).color(MUTED).size(12.0).strong());
         ui.checkbox(
             &mut self.prefs.hardware_acceleration,
-            "Brug computerens grafik til video (hardwareacceleration)",
+            tr!("Brug computerens grafik til video (hardwareacceleration)", "Use the computer's graphics for video (hardware acceleration)"),
         );
         ui.label(
             egui::RichText::new(
-                "Bruger computerens grafikchip til at afspille og behandle video, så det går hurtigere og bruger mindre strøm. Slå fra, hvis video giver problemer. Ændringen virker næste gang, du starter video, deler skærm eller åbner en video.",
+                tr!("Bruger computerens grafikchip til at afspille og behandle video, så det går hurtigere og bruger mindre strøm. Slå fra, hvis video giver problemer. Ændringen virker næste gang, du starter video, deler skærm eller åbner en video.", "Uses the computer's graphics chip to play and process video, so it is faster and uses less power. Turn off if video causes problems. The change takes effect the next time you start video, share your screen or open a video."),
             )
             .color(MUTED)
             .size(11.0),
         );
         ui.add_enabled_ui(self.prefs.hardware_acceleration, |ui| {
             ui.add_space(4.0);
-            ui.label(egui::RichText::new("Grafikchip til video").color(TEXT).size(12.0).strong());
+            ui.label(egui::RichText::new(tr!("Grafikchip til video", "Graphics chip for video")).color(TEXT).size(12.0).strong());
             let selected_label = if self.prefs.gpu_name.is_empty() {
-                "Standard (Windows vælger)".to_string()
+                tr!("Standard (Windows vælger)", "Default (Windows chooses)").to_string()
             } else if let Some(found) = self
                 .gpus
                 .iter()
@@ -943,7 +933,7 @@ impl UserSettingsPanel {
             {
                 gpu::label(found)
             } else {
-                format!("{} (ikke fundet)", self.prefs.gpu_name)
+                tr_fmt!("{} (ikke fundet)", "{} (not found)", self.prefs.gpu_name)
             };
             egui::ComboBox::from_id_salt("video_gpu")
                 .selected_text(selected_label)
@@ -952,16 +942,16 @@ impl UserSettingsPanel {
                     ui.selectable_value(
                         &mut self.prefs.gpu_name,
                         String::new(),
-                        "Standard (Windows vælger)",
+                        tr!("Standard (Windows vælger)", "Default (Windows chooses)"),
                     );
                     for g in &self.gpus {
                         ui.selectable_value(&mut self.prefs.gpu_name, g.name.clone(), gpu::label(g));
                     }
                 });
-            hint(ui, "Vælg hvilken grafikchip der skal bruge hardwareacceleration til kamera, skærmdeling og videoafspilning. Skærmdeling bruger altid grafikchippen til den skærm, du deler. Hvis grafikchippen ikke kan, bruger programmet software.");
+            hint(ui, tr!("Vælg hvilken grafikchip der skal bruge hardwareacceleration til kamera, skærmdeling og videoafspilning. Skærmdeling bruger altid grafikchippen til den skærm, du deler. Hvis grafikchippen ikke kan, bruger programmet software.", "Choose which graphics chip uses hardware acceleration for camera, screen sharing and video playback. Screen sharing always uses the graphics chip for the screen you share. If the chip cannot, the program uses software."));
             if self.gpus.is_empty() {
                 ui.label(
-                    egui::RichText::new("Ingen grafikchips fundet.")
+                    egui::RichText::new(tr!("Ingen grafikchips fundet.", "No graphics chips found."))
                         .color(MUTED)
                         .size(11.0),
                 );
@@ -974,16 +964,16 @@ impl UserSettingsPanel {
                 ui.colored_label(
                     WARN,
                     egui::RichText::new(
-                        "Den valgte grafikchip blev ikke fundet. Windows' standard bliver brugt.",
+                        tr!("Den valgte grafikchip blev ikke fundet. Windows' standard bliver brugt.", "The selected graphics chip was not found. Windows' default is used."),
                     )
                     .size(11.0),
                 );
             }
         });
-        hint(ui, "Forhåndsvisning viser, hvordan dit kamera ser ud med de valgte indstillinger.");
+        hint(ui, tr!("Forhåndsvisning viser, hvordan dit kamera ser ud med de valgte indstillinger.", "Preview shows how your camera looks with the selected settings."));
         ui.horizontal(|ui| {
             if self.webcam_preview_rx.is_some() {
-                if ui.button("Stop webcam-forhåndsvisning").clicked() {
+                if ui.button(tr!("Stop kameraforhåndsvisning", "Stop camera preview")).clicked() {
                     if let Some(stop) = self.webcam_preview_stop.take() {
                         stop.store(true, Ordering::Relaxed);
                     }
@@ -991,7 +981,7 @@ impl UserSettingsPanel {
                     self.webcam_preview_tex = None;
                     self.webcam_preview_error = None;
                 }
-            } else if ui.button("Start webcam-forhåndsvisning").clicked() {
+            } else if ui.button(tr!("Start kameraforhåndsvisning", "Start camera preview")).clicked() {
                 if let Some(stop) = self.webcam_preview_stop.take() {
                     stop.store(true, Ordering::Relaxed);
                 }
@@ -1071,17 +1061,17 @@ impl UserSettingsPanel {
             }
             ui.add(img);
         } else if let Some(err) = self.webcam_preview_error.as_ref() {
-            ui.colored_label(WARN, format!("Webcam: {err}"));
+            ui.colored_label(WARN, tr_fmt!("Kamera: {err}", "Camera: {err}"));
         }
 
         ui.add_space(8.0);
         ui.separator();
-        ui.label(egui::RichText::new("Skærmdeling").color(TEXT).strong());
-        hint(ui, "Indstillinger for når du deler din skærm eller et program i en stemmekanal.");
-        hint(ui, "Opløsning er hvor skarpt billedet er. Billeder pr. sekund er hvor flydende videoen vises.");
-        hint(ui, "Vælg hvor skarpt og flydende skærmbilledet skal være. Lavere kvalitet kræver mindre internet.");
+        ui.label(egui::RichText::new(tr!("Skærmdeling", "Screen sharing")).color(TEXT).strong());
+        hint(ui, tr!("Indstillinger for når du deler din skærm eller et program i en stemmekanal.", "Settings for when you share your screen or an application in a voice channel."));
+        hint(ui, tr!("Opløsning er hvor skarpt billedet er. Billeder pr. sekund er hvor flydende videoen vises.", "Resolution is how sharp the image is. Frames per second is how smoothly the video plays."));
+        hint(ui, tr!("Vælg hvor skarpt og flydende skærmbilledet skal være. Lavere kvalitet kræver mindre internet.", "Choose how sharp and smooth the screen image should be. Lower quality needs less internet."));
         ui.horizontal_wrapped(|ui| {
-            ui.label("Opløsning");
+            ui.label(tr!("Opløsning", "Resolution"));
             let res_label = format!("{}x{}", self.prefs.screen_width, self.prefs.screen_height);
             egui::ComboBox::from_id_salt("dev_screen_res")
                 .selected_text(res_label)
@@ -1098,7 +1088,7 @@ impl UserSettingsPanel {
                         }
                     }
                 });
-            ui.label("Billeder pr. sekund");
+            ui.label(tr!("Billeder pr. sekund", "Frames per second"));
             egui::ComboBox::from_id_salt("dev_screen_fps")
                 .selected_text(self.prefs.screen_fps.to_string())
                 .width(70.0)
@@ -1114,15 +1104,15 @@ impl UserSettingsPanel {
                     }
                 });
         });
-        hint(ui, "Hvor meget internet skærmbilledet må bruge. Højere tal giver skarpere billede, men bruger mere internet.");
+        hint(ui, tr!("Hvor meget internet skærmbilledet må bruge. Højere tal giver skarpere billede, men bruger mere internet.", "How much internet the screen image may use. A higher number gives a sharper image but uses more internet."));
         ui.horizontal_wrapped(|ui| {
-            ui.label("Maks. internetbrug");
+            ui.label(tr!("Maks. internetbrug", "Max. internet use"));
             ui.add(
                 egui::DragValue::new(&mut self.prefs.screen_bitrate_kbps)
                     .range(500..=20_000)
                     .suffix(" kbit/s"),
             );
-            ui.label("Billedformat");
+            ui.label(tr!("Billedformat", "Image format"));
             egui::ComboBox::from_id_salt("dev_screen_codec")
                 .selected_text(self.prefs.screen_codec.to_uppercase())
                 .width(90.0)
@@ -1136,15 +1126,15 @@ impl UserSettingsPanel {
                     }
                 });
         });
-        hint(ui, "Billedformat bestemmer, hvordan billedet pakkes. H.264 virker overalt. AV1 kræver AV1-kodning på din computer og at modtageren kan afspille AV1; det kan være hurtigere og skarpere ved samme internetbrug.");
-        hint(ui, "H.265 understøttes ikke af serveren, så det kan ikke vælges.");
-        hint(ui, "Markør bestemmer, om din musepil er med i det delte billede. Optimer til vælger, om billedet skal være skarpest til tekst eller mest flydende til spil. Begge dele gemmes kun endnu – de ændrer ikke skærmdelingen.");
+        hint(ui, tr!("Billedformat bestemmer, hvordan billedet pakkes. H.264 virker overalt. AV1 kræver AV1-kodning på din computer og at modtageren kan afspille AV1; det kan være hurtigere og skarpere ved samme internetbrug.", "Image format decides how the image is packed. H.264 works everywhere. AV1 needs AV1 encoding on your computer and that the receiver can play AV1; it can be faster and sharper at the same internet use."));
+        hint(ui, tr!("H.265 understøttes ikke af serveren, så det kan ikke vælges.", "H.265 is not supported by the server, so it cannot be chosen."));
+        hint(ui, tr!("Markør bestemmer, om din musepil er med i det delte billede. Optimer til vælger, om billedet skal være skarpest til tekst eller mest flydende til spil. Begge dele gemmes kun endnu – de ændrer ikke skærmdelingen.", "Cursor decides if your mouse pointer is included in the shared image. Optimise for chooses whether the image is sharpest for text or smoothest for games. Both are saved only for now – they do not change screen sharing."));
         ui.horizontal_wrapped(|ui| {
-            ui.label("Markør");
+            ui.label(tr!("Markør", "Cursor"));
             let cursor_label = match self.prefs.screen_cursor.as_str() {
-                "motion" => "Kun ved bevægelse",
-                "never" => "Skjult",
-                _ => "Altid synlig",
+                "motion" => tr!("Kun ved bevægelse", "Only when moving"),
+                "never" => tr!("Skjult", "Hidden"),
+                _ => tr!("Altid synlig", "Always visible"),
             };
             egui::ComboBox::from_id_salt("dev_screen_cursor")
                 .selected_text(cursor_label)
@@ -1153,24 +1143,24 @@ impl UserSettingsPanel {
                     ui.selectable_value(
                         &mut self.prefs.screen_cursor,
                         "always".to_string(),
-                        "Altid synlig",
+                        tr!("Altid synlig", "Always visible"),
                     );
                     ui.selectable_value(
                         &mut self.prefs.screen_cursor,
                         "motion".to_string(),
-                        "Kun ved bevægelse",
+                        tr!("Kun ved bevægelse", "Only when moving"),
                     );
                     ui.selectable_value(
                         &mut self.prefs.screen_cursor,
                         "never".to_string(),
-                        "Skjult",
+                        tr!("Skjult", "Hidden"),
                     );
                 });
-            ui.label("Optimer til");
+            ui.label(tr!("Optimer til", "Optimise for"));
             let opt_label = if self.prefs.screen_optimize == "motion" {
-                "Bevægelse / spil"
+                tr!("Bevægelse / spil", "Motion / games")
             } else {
-                "Skarp tekst / detaljer"
+                tr!("Skarp tekst / detaljer", "Sharp text / details")
             };
             egui::ComboBox::from_id_salt("dev_screen_opt")
                 .selected_text(opt_label)
@@ -1179,23 +1169,23 @@ impl UserSettingsPanel {
                     ui.selectable_value(
                         &mut self.prefs.screen_optimize,
                         "detail".to_string(),
-                        "Skarp tekst / detaljer",
+                        tr!("Skarp tekst / detaljer", "Sharp text / details"),
                     );
                     ui.selectable_value(
                         &mut self.prefs.screen_optimize,
                         "motion".to_string(),
-                        "Bevægelse / spil",
+                        tr!("Bevægelse / spil", "Motion / games"),
                     );
                 });
         });
         ui.checkbox(
             &mut self.prefs.share_system_audio,
-            "Del systemlyd som standard",
+            tr!("Del systemlyd som standard", "Share system sound by default"),
         );
-        hint(ui, "Del computerens lyd sammen med skærmen. Slå fra, hvis du kun vil dele billedet.");
+        hint(ui, tr!("Del computerens lyd sammen med skærmen. Slå fra, hvis du kun vil dele billedet.", "Share the computer's sound together with the screen. Turn off if you only want to share the picture."));
         ui.label(
             egui::RichText::new(
-                "Opløsning, billeder pr. sekund og internetbrug virker med det samme. Billedformat, markør og optimering gemmes kun endnu. Støjfiltrene virker; fjernelse af ekko er ikke klar endnu.",
+                tr!("Opløsning, billeder pr. sekund og internetbrug virker med det samme. Billedformat, markør og optimering gemmes kun endnu. Støjfiltrene virker; fjernelse af ekko er ikke klar endnu.", "Resolution, frames per second and internet use take effect at once. Image format, cursor and optimisation are saved only for now. The noise filters work; echo removal is not ready yet."),
             )
             .color(WARN)
             .size(11.5),
@@ -1203,27 +1193,27 @@ impl UserSettingsPanel {
         ui.add_space(10.0);
         if ui
             .add(
-                egui::Button::new(egui::RichText::new("Gem enhedsindstillinger").color(WHITE).strong())
+                egui::Button::new(egui::RichText::new(tr!("Gem enhedsindstillinger", "Save device settings")).color(WHITE).strong())
                     .fill(BLURPLE),
             )
             .clicked()
         {
-            self.save_prefs(saved, "Enhedsindstillinger gemt.");
+            self.save_prefs(saved, tr!("Enhedsindstillinger gemt.", "Device settings saved."));
         }
     }
 
     fn ui_hotkeys(&mut self, ui: &mut egui::Ui, saved: &mut Option<Prefs>) {
-        ui.heading(egui::RichText::new("Hotkeys (tastaturgenveje)").color(TEXT));
+        ui.heading(egui::RichText::new(tr!("Genvejstaster", "Shortcuts")).color(TEXT));
         ui.label(
             egui::RichText::new(
-                "Tastaturgenvejene virker kun, når appvinduet er åbent og har fokus.",
+                tr!("Tastaturgenvejene virker kun, når appvinduet er åbent og har fokus.", "Keyboard shortcuts only work when the app window is open and has focus."),
             )
             .color(MUTED)
             .size(12.0),
         );
         ui.add_space(8.0);
-        ui.checkbox(&mut self.prefs.hotkeys_enabled, "Brug tastaturgenveje");
-        hint(ui, "Tastaturgenveje virker kun, når appvinduet er aktivt.");
+        ui.checkbox(&mut self.prefs.hotkeys_enabled, tr!("Brug tastaturgenveje", "Use keyboard shortcuts"));
+        hint(ui, tr!("Tastaturgenveje virker kun, når appvinduet er aktivt.", "Keyboard shortcuts only work when the app window is active."));
         ui.add_space(6.0);
         let label_w = (ui.available_width() * 0.36).clamp(110.0, 190.0);
         let field_w = (ui.available_width() - label_w - 24.0).clamp(120.0, 240.0);
@@ -1233,32 +1223,32 @@ impl UserSettingsPanel {
             .spacing([12.0, 8.0])
             .show(ui, |ui| {
                 ui.vertical(|ui| {
-                    ui.label("Slå mikrofon til/fra");
-                    hint(ui, "Slår din mikrofon til eller fra i stemmekanalen.");
+                    ui.label(tr!("Slå mikrofon til/fra", "Toggle microphone on/off"));
+                    hint(ui, tr!("Slår din mikrofon til eller fra i stemmekanalen.", "Turns your microphone on or off in the voice channel."));
                 });
                 ui.add(
                     egui::TextEdit::singleline(&mut self.prefs.hotkey_toggle_mic)
-                        .hint_text("fx Ctrl+Shift+M")
+                        .hint_text(tr!("fx Ctrl+Shift+M", "e.g. Ctrl+Shift+M"))
                         .desired_width(field_w),
                 );
                 ui.end_row();
                 ui.vertical(|ui| {
-                    ui.label("Slå al lyd til/fra");
-                    hint(ui, "Slår al lyd fra, så du hverken hører andre eller dig selv.");
+                    ui.label(tr!("Slå al lyd til/fra", "Toggle all sound on/off"));
+                    hint(ui, tr!("Slår al lyd fra, så du hverken hører andre eller dig selv.", "Turns all sound off so you hear neither others nor yourself."));
                 });
                 ui.add(
                     egui::TextEdit::singleline(&mut self.prefs.hotkey_toggle_sound)
-                        .hint_text("fx Ctrl+Shift+D")
+                        .hint_text(tr!("fx Ctrl+Shift+D", "e.g. Ctrl+Shift+D"))
                         .desired_width(field_w),
                 );
                 ui.end_row();
                 ui.vertical(|ui| {
-                    ui.label("Tal kun, når du holder en tast nede");
-                    hint(ui, "Hold genvejen nede for at tale. Genvejen gemmes, men virker ikke endnu.");
+                    ui.label(tr!("Tal kun, når du holder en tast nede", "Talk only while holding a key"));
+                    hint(ui, tr!("Hold genvejen nede for at tale. Genvejen gemmes, men virker ikke endnu.", "Hold the shortcut to talk. The shortcut is saved but does not work yet."));
                 });
                 ui.add(
                     egui::TextEdit::singleline(&mut self.prefs.hotkey_push_to_talk)
-                        .hint_text("fx Ctrl+Space")
+                        .hint_text(tr!("fx Ctrl+Space", "e.g. Ctrl+Space"))
                         .desired_width(field_w),
                 );
                 ui.end_row();
@@ -1266,12 +1256,12 @@ impl UserSettingsPanel {
         ui.add_space(10.0);
         if ui
             .add(
-                egui::Button::new(egui::RichText::new("Gem hotkeys").color(WHITE).strong())
+                egui::Button::new(egui::RichText::new(tr!("Gem genvejstaster", "Save shortcuts")).color(WHITE).strong())
                     .fill(BLURPLE),
             )
             .clicked()
         {
-            self.save_prefs(saved, "Hotkey-indstillinger gemt.");
+            self.save_prefs(saved, tr!("Genvejsindstillinger gemt.", "Shortcut settings saved."));
         }
     }
 
@@ -1281,9 +1271,9 @@ impl UserSettingsPanel {
         state: &ClientState,
         cmd_tx: &UnboundedSender<UiCommand>,
     ) {
-        ui.heading(egui::RichText::new("Adgangskode").color(TEXT));
+        ui.heading(egui::RichText::new(tr!("Adgangskode", "Password")).color(TEXT));
         ui.label(
-            egui::RichText::new("I denne sektion kan du opdatere din adgangskode.")
+            egui::RichText::new(tr!("I denne sektion kan du opdatere din adgangskode.", "In this section you can update your password."))
                 .color(MUTED)
                 .size(12.0),
         );
@@ -1291,7 +1281,7 @@ impl UserSettingsPanel {
         if !state.own_password_set {
             ui.colored_label(
                 WARN,
-                "Denne konto logger ind via en anden tjeneste og har derfor ingen adgangskode i Sharkord, du kan ændre.",
+                tr!("Denne konto logger ind via en anden tjeneste og har derfor ingen adgangskode i Sharkord, du kan ændre.", "This account signs in through another service and therefore has no password in Sharkord that you can change."),
             );
             return;
         }
@@ -1303,8 +1293,8 @@ impl UserSettingsPanel {
             .spacing([12.0, 8.0])
             .show(ui, |ui| {
                 ui.vertical(|ui| {
-                    ui.label("Nuværende adgangskode");
-                    hint(ui, "Din nuværende adgangskode til Sharkord.");
+                    ui.label(tr!("Nuværende adgangskode", "Current password"));
+                    hint(ui, tr!("Din nuværende adgangskode til Sharkord.", "Your current password for Sharkord."));
                 });
                 ui.add(
                     egui::TextEdit::singleline(&mut self.current_password)
@@ -1313,8 +1303,8 @@ impl UserSettingsPanel {
                 );
                 ui.end_row();
                 ui.vertical(|ui| {
-                    ui.label("Ny adgangskode");
-                    hint(ui, "Mindst 4 tegn. Vælg en du ikke bruger andre steder.");
+                    ui.label(tr!("Ny adgangskode", "New password"));
+                    hint(ui, tr!("Mindst 4 tegn. Vælg en du ikke bruger andre steder.", "At least 4 characters. Choose one you do not use elsewhere."));
                 });
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_password)
@@ -1323,8 +1313,8 @@ impl UserSettingsPanel {
                 );
                 ui.end_row();
                 ui.vertical(|ui| {
-                    ui.label("Bekræft ny adgangskode");
-                    hint(ui, "Skriv den nye adgangskode igen, så den er rigtig.");
+                    ui.label(tr!("Bekræft ny adgangskode", "Confirm new password"));
+                    hint(ui, tr!("Skriv den nye adgangskode igen, så den er rigtig.", "Type the new password again to be sure."));
                 });
                 ui.add(
                     egui::TextEdit::singleline(&mut self.confirm_password)
@@ -1336,7 +1326,7 @@ impl UserSettingsPanel {
         ui.add_space(10.0);
         if ui
             .add(
-                egui::Button::new(egui::RichText::new("Opdater adgangskode").color(WHITE).strong())
+                egui::Button::new(egui::RichText::new(tr!("Opdater adgangskode", "Update password")).color(WHITE).strong())
                     .fill(BLURPLE),
             )
             .clicked()
@@ -1346,13 +1336,13 @@ impl UserSettingsPanel {
                 || self.confirm_password.len() < 4
             {
                 self.message = None;
-                self.error = Some("Adgangskoder skal være mindst 4 tegn.".to_string());
+                self.error = Some(tr!("Adgangskoder skal være mindst 4 tegn.", "Passwords must be at least 4 characters.").to_string());
             } else if self.new_password != self.confirm_password {
                 self.message = None;
-                self.error = Some("Den nye adgangskode og bekræftelsen matcher ikke.".to_string());
+                self.error = Some(tr!("Den nye adgangskode og bekræftelsen matcher ikke.", "The new password and the confirmation do not match.").to_string());
             } else if self.new_password == self.current_password {
                 self.message = None;
-                self.error = Some("Den nye adgangskode skal være forskellig fra den nuværende.".to_string());
+                self.error = Some(tr!("Den nye adgangskode skal være forskellig fra den nuværende.", "The new password must be different from the current one.").to_string());
             } else {
                 self.mutate(
                     cmd_tx,
@@ -1363,28 +1353,28 @@ impl UserSettingsPanel {
                         "newPassword": self.new_password,
                         "confirmNewPassword": self.confirm_password,
                     }),
-                    "Adgangskoden er opdateret. Log ind igen.",
+                    tr!("Adgangskoden er opdateret. Log ind igen.", "Password updated. Sign in again."),
                 );
             }
         }
         ui.add_space(6.0);
         ui.label(
-            egui::RichText::new("Når adgangskoden ændres, afbrydes alle dine sessioner – også denne.")
+            egui::RichText::new(tr!("Når adgangskoden ændres, afbrydes alle dine sessioner – også denne.", "When the password is changed, all your sessions are disconnected – including this one."))
                 .color(MUTED)
                 .size(11.5),
         );
     }
 
     fn ui_sessions(&mut self, ui: &mut egui::Ui, cmd_tx: &UnboundedSender<UiCommand>) {
-        ui.heading(egui::RichText::new("Sessioner").color(TEXT));
+        ui.heading(egui::RichText::new(tr!("Sessioner", "Sessions")).color(TEXT));
         ui.label(
-            egui::RichText::new("Alle enheder, der i øjeblikket er forbundet til denne server med din konto.")
+            egui::RichText::new(tr!("Alle enheder, der i øjeblikket er forbundet til denne server med din konto.", "All devices currently connected to this server with your account."))
                 .color(MUTED)
                 .size(12.0),
         );
-        hint(ui, "Klik Afbryd for at logge en anden enhed ud. Din nuværende enhed kan ikke afbrydes her.");
+        hint(ui, tr!("Klik Afbryd for at logge en anden enhed ud. Din nuværende enhed kan ikke afbrydes her.", "Click Disconnect to sign out another device. Your current device cannot be disconnected here."));
         ui.add_space(6.0);
-        if ui.button("Opdater").clicked() {
+        if ui.button(tr!("Opdater", "Refresh")).clicked() {
             self.sessions = None;
             self.sessions_loading = false;
         }
@@ -1403,7 +1393,7 @@ impl UserSettingsPanel {
         if self.sessions_loading {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Henter sessioner...");
+                ui.label(tr!("Henter sessioner...", "Loading sessions..."));
             });
             return;
         }
@@ -1411,7 +1401,7 @@ impl UserSettingsPanel {
             return;
         };
         if sessions.is_empty() {
-            ui.weak("Ingen aktive sessioner fundet.");
+            ui.weak(tr!("Ingen aktive sessioner fundet.", "No active sessions found."));
             return;
         }
         for s in &sessions {
@@ -1431,10 +1421,10 @@ impl UserSettingsPanel {
                 .inner_margin(8.0)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.strong(if device.is_empty() { "Ukendt enhed" } else { device });
+                        ui.strong(if device.is_empty() { tr!("Ukendt enhed", "Unknown device") } else { device });
                         if current {
                             ui.label(
-                                egui::RichText::new("Denne session")
+                                egui::RichText::new(tr!("Denne session", "This session"))
                                     .color(GREEN)
                                     .size(11.5)
                                     .strong(),
@@ -1442,7 +1432,7 @@ impl UserSettingsPanel {
                         }
                         if in_voice {
                             ui.label(
-                                egui::RichText::new("I en stemmekanal")
+                                egui::RichText::new(tr!("I en stemmekanal", "In a voice channel"))
                                     .color(MUTED)
                                     .size(11.0),
                             );
@@ -1462,8 +1452,8 @@ impl UserSettingsPanel {
                         ui.label(egui::RichText::new(details.join(" · ")).color(MUTED).size(11.5));
                     }
                     ui.label(
-                        egui::RichText::new(format!(
-                            "Forbundet: {}   ·   Sidst aktiv: {}",
+                        egui::RichText::new(tr_fmt!(
+                            "Forbundet: {}   ·   Sidst aktiv: {}", "Connected: {}   ·   Last active: {}",
                             fmt_ms(connected),
                             fmt_ms(last_active)
                         ))
@@ -1473,22 +1463,22 @@ impl UserSettingsPanel {
                     if !current {
                         if self.disconnect_confirm.as_deref() == Some(id.as_str()) {
                             ui.horizontal(|ui| {
-                                ui.colored_label(WARN, "Afbryd denne enhed?");
-                                if ui.button("Ja, afbryd").clicked() {
+                                ui.colored_label(WARN, tr!("Afbryd denne enhed?", "Disconnect this device?"));
+                                if ui.button(tr!("Ja, afbryd", "Yes, disconnect")).clicked() {
                                     self.disconnect_confirm = None;
                                     self.mutate(
                                         cmd_tx,
                                         "user.sessions.edit",
                                         "users.disconnectOwnSession",
                                         json!({ "sessionId": id }),
-                                        "Sessionen er afbrudt.",
+                                        tr!("Sessionen er afbrudt.", "Session disconnected."),
                                     );
                                 }
-                                if ui.button("Annuller").clicked() {
+                                if ui.button(tr!("Annuller", "Cancel")).clicked() {
                                     self.disconnect_confirm = None;
                                 }
                             });
-                        } else if ui.button("Afbryd").clicked() {
+                        } else if ui.button(tr!("Afbryd", "Disconnect")).clicked() {
                             self.disconnect_confirm = Some(id);
                         }
                     }
@@ -1498,55 +1488,55 @@ impl UserSettingsPanel {
     }
 
     fn ui_notifications(&mut self, ui: &mut egui::Ui, saved: &mut Option<Prefs>) {
-        ui.heading(egui::RichText::new("Notifikationer").color(TEXT));
+        ui.heading(egui::RichText::new(tr!("Notifikationer", "Notifications")).color(TEXT));
         ui.label(
-            egui::RichText::new("Styr hvornår du får notifikationer.")
+            egui::RichText::new(tr!("Styr hvornår du får notifikationer.", "Control when you get notifications."))
                 .color(MUTED)
                 .size(12.0),
         );
         ui.add_space(8.0);
         ui.checkbox(
             &mut self.prefs.notify_all_messages,
-            "Alle beskeder",
+            tr!("Alle beskeder", "All messages"),
         );
-        hint(ui, "Giv besked om hver ny besked i alle kanaler.");
+        hint(ui, tr!("Giv besked om hver ny besked i alle kanaler.", "Notify about every new message in all channels."));
         ui.checkbox(
             &mut self.prefs.notify_mentions_only,
-            "Kun når nogen omtaler dig",
+            tr!("Kun når nogen omtaler dig", "Only when someone mentions you"),
         );
-        hint(ui, "Giv kun besked, når nogen skriver @ og dit navn.");
+        hint(ui, tr!("Giv kun besked, når nogen skriver @ og dit navn.", "Only notify when someone types @ and your name."));
         ui.checkbox(
             &mut self.prefs.notify_dms,
-            "Private beskeder",
+            tr!("Private beskeder", "Direct messages"),
         );
-        hint(ui, "Giv besked om hver ny privat besked.");
+        hint(ui, tr!("Giv besked om hver ny privat besked.", "Notify about every new direct message."));
         ui.checkbox(
             &mut self.prefs.notify_replies,
-            "Svar på mine beskeder",
+            tr!("Svar på mine beskeder", "Replies to my messages"),
         );
-        hint(ui, "Giv besked, når nogen svarer på en af dine beskeder. Virker ikke, hvis 'Alle beskeder' er slået til.");
+        hint(ui, tr!("Giv besked, når nogen svarer på en af dine beskeder. Virker ikke, hvis 'Alle beskeder' er slået til.", "Notify when someone replies to one of your messages. Does not work if 'All messages' is on."));
         ui.checkbox(
             &mut self.prefs.notify_plugins,
-            "Beskeder fra tilføjelser (plugins)",
+            tr!("Beskeder fra udvidelser", "Messages from extensions"),
         );
-        hint(ui, "Lad ekstra programmer, som er tilføjet serveren, sende dig notifikationer.");
+        hint(ui, tr!("Lad ekstra programmer, som er tilføjet serveren, sende dig notifikationer.", "Let extra programs added to the server send you notifications."));
         ui.add_space(8.0);
         ui.separator();
-        ui.label(egui::RichText::new("Lyde").color(TEXT).strong());
+        ui.label(egui::RichText::new(tr!("Lyde", "Sounds")).color(TEXT).strong());
         ui.checkbox(
             &mut self.prefs.notification_sounds,
-            "Afspil en lyd ved notifikationer",
+            tr!("Afspil en lyd ved notifikationer", "Play a sound for notifications"),
         );
-        hint(ui, "Virker ikke endnu – indstillingen gemmes kun.");
+        hint(ui, tr!("Virker ikke endnu – indstillingen gemmes kun.", "Does not work yet – the setting is saved only."));
         ui.checkbox(
             &mut self.prefs.message_sent_sound,
-            "Afspil en lyd, når du sender en besked",
+            tr!("Afspil en lyd, når du sender en besked", "Play a sound when you send a message"),
         );
-        hint(ui, "Virker ikke endnu – indstillingen gemmes kun.");
+        hint(ui, tr!("Virker ikke endnu – indstillingen gemmes kun.", "Does not work yet – the setting is saved only."));
         ui.add_space(8.0);
         ui.label(
             egui::RichText::new(
-                "Skrivebordsnotifikationer og lyde er endnu ikke koblet på denne native klient; indstillingerne gemmes lokalt.",
+                tr!("Skrivebordsnotifikationer og lyde er endnu ikke koblet på denne native klient; indstillingerne gemmes lokalt.", "Desktop notifications and sounds are not connected in this native client yet; the settings are saved locally."),
             )
             .color(WARN)
             .size(11.5),
@@ -1554,111 +1544,133 @@ impl UserSettingsPanel {
         ui.add_space(10.0);
         if ui
             .add(
-                egui::Button::new(egui::RichText::new("Gem notifikationer").color(WHITE).strong())
+                egui::Button::new(egui::RichText::new(tr!("Gem notifikationer", "Save notifications")).color(WHITE).strong())
                     .fill(BLURPLE),
             )
             .clicked()
         {
-            self.save_prefs(saved, "Notifikationsindstillinger gemt.");
+            self.save_prefs(saved, tr!("Notifikationsindstillinger gemt.", "Notification settings saved."));
         }
     }
 
     fn ui_others(&mut self, ui: &mut egui::Ui, saved: &mut Option<Prefs>) {
-        ui.heading(egui::RichText::new("Andre").color(TEXT));
+        ui.heading(egui::RichText::new(tr!("Andre", "Other")).color(TEXT));
         ui.label(
-            egui::RichText::new("Generelle indstillinger for Sharkords opførsel.")
+            egui::RichText::new(tr!("Generelle indstillinger for Sharkords opførsel.", "General settings for Sharkord's behaviour."))
                 .color(MUTED)
                 .size(12.0),
         );
         ui.add_space(8.0);
         ui.checkbox(
             &mut self.prefs.auto_join_last_channel,
-            "Åbn den sidste tekstkanal automatisk",
+            tr!("Åbn den sidste tekstkanal automatisk", "Open the last text channel automatically"),
         );
-        hint(ui, "Når du logger på, åbner appen den tekstkanal, du var i sidst.");
+        hint(ui, tr!("Når du logger på, åbner appen den tekstkanal, du var i sidst.", "When you sign in, the app opens the text channel you were in last."));
         ui.checkbox(
             &mut self.prefs.voice_chat_follows_voice,
-            "Skift til stemmevisningen, når du går ind i en stemmekanal",
+            tr!("Skift til stemmevisningen, når du går ind i en stemmekanal", "Switch to the voice view when you join a voice channel"),
         );
-        hint(ui, "Viser automatisk den stemmekanal, du lige er gået ind i. Virker ikke endnu – indstillingen gemmes kun.");
+        hint(ui, tr!("Viser automatisk den stemmekanal, du lige er gået ind i. Virker ikke endnu – indstillingen gemmes kun.", "Automatically shows the voice channel you just joined. Does not work yet – the setting is saved only."));
         ui.checkbox(
             &mut self.prefs.close_voice_chat_on_leave,
-            "Luk stemmevisningen, når du forlader kanalen",
+            tr!("Luk stemmevisningen, når du forlader kanalen", "Close the voice view when you leave the channel"),
         );
-        hint(ui, "Lukker automatisk stemmevisningen, når du går ud af en stemmekanal. Virker ikke endnu – indstillingen gemmes kun.");
+        hint(ui, tr!("Lukker automatisk stemmevisningen, når du går ud af en stemmekanal. Virker ikke endnu – indstillingen gemmes kun.", "Automatically closes the voice view when you leave a voice channel. Does not work yet – the setting is saved only."));
         ui.checkbox(
             &mut self.prefs.freeze_animated_avatars,
-            "Vis animerede profilbilleder og baggrundsbilleder som stillbillede",
+            tr!("Vis animerede profilbilleder og baggrundsbilleder som stillbillede", "Show animated profile pictures and banners as still images"),
         );
-        hint(ui, "Stopper bevægelse i animerede billeder, så de ikke bruger unødig tid. Virker ikke endnu – indstillingen gemmes kun.");
+        hint(ui, tr!("Stopper bevægelse i animerede billeder, så de ikke bruger unødig tid. Virker ikke endnu – indstillingen gemmes kun.", "Stops movement in animated images so they do not use unnecessary time. Does not work yet – the setting is saved only."));
         ui.checkbox(
             &mut self.prefs.auto_load_youtube_embeds,
-            "Vis YouTube-videoer automatisk i samtalen",
+            tr!("Vis YouTube-videoer automatisk i samtalen", "Show YouTube videos automatically in the chat"),
         );
-        hint(ui, "Indlæser YouTube-videoer direkte i samtalen. Virker ikke endnu – indstillingen gemmes kun.");
+        hint(ui, tr!("Indlæser YouTube-videoer direkte i samtalen. Virker ikke endnu – indstillingen gemmes kun.", "Loads YouTube videos directly in the chat. Does not work yet – the setting is saved only."));
         ui.checkbox(
             &mut self.prefs.always_show_all_embeds,
-            "Vis altid forhåndsvisning af alle links",
+            tr!("Vis altid forhåndsvisning af alle links", "Always show a preview of all links"),
         );
-        hint(ui, "Viser altid en lille forhåndsvisning af links i beskeder. Virker ikke endnu – indstillingen gemmes kun.");
+        hint(ui, tr!("Viser altid en lille forhåndsvisning af links i beskeder. Virker ikke endnu – indstillingen gemmes kun.", "Always shows a small preview of links in messages. Does not work yet – the setting is saved only."));
         ui.checkbox(
             &mut self.prefs.disable_embeds,
-            "Skjul forhåndsvisninger af links",
+            tr!("Skjul forhåndsvisninger af links", "Hide link previews"),
         );
-        hint(ui, "Viser ikke forhåndsvisninger af links i beskeder. Filer, du uploader, vises stadig.");
+        hint(ui, tr!("Viser ikke forhåndsvisninger af links i beskeder. Filer, du uploader, vises stadig.", "Does not show link previews in messages. Files you upload are still shown."));
         ui.checkbox(
             &mut self.prefs.convert_ascii_emoji,
-            "Lav følelsesikoner om til emoji, mens du skriver",
+            tr!("Lav følelsesikoner om til emoji, mens du skriver", "Turn emoticons into emoji while you type"),
         );
-        hint(ui, "Når du skriver :) eller <3, bliver det automatisk til 🙂 eller ❤.");
+        hint(ui, tr!("Når du skriver :) eller <3, bliver det automatisk til 🙂 eller ❤.", "When you type :) or <3, it automatically becomes 🙂 or ❤."));
         ui.checkbox(
             &mut self.prefs.pause_new_streams_by_default,
-            "Start nye videoer og skærmdelinger på pause",
+            tr!("Start nye videoer og skærmdelinger på pause", "Start new videos and screen shares paused"),
         );
-        hint(ui, "Nye videoer og skærmdelinger starter på pause. Virker ikke endnu – indstillingen gemmes kun.");
+        hint(ui, tr!("Nye videoer og skærmdelinger starter på pause. Virker ikke endnu – indstillingen gemmes kun.", "New videos and screen shares start paused. Does not work yet – the setting is saved only."));
         ui.checkbox(
             &mut self.prefs.mute_stream_audio_by_default,
-            "Start nye videoer og skærmdelinger uden lyd",
+            tr!("Start nye videoer og skærmdelinger uden lyd", "Start new videos and screen shares without sound"),
         );
-        hint(ui, "Nye videoer og skærmdelinger starter uden lyd. Virker ikke endnu – indstillingen gemmes kun.");
+        hint(ui, tr!("Nye videoer og skærmdelinger starter uden lyd. Virker ikke endnu – indstillingen gemmes kun.", "New videos and screen shares start without sound. Does not work yet – the setting is saved only."));
         ui.checkbox(
             &mut self.prefs.start_on_channel_list,
-            "Vis kanallisten først, når du åbner appen",
+            tr!("Vis kanallisten først, når du åbner appen", "Show the channel list first when you open the app"),
         );
-        hint(ui, "Vis kanaloversigten, når intet er åbent. Virker ikke endnu – indstillingen gemmes kun.");
+        hint(ui, tr!("Vis kanaloversigten, når intet er åbent. Virker ikke endnu – indstillingen gemmes kun.", "Shows the channel list when nothing is open. Does not work yet – the setting is saved only."));
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label("Sprog i menuer og knapper");
+            ui.label(tr!("Sprog", "Language"));
             let current = LOCALES
                 .iter()
                 .find(|(code, _)| *code == self.prefs.language)
                 .map(|(_, name)| *name)
-                .unwrap_or("English");
+                .unwrap_or("Dansk");
+            let mut language_changed = false;
             egui::ComboBox::from_id_salt("prefs_language")
                 .selected_text(current)
                 .show_ui(ui, |ui| {
                     for (code, name) in LOCALES {
-                        ui.selectable_value(&mut self.prefs.language, code.to_string(), name);
+                        if ui
+                            .selectable_value(&mut self.prefs.language, code.to_string(), name)
+                            .changed()
+                        {
+                            language_changed = true;
+                        }
                     }
                 });
+            if language_changed {
+                self.prefs.language_explicit = true;
+                crate::lang::set(&self.prefs.language);
+                ui.ctx().request_repaint();
+                self.save_prefs(
+                    saved,
+                    crate::lang::tr("Sproget er ændret.", "Language changed."),
+                );
+            }
         });
-        hint(ui, "Vælg sproget i menuer og knapper. Appen findes kun på dansk endnu – valget gemmes kun.");
+        hint(
+            ui,
+            tr!(
+                "Vælg sproget i menuer og knapper.",
+                "Choose the language for menus and buttons."
+            ),
+        );
         ui.label(
-            egui::RichText::new(
-                "Appen er kun på dansk endnu. Flere af valgene ovenfor gemmes kun og ændrer ikke appen endnu – det står ved hvert valg.",
-            )
+            egui::RichText::new(tr!(
+                "Flere af valgene ovenfor gemmes kun og ændrer ikke appen endnu – det står ved hvert valg.",
+                "Several of the options above are saved only and do not change the app yet – this is noted at each option."
+            ))
             .color(WARN)
             .size(11.5),
         );
         ui.add_space(10.0);
         if ui
             .add(
-                egui::Button::new(egui::RichText::new("Gem andre indstillinger").color(WHITE).strong())
+                egui::Button::new(egui::RichText::new(tr!("Gem andre indstillinger", "Save other settings")).color(WHITE).strong())
                     .fill(BLURPLE),
             )
             .clicked()
         {
-            self.save_prefs(saved, "Indstillinger gemt.");
+            self.save_prefs(saved, tr!("Indstillinger gemt.", "Settings saved."));
         }
     }
 
@@ -1669,10 +1681,10 @@ impl UserSettingsPanel {
         cmd_tx: &UnboundedSender<UiCommand>,
     ) {
         ui.heading(
-            egui::RichText::new("Slet konto").color(egui::Color32::from_rgb(240, 110, 110)),
+            egui::RichText::new(tr!("Slet konto", "Delete account")).color(egui::Color32::from_rgb(240, 110, 110)),
         );
         ui.label(
-            egui::RichText::new("Dette sletter din konto permanent. Handlingen kan ikke fortrydes.")
+            egui::RichText::new(tr!("Dette sletter din konto permanent. Handlingen kan ikke fortrydes.", "This deletes your account permanently. The action cannot be undone."))
                 .color(MUTED)
                 .size(12.0),
         );
@@ -1685,13 +1697,13 @@ impl UserSettingsPanel {
         if is_owner {
             ui.colored_label(
                 WARN,
-                "Serverens ejer-konto kan ikke slettes.",
+                tr!("Serverens ejer-konto kan ikke slettes.", "The server owner's account cannot be deleted."),
             );
             return;
         }
         if state.own_password_set {
-            ui.label("Bekræft med din adgangskode");
-            hint(ui, "Skriv din adgangskode for at bekræfte, at det er dig.");
+            ui.label(tr!("Bekræft med din adgangskode", "Confirm with your password"));
+            hint(ui, tr!("Skriv din adgangskode for at bekræfte, at det er dig.", "Enter your password to confirm it is you."));
             ui.add(
                 egui::TextEdit::singleline(&mut self.delete_password)
                     .password(true)
@@ -1701,14 +1713,14 @@ impl UserSettingsPanel {
         }
         ui.checkbox(
             &mut self.delete_wipe,
-            "Slet også alle mine beskeder, reaktioner og uploads",
+            tr!("Slet også alle mine beskeder, reaktioner og uploads", "Also delete all my messages, reactions and uploads"),
         );
-        hint(ui, "Slå til for også at slette alt, du har skrevet og uploadet. Ellers står det tilbage som en anonym 'Slettet bruger'.");
+        hint(ui, tr!("Slå til for også at slette alt, du har skrevet og uploadet. Ellers står det tilbage som en anonym 'Slettet bruger'.", "Turn on to also delete everything you wrote and uploaded. Otherwise it remains as an anonymous 'Deleted user'."));
         ui.add_space(10.0);
         if ui
             .add(
                 egui::Button::new(
-                    egui::RichText::new("Slet min konto").color(WHITE).strong(),
+                    egui::RichText::new(tr!("Slet min konto", "Delete my account")).color(WHITE).strong(),
                 )
                 .fill(RED),
             )
@@ -1725,16 +1737,16 @@ impl UserSettingsPanel {
                 .show(ui, |ui| {
                     ui.label(
                         if self.delete_wipe {
-                            "Er du sikker? Alle dine beskeder og filer slettes også permanent."
+                            tr!("Er du sikker? Alle dine beskeder og filer slettes også permanent.", "Are you sure? All your messages and files are also deleted permanently.")
                         } else {
-                            "Er du sikker? Din konto slettes, og dine beskeder vises som 'Slettet bruger'."
+                            tr!("Er du sikker? Din konto slettes, og dine beskeder vises som 'Slettet bruger'.", "Are you sure? Your account is deleted and your messages appear as 'Deleted user'.")
                         },
                     );
                     ui.horizontal(|ui| {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    egui::RichText::new("Ja, slet min konto").color(WHITE).strong(),
+                                    egui::RichText::new(tr!("Ja, slet min konto", "Yes, delete my account")).color(WHITE).strong(),
                                 )
                                 .fill(RED),
                             )
@@ -1750,10 +1762,10 @@ impl UserSettingsPanel {
                                 "user.deleteOwn",
                                 "users.deleteOwn",
                                 input,
-                                "Kontoen er slettet.",
+                                tr!("Kontoen er slettet.", "Account deleted."),
                             );
                         }
-                        if ui.button("Annuller").clicked() {
+                        if ui.button(tr!("Annuller", "Cancel")).clicked() {
                             self.delete_confirm = false;
                         }
                     });
@@ -1833,13 +1845,13 @@ fn run_mic_test(
         })
         .or_else(|| host.default_input_device());
     let Some(device) = device else {
-        set_error("Ingen mikrofon fundet.".to_string());
+        set_error(tr!("Ingen mikrofon fundet.", "No microphone found.").to_string());
         return;
     };
     let config = match device.default_input_config() {
         Ok(c) => c,
         Err(e) => {
-            set_error(format!("Kunne ikke læse mikrofonformat: {e}"));
+            set_error(tr_fmt!("Kunne ikke læse mikrofonformat: {e}", "Could not read microphone format: {e}"));
             return;
         }
     };
@@ -1848,7 +1860,7 @@ fn run_mic_test(
     let err_slot = error.clone();
     let err_fn = move |e| {
         if let Ok(mut slot) = err_slot.lock() {
-            *slot = Some(format!("Mikrofonfejl: {e}"));
+            *slot = Some(tr_fmt!("Mikrofonfejl: {e}", "Microphone error: {e}"));
         }
     };
     let stream = match sample_format {
@@ -1898,14 +1910,14 @@ fn run_mic_test(
             )
         }
         other => {
-            set_error(format!("Mikrofonformatet {other:?} understøttes ikke til test."));
+            set_error(tr_fmt!("Mikrofonformatet {other:?} understøttes ikke til test.", "The microphone format {other:?} is not supported for testing."));
             return;
         }
     };
     match stream {
         Ok(stream) => {
             if let Err(e) = stream.play() {
-                set_error(format!("Kunne ikke starte mikrofon: {e}"));
+                set_error(tr_fmt!("Kunne ikke starte mikrofon: {e}", "Could not start microphone: {e}"));
                 return;
             }
             while !stop.load(Ordering::Relaxed) {
@@ -1913,7 +1925,7 @@ fn run_mic_test(
             }
             drop(stream);
         }
-        Err(e) => set_error(format!("Kunne ikke åbne mikrofon: {e}")),
+        Err(e) => set_error(tr_fmt!("Kunne ikke åbne mikrofon: {e}", "Could not open microphone: {e}")),
     }
 }
 
@@ -1952,7 +1964,7 @@ fn fmt_ms(ms: Option<i64>) -> String {
     use chrono::{Local, TimeZone};
     ms.and_then(|m| Local.timestamp_millis_opt(m).single())
         .map(|t| t.format("%d-%m-%Y %H:%M").to_string())
-        .unwrap_or_else(|| "ukendt".to_string())
+        .unwrap_or_else(|| tr!("ukendt", "unknown").to_string())
 }
 
 

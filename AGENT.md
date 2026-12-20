@@ -84,7 +84,8 @@ sharkord-core  (no I/O, native + wasm)
 | `main.rs` | Entry point, window setup (default 1280x800, minimum 900x560), diagnostic modes `--voice-test <base_url>` and `--decode-test <path>`. |
 | `app.rs` | `SharkordApp`, login/connect flow and reconnect backoff (`reconnect_delay`), `SessionState`, every egui view (sidebar, chat, voice call header/stage/bar, popovers, share picker, search, member panel), `friendly_connect_error`, search-result parsing (`parse_search_results`), link parsing (`link_tests`). A large file (~8.7k lines): reuse existing widgets and helpers, and put new helpers near their use. |
 | `worker.rs` | `UiCommand`/`UiEvent`, connect and reconnect, RPC queries/mutations, session subscriptions, the only owner of the `Session` and the voice engine, `is_auth_error`, `auth_error_classification` tests. `voice.updateState` updates from `EngineEvent::State` go through one serializer task (`voice_state_tx`). Other RPCs (`SelectChannel`, `SendMessage`, `JoinVoice`, `UiCommand::UpdateVoiceState`) still await inline in the worker loop. |
-| `config.rs` | `StoredConfig` and `Prefs`, saved at `%APPDATA%\sharkord-rust\config.json`. The token is encrypted per Windows user with DPAPI and bound to its server URL (`token_base_url`). `seal_token` never writes the token in clear text; if protection fails, the token is dropped. `Prefs` uses `#[serde(default)]` so old configs load. |
+| `lang.rs` | UI language: Danish by default, English optional. `tr!` / `tr_fmt!` pick the Danish or English text for the active language; `set` applies `Prefs::language` at startup and when settings change. |
+| `config.rs` | `StoredConfig` and `Prefs`, saved at `%APPDATA%\sharkord-rust\config.json`. The token is encrypted per Windows user with DPAPI and bound to its server URL (`token_base_url`). `seal_token` never writes the token in clear text; if protection fails, the token is dropped. `Prefs` uses `#[serde(default)]` so old configs load. `language` is `"da"` by default; old configs without `language_explicit` are reset to Danish. |
 | `voice_engine.rs` | str0m peers, RTP packetization/depacketization (H.264 and AV1), capture/camera/decode threads, keyframe handling, `EngineCommand` and `EngineEvent`, the media thread's `MediaMsg` loop, per-stream receive routes, `SharedFrames` (newest frame per stream plus a UI wake callback). |
 | `video_codec.rs` | Media Foundation H.264/AV1 encoder and decoder, DXGI/GDI screen and window capture, BGRA to NV12 conversion, preview scaling, SPS/AV1 sequence-header helpers. |
 | `audio_engine.rs` | Microphone capture and noise filters (cpal), Opus encode/decode, speaker mixing with per-stream gain. |
@@ -401,9 +402,12 @@ Caveats:
 - Separate logical steps (setup, validation, action, result) with a blank line.
 - Prefer early returns and small helpers over deep nesting. Use braces and a new
   line for multi-line `if`/`else` bodies.
-- UI text is Danish, short and concrete. Code, comments and identifiers are
-  English. Hints must match what the code actually does; say "gemmes kun" when
-  a setting has no runtime effect yet.
+- UI text is Danish by default, short and concrete, with an English text next
+  to it through `tr!("dansk", "English")` or `tr_fmt!` for formatted text.
+  Settings offer only Danish (`da`, default) and English (`en`). Code, comments
+  and identifiers are English. Do not translate protocol keys, JSON fields,
+  match patterns or test fixtures. Hints must match what the code actually
+  does; say "gemmes kun" when a setting has no runtime effect yet.
 - Never claim video, voice or codec features work "optimally" or "live" without
   a real server test. README and this file must describe verified behavior and
   known gaps honestly.
@@ -418,7 +422,8 @@ Caveats:
    `cargo test -p sharkord-wasm --release` and rebuild `web/sharkord_wasm.wasm`.
 2. For desktop client changes, build the release binary and refresh
    `dist/Sharkord.exe` if that is how the user runs the app.
-3. Before you report, re-read the Ground rules: Danish UI with a short
-   explanation for every new setting, honesty about what was not verified,
-   temporary files removed, and no commit or push unless asked.
+3. Before you report, re-read the Ground rules: Danish UI by default (English
+   through `tr!`) with a short explanation for every new setting, honesty about
+   what was not verified, temporary files removed, and no commit or push unless
+   asked.
 4. Report what changed, what you checked, and what failed or was not verified.

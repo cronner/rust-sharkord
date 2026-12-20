@@ -61,17 +61,17 @@ impl AdminTab {
 
     fn label(self) -> &'static str {
         match self {
-            AdminTab::General => "Generelt",
-            AdminTab::Roles => "Roller",
-            AdminTab::Emojis => "Emojis",
-            AdminTab::Storage => "Lager",
-            AdminTab::RateLimits => "Rate limits",
-            AdminTab::Users => "Brugere",
-            AdminTab::Invites => "Invites",
-            AdminTab::Updates => "Opdateringer",
-            AdminTab::Metrics => "Metrics",
-            AdminTab::Plugins => "Plugins",
-            AdminTab::Channels => "Kanaler & kategorier",
+            AdminTab::General => tr!("Generelt", "General"),
+            AdminTab::Roles => tr!("Roller", "Roles"),
+            AdminTab::Emojis => tr!("Emojis", "Emojis"),
+            AdminTab::Storage => tr!("Lager", "Storage"),
+            AdminTab::RateLimits => tr!("Hastighedsgrænser", "Rate limits"),
+            AdminTab::Users => tr!("Brugere", "Users"),
+            AdminTab::Invites => tr!("Invitationer", "Invites"),
+            AdminTab::Updates => tr!("Opdateringer", "Updates"),
+            AdminTab::Metrics => tr!("Statistik", "Metrics"),
+            AdminTab::Plugins => tr!("Udvidelser", "Plugins"),
+            AdminTab::Channels => tr!("Kanaler & kategorier", "Channels & categories"),
         }
     }
 
@@ -130,115 +130,115 @@ enum DeleteTarget {
     Channel(i64),
 }
 
-const ALL_PERMISSIONS: [(&str, &str); 22] = [
-    ("SEND_MESSAGES", "Send beskeder"),
-    ("REACT_TO_MESSAGES", "Reagér på beskeder"),
-    ("PIN_MESSAGES", "Pin beskeder"),
-    ("UPLOAD_FILES", "Upload filer"),
-    ("SET_PROFILE_IMAGE", "Sæt profilbillede"),
-    ("JOIN_VOICE_CHANNELS", "Deltag i stemmekanaler"),
-    ("SHARE_SCREEN", "Del skærm"),
-    ("ENABLE_WEBCAM", "Aktivér webcam"),
-    ("SEND_VOICE_REACTION", "Send stemmereaktion"),
-    ("MANAGE_CHANNELS", "Administrer kanaler"),
-    ("MANAGE_CHANNEL_PERMISSIONS", "Administrer kanalrettigheder"),
-    ("MANAGE_CATEGORIES", "Administrer kategorier"),
-    ("MANAGE_ROLES", "Administrer roller"),
-    ("MANAGE_EMOJIS", "Administrer emojis"),
-    ("MANAGE_SETTINGS", "Administrer serverindstillinger"),
-    ("MANAGE_USERS", "Administrer brugere"),
-    ("MOVE_MEMBERS", "Flyt medlemmer"),
-    ("MANAGE_MESSAGES", "Administrer beskeder"),
-    ("MANAGE_STORAGE", "Administrer lager"),
-    ("MANAGE_INVITES", "Administrer invites"),
-    ("MANAGE_UPDATES", "Administrer opdateringer"),
-    ("MANAGE_PLUGINS", "Administrer plugins"),
+const ALL_PERMISSIONS: [(&str, &str, &str); 22] = [
+    ("SEND_MESSAGES", "Send beskeder", "Send messages"),
+    ("REACT_TO_MESSAGES", "Reagér på beskeder", "React to messages"),
+    ("PIN_MESSAGES", "Pin beskeder", "Pin messages"),
+    ("UPLOAD_FILES", "Upload filer", "Upload files"),
+    ("SET_PROFILE_IMAGE", "Sæt profilbillede", "Set profile image"),
+    ("JOIN_VOICE_CHANNELS", "Deltag i stemmekanaler", "Join voice channels"),
+    ("SHARE_SCREEN", "Del skærm", "Share screen"),
+    ("ENABLE_WEBCAM", "Aktivér webkamera", "Enable webcam"),
+    ("SEND_VOICE_REACTION", "Send stemmereaktion", "Send voice reaction"),
+    ("MANAGE_CHANNELS", "Administrer kanaler", "Manage channels"),
+    ("MANAGE_CHANNEL_PERMISSIONS", "Administrer kanalrettigheder", "Manage channel permissions"),
+    ("MANAGE_CATEGORIES", "Administrer kategorier", "Manage categories"),
+    ("MANAGE_ROLES", "Administrer roller", "Manage roles"),
+    ("MANAGE_EMOJIS", "Administrer emojis", "Manage emojis"),
+    ("MANAGE_SETTINGS", "Administrer serverindstillinger", "Manage server settings"),
+    ("MANAGE_USERS", "Administrer brugere", "Manage users"),
+    ("MOVE_MEMBERS", "Flyt medlemmer", "Move members"),
+    ("MANAGE_MESSAGES", "Administrer beskeder", "Manage messages"),
+    ("MANAGE_STORAGE", "Administrer lager", "Manage storage"),
+    ("MANAGE_INVITES", "Administrer invitationer", "Manage invites"),
+    ("MANAGE_UPDATES", "Administrer opdateringer", "Manage updates"),
+    ("MANAGE_PLUGINS", "Administrer udvidelser", "Manage plugins"),
 ];
 
 fn permission_hint(perm: &str) -> &'static str {
     match perm {
-        "SEND_MESSAGES" => "Lad brugeren skrive beskeder i tekstkanaler.",
-        "REACT_TO_MESSAGES" => "Lad brugeren sætte en emoji-reaktion på en besked.",
-        "PIN_MESSAGES" => "Lad brugeren fastgøre en besked øverst i en kanal.",
-        "UPLOAD_FILES" => "Lad brugeren sende filer og billeder.",
-        "SET_PROFILE_IMAGE" => "Lad brugeren vælge et profilbillede.",
-        "JOIN_VOICE_CHANNELS" => "Lad brugeren gå ind i stemmekanaler og høre andre.",
-        "SHARE_SCREEN" => "Lad brugeren dele sin skærm i en stemmekanal.",
-        "ENABLE_WEBCAM" => "Lad brugeren sende video fra sit kamera i en stemmekanal.",
-        "SEND_VOICE_REACTION" => "Lad brugeren afspille en lille lyd eller lydeffekt i en stemmekanal.",
-        "MANAGE_CHANNELS" => "Lad brugeren oprette, ændre og slette kanaler.",
-        "MANAGE_CHANNEL_PERMISSIONS" => "Lad brugeren bestemme, hvem der må se og bruge en kanal.",
-        "MANAGE_CATEGORIES" => "Lad brugeren oprette, ændre og slette grupper af kanaler.",
-        "MANAGE_ROLES" => "Lad brugeren oprette og ændre roller og hvad de må.",
-        "MANAGE_EMOJIS" => "Lad brugeren tilføje og fjerne serverens egne emojis.",
-        "MANAGE_SETTINGS" => "Lad brugeren ændre serverens grundindstillinger.",
-        "MANAGE_USERS" => "Lad brugeren give roller, banne og fjerne andre brugere.",
-        "MOVE_MEMBERS" => "Lad brugeren flytte andre brugere til en anden stemmekanal.",
-        "MANAGE_MESSAGES" => "Lad brugeren slette andres beskeder.",
-        "MANAGE_STORAGE" => "Lad brugeren ændre hvor meget lagerplads og hvor store filer der må bruges.",
-        "MANAGE_INVITES" => "Lad brugeren lave og slette invitationslinks.",
-        "MANAGE_UPDATES" => "Lad brugeren tjekke for og starte opdateringer.",
-        "MANAGE_PLUGINS" => "Lad brugeren installere, slå til og fjerne tilføjelser (plugins).",
-        "MANAGE_PLUGIN_PERMISSIONS" => "Lad brugeren bestemme, hvem der må bruge de forskellige tilføjelser.",
-        "USE_PLUGINS" => "Lad brugeren bruge de tilføjelser, der er slået til på serveren.",
-        "VIEW_USER_SENSITIVE_DATA" => "Lad brugeren se private oplysninger om andre, fx hvilken enhed de bruger og deres adresse.",
-        "VIEW_METRICS" => "Lad brugeren se statistik over serverens forbrug.",
-        _ => "Bestemmer, hvad en bruger med rollen må gøre.",
+        "SEND_MESSAGES" => tr!("Lad brugeren skrive beskeder i tekstkanaler.", "Let the user write messages in text channels."),
+        "REACT_TO_MESSAGES" => tr!("Lad brugeren sætte en emoji-reaktion på en besked.", "Let the user add an emoji reaction to a message."),
+        "PIN_MESSAGES" => tr!("Lad brugeren fastgøre en besked øverst i en kanal.", "Let the user pin a message at the top of a channel."),
+        "UPLOAD_FILES" => tr!("Lad brugeren sende filer og billeder.", "Let the user send files and images."),
+        "SET_PROFILE_IMAGE" => tr!("Lad brugeren vælge et profilbillede.", "Let the user choose a profile image."),
+        "JOIN_VOICE_CHANNELS" => tr!("Lad brugeren gå ind i stemmekanaler og høre andre.", "Let the user join voice channels and hear others."),
+        "SHARE_SCREEN" => tr!("Lad brugeren dele sin skærm i en stemmekanal.", "Let the user share their screen in a voice channel."),
+        "ENABLE_WEBCAM" => tr!("Lad brugeren sende video fra sit kamera i en stemmekanal.", "Let the user send video from their camera in a voice channel."),
+        "SEND_VOICE_REACTION" => tr!("Lad brugeren afspille en lille lyd eller lydeffekt i en stemmekanal.", "Let the user play a short sound or sound effect in a voice channel."),
+        "MANAGE_CHANNELS" => tr!("Lad brugeren oprette, ændre og slette kanaler.", "Let the user create, edit and delete channels."),
+        "MANAGE_CHANNEL_PERMISSIONS" => tr!("Lad brugeren bestemme, hvem der må se og bruge en kanal.", "Let the user decide who can see and use a channel."),
+        "MANAGE_CATEGORIES" => tr!("Lad brugeren oprette, ændre og slette grupper af kanaler.", "Let the user create, edit and delete groups of channels."),
+        "MANAGE_ROLES" => tr!("Lad brugeren oprette og ændre roller og hvad de må.", "Let the user create and edit roles and their permissions."),
+        "MANAGE_EMOJIS" => tr!("Lad brugeren tilføje og fjerne serverens egne emojis.", "Let the user add and remove the server's custom emojis."),
+        "MANAGE_SETTINGS" => tr!("Lad brugeren ændre serverens grundindstillinger.", "Let the user change the server's basic settings."),
+        "MANAGE_USERS" => tr!("Lad brugeren give roller, banne og fjerne andre brugere.", "Let the user assign roles, ban and remove other users."),
+        "MOVE_MEMBERS" => tr!("Lad brugeren flytte andre brugere til en anden stemmekanal.", "Let the user move other users to another voice channel."),
+        "MANAGE_MESSAGES" => tr!("Lad brugeren slette andres beskeder.", "Let the user delete other users' messages."),
+        "MANAGE_STORAGE" => tr!("Lad brugeren ændre hvor meget lagerplads og hvor store filer der må bruges.", "Let the user change how much storage and how large files may be used."),
+        "MANAGE_INVITES" => tr!("Lad brugeren lave og slette invitationslinks.", "Let the user create and delete invite links."),
+        "MANAGE_UPDATES" => tr!("Lad brugeren tjekke for og starte opdateringer.", "Let the user check for and start updates."),
+        "MANAGE_PLUGINS" => tr!("Lad brugeren installere, slå til og fjerne udvidelser.", "Let the user install, enable and remove extensions (plugins)."),
+        "MANAGE_PLUGIN_PERMISSIONS" => tr!("Lad brugeren bestemme, hvem der må bruge de forskellige tilføjelser.", "Let the user decide who may use each extension."),
+        "USE_PLUGINS" => tr!("Lad brugeren bruge de tilføjelser, der er slået til på serveren.", "Let the user use the extensions enabled on the server."),
+        "VIEW_USER_SENSITIVE_DATA" => tr!("Lad brugeren se private oplysninger om andre, fx hvilken enhed de bruger og deres adresse.", "Let the user see private information about others, such as their device and address."),
+        "VIEW_METRICS" => tr!("Lad brugeren se statistik over serverens forbrug.", "Let the user view server usage statistics."),
+        _ => tr!("Bestemmer, hvad en bruger med rollen må gøre.", "Controls what a user with the role may do."),
     }
 }
 
 // Extra permissions that exist on newer servers; listed so owners can see them too.
-const EXTRA_PERMISSIONS: [(&str, &str); 4] = [
-    ("MANAGE_PLUGIN_PERMISSIONS", "Administrer plugin-rettigheder"),
-    ("USE_PLUGINS", "Brug plugins"),
-    ("VIEW_USER_SENSITIVE_DATA", "Vis brugers følsomme data"),
-    ("VIEW_METRICS", "Se metrics"),
+const EXTRA_PERMISSIONS: [(&str, &str, &str); 4] = [
+    ("MANAGE_PLUGIN_PERMISSIONS", "Administrer udvidelsesrettigheder", "Manage plugin permissions"),
+    ("USE_PLUGINS", "Brug udvidelser", "Use plugins"),
+    ("VIEW_USER_SENSITIVE_DATA", "Vis brugers følsomme data", "View user sensitive data"),
+    ("VIEW_METRICS", "Se statistik", "View metrics"),
 ];
 
-const CHANNEL_PERMISSIONS: [(&str, &str); 6] = [
-    ("VIEW_CHANNEL", "Se kanal"),
-    ("SEND_MESSAGES", "Send beskeder"),
-    ("JOIN", "Deltag"),
-    ("SPEAK", "Tal"),
-    ("SHARE_SCREEN", "Del skærm"),
-    ("WEBCAM", "Webcam"),
+const CHANNEL_PERMISSIONS: [(&str, &str, &str); 6] = [
+    ("VIEW_CHANNEL", "Se kanal", "View channel"),
+    ("SEND_MESSAGES", "Send beskeder", "Send messages"),
+    ("JOIN", "Deltag", "Join"),
+    ("SPEAK", "Tal", "Speak"),
+    ("SHARE_SCREEN", "Del skærm", "Share screen"),
+    ("WEBCAM", "Webkamera", "Webcam"),
 ];
 
-const STORAGE_FIELDS: [(&str, &str, u8); 19] = [
-    ("storageUploadEnabled", "Tillad uploads", 0),
-    ("storageFileSharingInDirectMessages", "Del filer i direkte beskeder", 0),
-    ("storageQuota", "Samlet plads til filer (bytes)", 1),
-    ("storageUploadMaxFileSize", "Maks. filstørrelse ved upload (bytes)", 1),
-    ("storageMaxAvatarSize", "Maks. størrelse for profilbillede (bytes)", 1),
-    ("storageMaxBannerSize", "Maks. størrelse for banner (bytes)", 1),
-    ("storageMaxFilesPerMessage", "Maks. filer pr. besked", 1),
-    ("storageSpaceQuotaByUser", "Plads pr. bruger (bytes, 0 = ingen grænse)", 1),
-    ("storageOverflowAction", "Når lageret er fuldt", 2),
-    ("storageSignedUrlsEnabled", "Brug midlertidige links til filer", 0),
-    ("storageSignedUrlsTtlSeconds", "Hvor længe et midlertidigt link virker (sekunder)", 1),
-    ("storageSignedUrlsIncludeAssets", "Brug også midlertidige links til billeder", 0),
-    ("storageImageOptimizationEnabled", "Gør uploadede billeder mindre", 0),
-    ("storageImageOptimizationQuality", "Billedkvalitet (1-100)", 1),
-    ("storageMediaProxyEnabled", "Hent billeder og videoer for brugerne", 0),
-    ("storageMediaProxyMaxSize", "Maks. filstørrelse ved hentning (bytes)", 1),
-    ("storageMediaProxyTimeoutSeconds", "Ventetid på svar (sekunder)", 1),
-    ("storageMediaProxyCacheSeconds", "Gem hentede filer i (sekunder)", 1),
-    ("storageMediaProxyMaxRedirects", "Maks. videresendelser af links", 1),
+const STORAGE_FIELDS: [(&str, &str, &str, u8); 19] = [
+    ("storageUploadEnabled", "Tillad uploads", "Allow uploads", 0),
+    ("storageFileSharingInDirectMessages", "Del filer i direkte beskeder", "Share files in direct messages", 0),
+    ("storageQuota", "Samlet plads til filer (bytes)", "Total space for files (bytes)", 1),
+    ("storageUploadMaxFileSize", "Maks. filstørrelse ved upload (bytes)", "Max file size on upload (bytes)", 1),
+    ("storageMaxAvatarSize", "Maks. størrelse for profilbillede (bytes)", "Max size for profile image (bytes)", 1),
+    ("storageMaxBannerSize", "Maks. størrelse for banner (bytes)", "Max size for banner (bytes)", 1),
+    ("storageMaxFilesPerMessage", "Maks. filer pr. besked", "Max files per message", 1),
+    ("storageSpaceQuotaByUser", "Plads pr. bruger (bytes, 0 = ingen grænse)", "Space per user (bytes, 0 = no limit)", 1),
+    ("storageOverflowAction", "Når lageret er fuldt", "When storage is full", 2),
+    ("storageSignedUrlsEnabled", "Brug midlertidige links til filer", "Use temporary links for files", 0),
+    ("storageSignedUrlsTtlSeconds", "Hvor længe et midlertidigt link virker (sekunder)", "How long a temporary link works (seconds)", 1),
+    ("storageSignedUrlsIncludeAssets", "Brug også midlertidige links til billeder", "Also use temporary links for images", 0),
+    ("storageImageOptimizationEnabled", "Gør uploadede billeder mindre", "Make uploaded images smaller", 0),
+    ("storageImageOptimizationQuality", "Billedkvalitet (1-100)", "Image quality (1-100)", 1),
+    ("storageMediaProxyEnabled", "Hent billeder og videoer for brugerne", "Fetch images and videos for users", 0),
+    ("storageMediaProxyMaxSize", "Maks. filstørrelse ved hentning (bytes)", "Max file size when fetching (bytes)", 1),
+    ("storageMediaProxyTimeoutSeconds", "Ventetid på svar (sekunder)", "Time to wait for a reply (seconds)", 1),
+    ("storageMediaProxyCacheSeconds", "Gem hentede filer i (sekunder)", "Keep fetched files for (seconds)", 1),
+    ("storageMediaProxyMaxRedirects", "Maks. videresendelser af links", "Max link redirects", 1),
 ];
 
-const RATE_LIMITERS: [(&str, &str); 12] = [
-    ("login", "Log ind"),
-    ("joinServer", "Deltag på server"),
-    ("useSecretToken", "Brug hemmeligt login-link"),
-    ("password", "Adgangskode"),
-    ("sendMessage", "Send besked"),
-    ("search", "Søgning"),
-    ("signalTyping", "Skriver-indikator"),
-    ("joinVoiceChannel", "Deltag i stemmekanal"),
-    ("voiceReaction", "Stemmereaktion"),
-    ("voiceState", "Stemmetilstand"),
-    ("voiceStream", "Stemmestreams"),
-    ("mediaProxy", "Hentning fra andre sider"),
+const RATE_LIMITERS: [(&str, &str, &str); 12] = [
+    ("login", "Log ind", "Log in"),
+    ("joinServer", "Deltag på server", "Join server"),
+    ("useSecretToken", "Brug hemmeligt login-link", "Use secret login link"),
+    ("password", "Adgangskode", "Password"),
+    ("sendMessage", "Send besked", "Send message"),
+    ("search", "Søgning", "Search"),
+    ("signalTyping", "Skriver-indikator", "Typing indicator"),
+    ("joinVoiceChannel", "Deltag i stemmekanal", "Join voice channel"),
+    ("voiceReaction", "Stemmereaktion", "Voice reaction"),
+    ("voiceState", "Stemmetilstand", "Voice state"),
+    ("voiceStream", "Stemmestreams", "Voice streams"),
+    ("mediaProxy", "Hentning fra andre sider", "Fetching from other sites"),
 ];
 
 const METRIC_RANGES: [&str; 7] = ["5m", "15m", "1h", "6h", "24h", "7d", "30d"];
@@ -595,7 +595,7 @@ impl AdminPanel {
         ok: &str,
     ) {
         self.error = None;
-        self.message = Some("Gemmer...".to_string());
+        self.message = Some(tr!("Gemmer...", "Saving...").to_string());
         let _ = cmd_tx.send(UiCommand::RpcMutate {
             key: key.to_string(),
             path: path.to_string(),
@@ -687,7 +687,7 @@ impl AdminPanel {
                 self.marketplace_entries = Some(entries);
             }
             _ => {
-                self.marketplace_error = Some("Kunne ikke læse plugin-registeret.".to_string());
+                self.marketplace_error = Some(tr!("Kunne ikke læse udvidelseslisten.", "Could not read the extension list.").to_string());
             }
         }
     }
@@ -792,7 +792,7 @@ impl AdminPanel {
                 self.storage_form.clear();
                 self.storage_nums.clear();
                 if let Some(ss) = value.get("storageSettings").and_then(Value::as_object) {
-                    for (field, _, kind) in STORAGE_FIELDS {
+                    for (field, _, _, kind) in STORAGE_FIELDS {
                         let v = ss.get(field).cloned().unwrap_or(Value::Null);
                         if kind == 1 {
                             let s = value_to_display_number(&v);
@@ -1094,11 +1094,11 @@ impl AdminPanel {
             match &result {
                 Ok(_) => {
                     self.error = None;
-                    self.message = Some("Kommandoen er kørt.".to_string());
+                    self.message = Some(tr!("Kommandoen er kørt.", "The command ran.").to_string());
                 }
                 Err(e) => {
                     self.message = None;
-                    self.error = Some(format!("Kommandoen fejlede: {e}"));
+                    self.error = Some(tr_fmt!("Kommandoen fejlede: {e}", "The command failed: {e}"));
                 }
             }
             self.plugin_command_result = Some(result);
@@ -1192,7 +1192,7 @@ impl AdminPanel {
                 ui.set_min_width((win_w - 36.0).max(380.0));
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("Serverindstillinger")
+                        egui::RichText::new(tr!("Serverindstillinger", "Server settings"))
                             .color(TEXT)
                             .strong()
                             .size(15.0),
@@ -1490,7 +1490,7 @@ impl AdminPanel {
                                 ui.weak(format!("v{version}"));
                             }
                             if !author.is_empty() {
-                                ui.weak(format!("af {author}"));
+                                ui.weak(tr_fmt!("af {author}", "by {author}"));
                             }
                             if !homepage.is_empty() {
                                 let shown_url: String = if homepage.chars().count() > 38 {
@@ -1500,12 +1500,12 @@ impl AdminPanel {
                                 };
                                 if ui
                                     .link(shown_url)
-                                    .on_hover_text(format!("Åbn i browseren: {homepage}"))
+                                    .on_hover_text(tr_fmt!("Åbn i browseren: {homepage}", "Open in browser: {homepage}"))
                                     .clicked()
                                 {
                                     open_url(homepage);
                                 }
-                                if ui.small_button("Kopiér link").clicked() {
+                                if ui.small_button(tr!("Kopiér link", "Copy link")).clicked() {
                                     ui.ctx().copy_text(homepage.to_string());
                                 }
                             }
@@ -1513,7 +1513,7 @@ impl AdminPanel {
                     });
                 });
                 if let Some(err) = load_error {
-                    ui.colored_label(RED, format!("Kunne ikke indlæse: {err}"));
+                    ui.colored_label(RED, tr_fmt!("Kunne ikke indlæse: {err}", "Could not load: {err}"));
                 }
                 if !description.is_empty() {
                     ui.label(
@@ -1524,10 +1524,10 @@ impl AdminPanel {
                 }
             });
         ui.add_space(6.0);
-        hint(ui, "Vælg en fane for tilføjelsen: Indstillinger ændrer dens opsætning. Kommandoer lader dig køre dens funktioner. Logs viser beskeder fra den. Rettigheder bestemmer, hvem der må bruge den.");
-        let mut tab_labels = vec!["Indstillinger", "Kommandoer", "Logs"];
+        hint(ui, tr!("Vælg en fane for tilføjelsen: Indstillinger ændrer dens opsætning. Kommandoer lader dig køre dens funktioner. Logfiler viser beskeder fra den. Rettigheder bestemmer, hvem der må bruge den.", "Choose a tab for the extension: Settings changes its configuration. Commands lets you run its features. Logs shows messages from it. Permissions decides who may use it."));
+        let mut tab_labels = vec![tr!("Indstillinger", "Settings"), tr!("Kommandoer", "Commands"), tr!("Logfiler", "Logs")];
         if can_manage_permissions {
-            tab_labels.push("Rettigheder");
+            tab_labels.push(tr!("Rettigheder", "Permissions"));
         }
         ui.horizontal(|ui| {
             for (idx, label) in tab_labels.iter().enumerate() {
@@ -1573,7 +1573,7 @@ impl AdminPanel {
             .cloned()
             .unwrap_or_default();
         if defs.is_empty() {
-            ui.weak("Pluginet har ingen indstillinger.");
+            ui.weak(tr!("Udvidelsen har ingen indstillinger.", "This extension has no settings."));
             return;
         }
         let secrets: Vec<String> = data
@@ -1616,7 +1616,7 @@ impl AdminPanel {
             if !desc.is_empty() {
                 ui.label(egui::RichText::new(desc).color(MUTED).size(11.5));
             } else {
-                hint(ui, "Indstilling til tilføjelsen. Spørg tilføjelsens udvikler, hvis du er i tvivl.");
+                hint(ui, tr!("Indstilling til tilføjelsen. Spørg tilføjelsens udvikler, hvis du er i tvivl.", "Setting for the extension. Ask the extension's developer if you are unsure."));
             }
             let current = form.get(k).cloned().unwrap_or(Value::Null);
             match typ {
@@ -1642,9 +1642,9 @@ impl AdminPanel {
                 "secret" => {
                     let mut text = current.as_str().unwrap_or("").to_string();
                     let placeholder = if secrets.iter().any(|s| s == k) {
-                        "Gemmer værdi – skriv for at ændre"
+                        tr!("Gemmer værdi – skriv for at ændre", "Saves value – type to change")
                     } else {
-                        "Ikke sat"
+                        tr!("Ikke sat", "Not set")
                     };
                     if ui
                         .add(
@@ -1666,7 +1666,7 @@ impl AdminPanel {
                         .cloned()
                         .unwrap_or_default();
                     if options.is_empty() {
-                        ui.weak("Ingen valgmuligheder.");
+                        ui.weak(tr!("Ingen valgmuligheder.", "No options."));
                     } else if multiple {
                         let mut selected: Vec<String> = current
                             .as_array()
@@ -1729,9 +1729,9 @@ impl AdminPanel {
                     };
                     if opts.is_empty() {
                         ui.weak(if typ == "channel" {
-                            "Ingen kanaler fundet."
+                            tr!("Ingen kanaler fundet.", "No channels found.")
                         } else {
-                            "Ingen roller fundet."
+                            tr!("Ingen roller fundet.", "No roles found.")
                         });
                     } else if multiple {
                         let mut selected: Vec<i64> = current
@@ -1760,13 +1760,13 @@ impl AdminPanel {
                             .iter()
                             .find(|(id, _)| *id == cur)
                             .map(|(_, n)| n.clone())
-                            .unwrap_or_else(|| "Ingen".to_string());
+                            .unwrap_or_else(|| tr!("Ingen", "None").to_string());
                         let mut picked: Option<i64> = None;
                         egui::ComboBox::from_id_salt(format!("pref_{k}"))
                             .selected_text(cur_label)
                             .width((ui.available_width() - 8.0).clamp(140.0, 320.0))
                             .show_ui(ui, |ui| {
-                                if ui.selectable_label(cur == 0, "Ingen").clicked() {
+                                if ui.selectable_label(cur == 0, tr!("Ingen", "None")).clicked() {
                                     picked = Some(0);
                                 }
                                 for (id, name) in &opts {
@@ -1805,10 +1805,10 @@ impl AdminPanel {
         ui.add_space(10.0);
         if ui
             .add(
-                egui::Button::new(egui::RichText::new("Gem indstillinger").color(WHITE).strong())
+                egui::Button::new(egui::RichText::new(tr!("Gem indstillinger", "Save settings")).color(WHITE).strong())
                     .fill(BLURPLE),
             )
-            .on_hover_text("Gemmer de ændrede indstillinger for tilføjelsen.")
+            .on_hover_text(tr!("Gemmer de ændrede indstillinger for tilføjelsen.", "Saves the changed settings for the extension."))
             .clicked()
         {
             let mut updates: Vec<(String, Value)> = Vec::new();
@@ -1835,7 +1835,7 @@ impl AdminPanel {
                 updates.push((k.to_string(), value));
             }
             if updates.is_empty() {
-                self.message = Some("Ingen ændringer at gemme.".to_string());
+                self.message = Some(tr!("Ingen ændringer at gemme.", "No changes to save.").to_string());
             } else {
                 for (key_name, value) in updates {
                     self.mutate(
@@ -1847,7 +1847,7 @@ impl AdminPanel {
                             "key": key_name,
                             "value": value
                         })),
-                        "Plugin-indstillinger gemt.",
+                        tr!("Indstillinger for udvidelsen gemt.", "Extension settings saved."),
                     );
                 }
             }
@@ -1871,7 +1871,7 @@ impl AdminPanel {
             .cloned()
             .unwrap_or_default();
         if cmds.is_empty() {
-            ui.weak("Pluginet har ingen kommandoer.");
+            ui.weak(tr!("Udvidelsen har ingen kommandoer.", "This extension has no commands."));
             return;
         }
         let names: Vec<String> = cmds
@@ -1892,9 +1892,9 @@ impl AdminPanel {
             .plugin_selected_command
             .clone()
             .unwrap_or_else(|| names.first().cloned().unwrap_or_default());
-        hint(ui, "Vælg en kommando fra tilføjelsen. Udfyld de felter, den beder om, og tryk Kør kommando.");
+        hint(ui, tr!("Vælg en kommando fra tilføjelsen. Udfyld de felter, den beder om, og tryk Kør kommando.", "Choose a command from the extension. Fill in the fields it asks for and press Run command."));
         ui.horizontal(|ui| {
-            ui.label("Kommando:");
+            ui.label(tr!("Kommando:", "Command:"));
             egui::ComboBox::from_id_salt("plugin_cmd_select")
                 .selected_text(selected.clone())
                 .width((ui.available_width() - 80.0).clamp(140.0, 300.0))
@@ -1955,20 +1955,20 @@ impl AdminPanel {
             };
             if atype == "boolean" {
                 egui::ComboBox::from_id_salt(format!("pcmd_arg_{aname}"))
-                    .selected_text(if val == "true" { "true" } else { "false" })
+                    .selected_text(if val == "true" { tr!("Ja", "Yes") } else { tr!("Nej", "No") })
                     .width(120.0)
                     .show_ui(ui, |ui| {
-                        if ui.selectable_label(val == "true", "true").clicked() {
+                        if ui.selectable_label(val == "true", tr!("Ja", "Yes")).clicked() {
                             val = "true".to_string();
                         }
-                        if ui.selectable_label(val == "false", "false").clicked() {
+                        if ui.selectable_label(val == "false", tr!("Nej", "No")).clicked() {
                             val = "false".to_string();
                         }
                     });
             } else {
                 ui.add(
                     egui::TextEdit::singleline(&mut val)
-                        .hint_text(format!("Værdi for {aname}"))
+                        .hint_text(tr_fmt!("Værdi for {aname}", "Value for {aname}"))
                         .desired_width((ui.available_width() - 8.0).clamp(160.0, 340.0)),
                 );
             }
@@ -1981,7 +1981,7 @@ impl AdminPanel {
         if ui
             .add_enabled(
                 !missing,
-                egui::Button::new(egui::RichText::new("Kør kommando").color(WHITE).strong())
+                egui::Button::new(egui::RichText::new(tr!("Kør kommando", "Run command")).color(WHITE).strong())
                     .fill(BLURPLE),
             )
             .clicked()
@@ -2020,7 +2020,7 @@ impl AdminPanel {
             ui.add_space(8.0);
             match result {
                 Ok(v) => {
-                    ui.colored_label(GREEN, "Resultat:");
+                    ui.colored_label(GREEN, tr!("Resultat:", "Result:"));
                     let pretty = serde_json::to_string_pretty(&v).unwrap_or_default();
                     ui.label(
                         egui::RichText::new(pretty)
@@ -2030,7 +2030,7 @@ impl AdminPanel {
                     );
                 }
                 Err(e) => {
-                    ui.colored_label(RED, format!("Fejl: {e}"));
+                    ui.colored_label(RED, tr_fmt!("Fejl: {e}", "Error: {e}"));
                 }
             }
         }
@@ -2045,11 +2045,11 @@ impl AdminPanel {
         let key = format!("plugin.logs:{plugin_id}");
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new("Logs fra tilføjelsen")
+                egui::RichText::new(tr!("Logfiler fra udvidelsen", "Logs from the extension"))
                     .color(TEXT)
                     .strong(),
             );
-            if ui.button("Opdater").on_hover_text("Henter de nyeste beskeder fra tilføjelsen.").clicked() {
+            if ui.button(tr!("Opdater", "Refresh")).on_hover_text(tr!("Henter de nyeste beskeder fra tilføjelsen.", "Loads the latest messages from the extension.")).clicked() {
                 self.data.remove(&key);
                 self.loading.remove(&key);
                 self.query(
@@ -2063,7 +2063,7 @@ impl AdminPanel {
                 ui.spinner();
             }
         });
-        hint(ui, "Her vises beskeder og fejl fra tilføjelsen. De kan hjælpe med at finde ud af, hvorfor noget ikke virker.");
+        hint(ui, tr!("Her vises beskeder og fejl fra tilføjelsen. De kan hjælpe med at finde ud af, hvorfor noget ikke virker.", "Messages and errors from the extension appear here. They can help you find out why something is not working."));
         if self.ui_loading(ui, &key) {
             return;
         }
@@ -2087,15 +2087,15 @@ impl AdminPanel {
             .filter(|l| l.get("type").and_then(Value::as_str) == Some("debug"))
             .count();
         ui.label(
-            egui::RichText::new(format!(
-                "Info: {info}   Fejl: {errors}   Debug: {debug}   I alt: {}",
+            egui::RichText::new(tr_fmt!(
+                "Info: {info}   Fejl: {errors}   Debug: {debug}   I alt: {}", "Info: {info}   Errors: {errors}   Debug: {debug}   Total: {}",
                 logs.len()
             ))
             .color(MUTED)
             .size(11.5),
         );
         if logs.is_empty() {
-            ui.weak("Ingen logs endnu.");
+            ui.weak(tr!("Ingen logfiler endnu.", "No logs yet."));
             return;
         }
         egui::ScrollArea::vertical()
@@ -2149,7 +2149,7 @@ impl AdminPanel {
             .cloned()
             .unwrap_or_default();
         if caps.is_empty() {
-            ui.weak("Pluginet har ingen rettigheder eller kommandoer at styre.");
+            ui.weak(tr!("Udvidelsen har ingen rettigheder eller kommandoer at styre.", "This extension has no permissions or commands to manage."));
             return;
         }
         let roles: Vec<(i64, String)> = self
@@ -2164,19 +2164,19 @@ impl AdminPanel {
                 Some((id, name))
             })
             .collect();
-        hint(ui, "Her bestemmer du, hvem der må bruge tilføjelsens funktioner. Vælg 'Alle' for alle brugere, eller vælg en rolle for at vælge den ene rolle ad gangen.");
+        hint(ui, tr!("Her bestemmer du, hvem der må bruge tilføjelsens funktioner. Vælg 'Alle' for alle brugere, eller vælg en rolle for at vælge den ene rolle ad gangen.", "Here you decide who may use the extension's features. Choose 'Everyone' for all users, or choose a role to pick roles one at a time."));
         ui.horizontal_wrapped(|ui| {
-            ui.label("Målgruppe:");
+            ui.label(tr!("Målgruppe:", "Audience:"));
             let selected = self
                 .plugin_cap_audience
                 .and_then(|id| roles.iter().find(|(rid, _)| *rid == id))
                 .map(|(_, name)| name.clone())
-                .unwrap_or_else(|| "Alle".to_string());
+                .unwrap_or_else(|| tr!("Alle", "Everyone").to_string());
             egui::ComboBox::from_id_salt("plugin_cap_audience")
                 .selected_text(selected)
                 .width((ui.available_width() - 100.0).clamp(140.0, 260.0))
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.plugin_cap_audience, None, "Alle");
+                    ui.selectable_value(&mut self.plugin_cap_audience, None, tr!("Alle", "Everyone"));
                     for (rid, name) in &roles {
                         ui.selectable_value(&mut self.plugin_cap_audience, Some(*rid), name);
                     }
@@ -2184,7 +2184,7 @@ impl AdminPanel {
         });
         ui.label(
             egui::RichText::new(
-                "Vælg \"Alle\" for at slå en rettighed til/fra for alle. Vælg en rolle for at vælge, hvilke roller der har adgang.",
+                tr!("Vælg \"Alle\" for at slå en rettighed til/fra for alle. Vælg en rolle for at vælge, hvilke roller der har adgang.", "Choose \"Everyone\" to turn a permission on/off for everyone. Choose a role to pick which roles have access."),
             )
             .color(MUTED)
             .size(11.0),
@@ -2223,7 +2223,7 @@ impl AdminPanel {
                 if let Some((_, role_name)) = roles.iter().find(|(id, _)| *id == rid) {
                     let mut on = role_ids.contains(&rid);
                     if ui
-                        .checkbox(&mut on, format!("Tillad for rollen {role_name}"))
+                        .checkbox(&mut on, tr_fmt!("Tillad for rollen {role_name}", "Allow for role {role_name}"))
                         .changed()
                     {
                         if on {
@@ -2240,7 +2240,7 @@ impl AdminPanel {
                 }
             } else {
                 let mut public = mode == "public";
-                if ui.checkbox(&mut public, "Offentlig for alle").changed() {
+                if ui.checkbox(&mut public, tr!("Offentlig for alle", "Public for everyone")).changed() {
                     new_entry = Some(json!({
                         "configured": true,
                         "mode": if public { "public" } else { "restricted" },
@@ -2262,14 +2262,14 @@ impl AdminPanel {
                 .unwrap_or("public");
             ui.horizontal(|ui| {
                 let status = if !configured_now {
-                    "Standard".to_string()
+                    tr!("Standard", "Default").to_string()
                 } else if mode_now == "public" {
-                    "Offentlig".to_string()
+                    tr!("Offentlig", "Public").to_string()
                 } else {
-                    format!("Begrænset ({} roller)", role_ids.len())
+                    tr_fmt!("Begrænset ({} roller)", "Restricted ({} roles)", role_ids.len())
                 };
                 ui.label(egui::RichText::new(status).color(MUTED).size(11.0));
-                if ui.small_button("Nulstil").clicked() {
+                if ui.small_button(tr!("Nulstil", "Reset")).clicked() {
                     let default_access = cap.get("defaultAccess").cloned().unwrap_or_else(|| json!({}));
                     let dmode = default_access
                         .get("mode")
@@ -2290,10 +2290,10 @@ impl AdminPanel {
         ui.add_space(10.0);
         if ui
             .add(
-                egui::Button::new(egui::RichText::new("Gem rettigheder").color(WHITE).strong())
+                egui::Button::new(egui::RichText::new(tr!("Gem rettigheder", "Save permissions")).color(WHITE).strong())
                     .fill(BLURPLE),
             )
-            .on_hover_text("Gemmer hvem der må bruge tilføjelsens funktioner.")
+            .on_hover_text(tr!("Gemmer hvem der må bruge tilføjelsens funktioner.", "Saves who may use the extension's features."))
             .clicked()
         {
             let mut actions: Vec<Value> = Vec::new();
@@ -2342,7 +2342,7 @@ impl AdminPanel {
                 }
             }
             if actions.is_empty() {
-                self.message = Some("Ingen ændringer at gemme.".to_string());
+                self.message = Some(tr!("Ingen ændringer at gemme.", "No changes to save.").to_string());
             } else {
                 for action in actions {
                     let path = action.get("path").and_then(Value::as_str).unwrap_or("");
@@ -2352,7 +2352,7 @@ impl AdminPanel {
                         &format!("plugin.caps.edit:{plugin_id}"),
                         path,
                         input,
-                        "Plugin-rettigheder gemt.",
+                        tr!("Rettigheder for udvidelsen gemt.", "Extension permissions saved."),
                     );
                 }
             }
@@ -2366,10 +2366,10 @@ impl AdminPanel {
         if self.loading.contains(key) {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Henter...");
+                ui.label(tr!("Henter...", "Loading..."));
             });
         } else {
-            ui.weak("Ingen data.");
+            ui.weak(tr!("Ingen data.", "No data."));
         }
         true
     }
@@ -2386,13 +2386,13 @@ impl AdminPanel {
             if self.loading.contains("admin.settings") {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Henter indstillinger...");
+                    ui.label(tr!("Henter indstillinger...", "Loading settings..."));
                 });
             }
             return;
         }
-        ui.heading(egui::RichText::new("Generelt").color(TEXT));
-        hint(ui, "Her bestemmer du navn, adgang og hvilke funktioner hele serveren skal have.");
+        ui.heading(egui::RichText::new(tr!("Generelt", "General")).color(TEXT));
+        hint(ui, tr!("Her bestemmer du navn, adgang og hvilke funktioner hele serveren skal have.", "Here you set the name, access and features for the whole server."));
         ui.add_space(4.0);
         let label_w = (ui.available_width() * 0.36).clamp(110.0, 190.0);
         let field_w = (ui.available_width() - label_w - 24.0).clamp(140.0, 340.0);
@@ -2402,8 +2402,8 @@ impl AdminPanel {
             .spacing([12.0, 8.0])
             .show(ui, |ui| {
                 ui.vertical(|ui| {
-                    ui.label("Servernavn");
-                    hint(ui, "Navnet alle brugere ser øverst i kanaloversigten. Brug 2 til 24 tegn.");
+                    ui.label(tr!("Servernavn", "Server name"));
+                    hint(ui, tr!("Navnet alle brugere ser øverst i kanaloversigten. Brug 2 til 24 tegn.", "The name all users see at the top of the channel list. Use 2 to 24 characters."));
                 });
                 ui.add(
                     egui::TextEdit::singleline(&mut self.name)
@@ -2412,8 +2412,8 @@ impl AdminPanel {
                 );
                 ui.end_row();
                 ui.vertical(|ui| {
-                    ui.label("Beskrivelse");
-                    hint(ui, "En kort tekst om serveren. Den vises på forsiden og i oversigten.");
+                    ui.label(tr!("Beskrivelse", "Description"));
+                    hint(ui, tr!("En kort tekst om serveren. Den vises på forsiden og i oversigten.", "A short text about the server. It is shown on the front page and in the overview."));
                 });
                 ui.add(
                     egui::TextEdit::multiline(&mut self.description)
@@ -2423,19 +2423,19 @@ impl AdminPanel {
                 );
                 ui.end_row();
                 ui.vertical(|ui| {
-                    ui.label("Serveradgangskode");
-                    hint(ui, "En kode, som nye brugere skal skrive for at komme ind. Lad feltet være tomt, hvis der ikke skal være en kode.");
+                    ui.label(tr!("Serveradgangskode", "Server password"));
+                    hint(ui, tr!("En kode, som nye brugere skal skrive for at komme ind. Lad feltet være tomt, hvis der ikke skal være en kode.", "A code new users must enter to join. Leave the field empty if there should be no code."));
                 });
                 ui.add(
                     egui::TextEdit::singleline(&mut self.password)
                         .password(true)
                         .desired_width(field_w)
-                        .hint_text("Ingen adgangskode"),
+                        .hint_text(tr!("Ingen adgangskode", "No password")),
                 );
                 ui.end_row();
                 ui.vertical(|ui| {
-                    ui.label("Server-ID");
-                    hint(ui, "Et fast nummer, som serveren bruger. Det kan ikke ændres her.");
+                    ui.label(tr!("Server-ID", "Server ID"));
+                    hint(ui, tr!("Et fast nummer, som serveren bruger. Det kan ikke ændres her.", "A fixed number used by the server. It cannot be changed here."));
                 });
                 ui.add(
                     egui::Label::new(
@@ -2447,9 +2447,9 @@ impl AdminPanel {
             });
         ui.add_space(8.0);
         ui.label(
-            egui::RichText::new("Serverlogo").color(MUTED).size(12.0).strong(),
+            egui::RichText::new(tr!("Serverlogo", "Server logo")).color(MUTED).size(12.0).strong(),
         );
-        hint(ui, "Billedet, der vises ved servernavnet. Skriv stien til en billedfil på computeren, og tryk Upload logo.");
+        hint(ui, tr!("Billedet, der vises ved servernavnet. Skriv stien til en billedfil på computeren, og tryk Upload logo.", "The image shown next to the server name. Enter the path to an image file on your computer and press Upload logo."));
         let logo_tex = self
             .data
             .get("admin.settings")
@@ -2467,69 +2467,69 @@ impl AdminPanel {
             ui.colored_label(
                 if self.logo_name.is_empty() { MUTED } else { GREEN },
                 if self.logo_name.is_empty() {
-                    "Intet logo".to_string()
+                    tr!("Intet logo", "No logo").to_string()
                 } else {
-                    format!("Logo: {}", self.logo_name)
+                    tr_fmt!("Logo: {}", "Logo: {}", self.logo_name)
                 },
             );
             ui.add(
                 egui::TextEdit::singleline(&mut self.logo_path)
-                    .hint_text("Sti til billedfil")
+                    .hint_text(tr!("Sti til billedfil", "Path to image file"))
                     .desired_width(260.0),
             );
             let path = self.logo_path.trim().to_string();
             if ui
-                .add_enabled(!path.is_empty(), egui::Button::new("Upload logo"))
+                .add_enabled(!path.is_empty(), egui::Button::new(tr!("Upload logo", "Upload logo")))
                 .clicked()
             {
                 self.error = None;
-                self.message = Some("Uploader logo...".to_string());
+                self.message = Some(tr!("Uploader logo...", "Uploading logo...").to_string());
                 let _ = cmd_tx.send(UiCommand::UploadServerLogo {
                     file_path: Some(path),
                 });
             }
             if ui
-                .add_enabled(!self.logo_name.is_empty(), egui::Button::new("Fjern logo"))
+                .add_enabled(!self.logo_name.is_empty(), egui::Button::new(tr!("Fjern logo", "Remove logo")))
                 .clicked()
             {
                 self.error = None;
-                self.message = Some("Fjerner logo...".to_string());
+                self.message = Some(tr!("Fjerner logo...", "Removing logo...").to_string());
                 let _ = cmd_tx.send(UiCommand::UploadServerLogo { file_path: None });
             }
         });
         ui.add_space(10.0);
-        ui.checkbox(&mut self.allow_new_users, "Tillad nye brugere");
-        hint(ui, "Lad nye personer oprette en konto på serveren uden invitation.");
+        ui.checkbox(&mut self.allow_new_users, tr!("Tillad nye brugere", "Allow new users"));
+        hint(ui, tr!("Lad nye personer oprette en konto på serveren uden invitation.", "Let new people create an account on the server without an invite."));
         ui.checkbox(
             &mut self.only_ask_password_first_join,
-            "Spørg kun om adgangskode ved første login",
+            tr!("Spørg kun om adgangskode ved første login", "Ask for password only on first login"),
         );
-        hint(ui, "Spørg kun om serverens adgangskode første gang, en bruger logger ind.");
-        ui.checkbox(&mut self.direct_messages, "Tillad direkte beskeder");
-        hint(ui, "Lad brugere sende private beskeder til hinanden.");
-        ui.checkbox(&mut self.enable_plugins, "Aktivér plugins");
-        hint(ui, "Slå serverens tilføjelser til eller fra. En plugin er et ekstra program, der giver nye funktioner.");
-        ui.checkbox(&mut self.simulcast, "Send video i flere kvaliteter (simulcast)");
-        hint(ui, "Sender videoen i flere kvaliteter, så brugere med dårligt internet kan vælge en lavere kvalitet.");
-        ui.checkbox(&mut self.enable_search, "Aktivér søgning");
-        hint(ui, "Lad brugere søge i beskeder og filer på serveren.");
-        ui.checkbox(&mut self.link_previews, "Aktivér link-forhåndsvisning");
-        hint(ui, "Vis et lille billede og en titel fra links, som folk skriver.");
-        ui.checkbox(&mut self.welcome_dialog, "Vis velkomstvindue");
-        hint(ui, "Vis en lille velkomst til nye brugere første gang, de logger ind.");
-        ui.checkbox(&mut self.metrics, "Indsaml statistik om serveren");
-        hint(ui, "Gemmer tal om serverens forbrug, fx hvor hårdt computeren arbejder, og hvor mange beskeder der sendes. Tallene vises under fanen Metrics.");
+        hint(ui, tr!("Spørg kun om serverens adgangskode første gang, en bruger logger ind.", "Ask for the server password only the first time a user logs in."));
+        ui.checkbox(&mut self.direct_messages, tr!("Tillad direkte beskeder", "Allow direct messages"));
+        hint(ui, tr!("Lad brugere sende private beskeder til hinanden.", "Let users send private messages to each other."));
+        ui.checkbox(&mut self.enable_plugins, tr!("Aktivér udvidelser", "Enable plugins"));
+        hint(ui, tr!("Slå serverens tilføjelser til eller fra. En udvidelse er et ekstra program, der giver nye funktioner.", "Turn the server's extensions on or off. An extension is an extra program that adds new features."));
+        ui.checkbox(&mut self.simulcast, tr!("Send video i flere kvaliteter (simulcast)", "Send video in several qualities (simulcast)"));
+        hint(ui, tr!("Sender videoen i flere kvaliteter, så brugere med dårligt internet kan vælge en lavere kvalitet.", "Sends the video in several qualities so users with a slow connection can choose a lower quality."));
+        ui.checkbox(&mut self.enable_search, tr!("Aktivér søgning", "Enable search"));
+        hint(ui, tr!("Lad brugere søge i beskeder og filer på serveren.", "Let users search messages and files on the server."));
+        ui.checkbox(&mut self.link_previews, tr!("Aktivér link-forhåndsvisning", "Enable link previews"));
+        hint(ui, tr!("Vis et lille billede og en titel fra links, som folk skriver.", "Show a small image and a title from links people write."));
+        ui.checkbox(&mut self.welcome_dialog, tr!("Vis velkomstvindue", "Show welcome window"));
+        hint(ui, tr!("Vis en lille velkomst til nye brugere første gang, de logger ind.", "Show a small welcome to new users the first time they log in."));
+        ui.checkbox(&mut self.metrics, tr!("Indsaml statistik om serveren", "Collect server statistics"));
+        hint(ui, tr!("Gemmer tal om serverens forbrug, fx hvor hårdt computeren arbejder, og hvor mange beskeder der sendes. Tallene vises under fanen Statistik.", "Saves figures about server usage, such as how hard the computer works and how many messages are sent. The figures are shown on the Metrics tab."));
         ui.add_space(12.0);
         if ui
             .add(
-                egui::Button::new(egui::RichText::new("Gem indstillinger").color(WHITE).strong())
+                egui::Button::new(egui::RichText::new(tr!("Gem indstillinger", "Save settings")).color(WHITE).strong())
                     .fill(BLURPLE),
             )
             .clicked()
         {
             if self.name.trim().chars().count() < 2 {
                 self.message = None;
-                self.error = Some("Servernavnet skal være mindst 2 tegn.".to_string());
+                self.error = Some(tr!("Servernavnet skal være mindst 2 tegn.", "The server name must be at least 2 characters.").to_string());
             } else {
                 let password = if self.password.is_empty() {
                     Value::Null
@@ -2555,7 +2555,7 @@ impl AdminPanel {
                     "admin.general",
                     "others.updateSettings",
                     Some(settings),
-                    "Serverindstillingerne er gemt.",
+                    tr!("Serverindstillingerne er gemt.", "The server settings are saved."),
                 );
             }
         }
@@ -2563,8 +2563,8 @@ impl AdminPanel {
 
     // -------------------------------------------------------------------- Roles
     fn ui_roles(&mut self, ui: &mut egui::Ui, cmd_tx: &UnboundedSender<UiCommand>) {
-        ui.heading(egui::RichText::new("Roller").color(TEXT));
-        hint(ui, "En rolle er en gruppe af regler, som brugere kan få. Vælg en rolle til venstre for at se og ændre, hvad brugere med rollen må.");
+        ui.heading(egui::RichText::new(tr!("Roller", "Roles")).color(TEXT));
+        hint(ui, tr!("En rolle er en gruppe af regler, som brugere kan få. Vælg en rolle til venstre for at se og ændre, hvad brugere med rollen må.", "A role is a group of rules users can get. Choose a role on the left to see and change what users with the role may do."));
         if self.ui_loading(ui, "admin.roles") {
             return;
         }
@@ -2575,7 +2575,7 @@ impl AdminPanel {
             .cloned()
             .unwrap_or_default();
         if roles.is_empty() {
-            ui.weak("Ingen roller fundet.");
+            ui.weak(tr!("Ingen roller fundet.", "No roles found."));
             return;
         }
         if self.selected_role.is_none()
@@ -2593,7 +2593,7 @@ impl AdminPanel {
                     let name = role.get("name").and_then(Value::as_str).unwrap_or("");
                     let is_default = role.get("isDefault").and_then(Value::as_bool).unwrap_or(false);
                     let label = if is_default {
-                        format!("{name}  (standard)")
+                        tr_fmt!("{name}  (standard)", "{name}  (default)")
                     } else {
                         name.to_string()
                     };
@@ -2605,15 +2605,15 @@ impl AdminPanel {
                         self.confirm_delete_role = false;
                     }
                 }
-                hint(ui, "Klik på en rolle for at redigere den. Rollen mærket (standard) får nye brugere automatisk.");
+                hint(ui, tr!("Klik på en rolle for at redigere den. Rollen mærket (standard) får nye brugere automatisk.", "Click a role to edit it. The role marked (default) is given to new users automatically."));
                 ui.add_space(8.0);
-                if ui.button("+ Ny rolle").on_hover_text("Opretter en ny rolle, som du bagefter kan give rettigheder.").clicked() {
+                if ui.button(tr!("+ Ny rolle", "+ New role")).on_hover_text(tr!("Opretter en ny rolle, som du bagefter kan give rettigheder.", "Creates a new role that you can give permissions afterwards.")).clicked() {
                     self.mutate(
                         cmd_tx,
                         "admin.roles.edit",
                         "roles.add",
                         None,
-                        "Rollen er oprettet.",
+                        tr!("Rollen er oprettet.", "The role was created."),
                     );
                 }
             });
@@ -2659,23 +2659,23 @@ impl AdminPanel {
                 let is_default = role.get("isDefault").and_then(Value::as_bool).unwrap_or(false);
                 let is_persistent = role.get("isPersistent").and_then(Value::as_bool).unwrap_or(false);
                 ui.label(
-                    egui::RichText::new("Rediger rolle").color(TEXT).strong(),
+                    egui::RichText::new(tr!("Rediger rolle", "Edit role")).color(TEXT).strong(),
                 );
                 if is_default {
-                    ui.colored_label(MUTED, "Dette er serverens standardrolle for nye brugere.");
+                    ui.colored_label(MUTED, tr!("Dette er serverens standardrolle for nye brugere.", "This is the server's default role for new users."));
                 }
                 if is_owner {
-                    ui.colored_label(MUTED, "Ejer-rollen har alle rettigheder og kan ikke begrænses.");
+                    ui.colored_label(MUTED, tr!("Ejer-rollen har alle rettigheder og kan ikke begrænses.", "The owner role has all permissions and cannot be limited."));
                 }
-                hint(ui, "Navnet og farven vises ved brugere, som har rollen. Farven skrives som en kode, fx #ff0000 for rød.");
+                hint(ui, tr!("Navnet og farven vises ved brugere, som har rollen. Farven skrives som en kode, fx #ff0000 for rød.", "The name and colour are shown next to users who have the role. The colour is written as a code, for example #ff0000 for red."));
                 ui.horizontal(|ui| {
-                    ui.label("Navn");
+                    ui.label(tr!("Navn", "Name"));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.role_name)
                             .desired_width(220.0)
                             .char_limit(26),
                     );
-                    ui.label("Farve");
+                    ui.label(tr!("Farve", "Colour"));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.role_color)
                             .desired_width(90.0)
@@ -2683,9 +2683,9 @@ impl AdminPanel {
                     );
                 });
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new("Rettigheder").color(MUTED).size(12.0).strong());
-                hint(ui, "Sæt flueben ved det, brugere med rollen må. Fjern fluebenet for at forbyde det. 'Administrer' betyder, at de må oprette, ændre eller slette ting.");
-                let all_perms: Vec<(&str, &str)> = ALL_PERMISSIONS
+                ui.label(egui::RichText::new(tr!("Rettigheder", "Permissions")).color(MUTED).size(12.0).strong());
+                hint(ui, tr!("Sæt flueben ved det, brugere med rollen må. Fjern fluebenet for at forbyde det. 'Administrer' betyder, at de må oprette, ændre eller slette ting.", "Tick what users with the role may do. Untick to forbid it. 'Manage' means they may create, edit or delete things."));
+                let all_perms: Vec<(&str, &str, &str)> = ALL_PERMISSIONS
                     .iter()
                     .chain(EXTRA_PERMISSIONS.iter())
                     .copied()
@@ -2694,17 +2694,18 @@ impl AdminPanel {
                     .id_salt("role_perms_scroll")
                     .max_height(200.0)
                     .show(ui, |ui| {
-                        for (perm, label) in &all_perms {
-                            let mut checked = is_owner || self.role_permissions.contains(*perm);
+                        for (perm, label_da, label_en) in all_perms.iter().copied() {
+                            let label = crate::lang::tr(label_da, label_en);
+                            let mut checked = is_owner || self.role_permissions.contains(perm);
                             let resp = ui.add_enabled(
                                 !is_owner,
-                                egui::Checkbox::new(&mut checked, *label),
+                                egui::Checkbox::new(&mut checked, label),
                             );
                             if resp.changed() {
                                 if checked {
                                     self.role_permissions.insert(perm.to_string());
                                 } else {
-                                    self.role_permissions.remove(*perm);
+                                    self.role_permissions.remove(perm);
                                 }
                             }
                             hint(ui, permission_hint(perm));
@@ -2713,12 +2714,12 @@ impl AdminPanel {
                 ui.add_space(6.0);
                 ui.checkbox(
                     &mut self.role_quota_override,
-                    "Tilsidesæt brugerens lagerkvote",
+                    tr!("Tilsidesæt brugerens lagerkvote", "Override user storage quota"),
                 );
-                hint(ui, "Slå til for at give brugere med rollen en anden grænse for, hvor meget de må uploade, end standarden.");
-                hint(ui, "Største samlede mængde filer, hver bruger med rollen må uploade. 0 betyder ingen grænse. 1 GB er ca. 1.000 billeder.");
+                hint(ui, tr!("Slå til for at give brugere med rollen en anden grænse for, hvor meget de må uploade, end standarden.", "Turn on to give users with the role a different upload limit than the default."));
+                hint(ui, tr!("Største samlede mængde filer, hver bruger med rollen må uploade. 0 betyder ingen grænse. 1 GB er ca. 1.000 billeder.", "Maximum total amount of files each user with the role may upload. 0 means no limit. 1 GB is about 1,000 images."));
                 ui.horizontal(|ui| {
-                    ui.label("Lagerkvote pr. bruger (GB, 0 = ubegrænset)");
+                    ui.label(tr!("Lagerkvote pr. bruger (GB, 0 = ubegrænset)", "Storage quota per user (GB, 0 = unlimited)"));
                     ui.add_enabled(
                         self.role_quota_override,
                         egui::DragValue::new(&mut self.role_quota_gb)
@@ -2730,19 +2731,19 @@ impl AdminPanel {
                 ui.horizontal(|ui| {
                     if ui
                         .add(
-                            egui::Button::new(egui::RichText::new("Gem rolle").color(WHITE).strong())
+                            egui::Button::new(egui::RichText::new(tr!("Gem rolle", "Save role")).color(WHITE).strong())
                                 .fill(BLURPLE),
                         )
                         .clicked()
                     {
                         if self.role_name.trim().is_empty() {
                             self.message = None;
-                            self.error = Some("Rolleans navn må ikke være tomt.".to_string());
+                            self.error = Some(tr!("Rolleans navn må ikke være tomt.", "The role name cannot be empty.").to_string());
                         } else {
                             let permissions: Vec<String> = all_perms
                                 .iter()
-                                .filter(|(p, _)| is_owner || self.role_permissions.contains(*p))
-                                .map(|(p, _)| p.to_string())
+                                .filter(|(p, _, _)| is_owner || self.role_permissions.contains(*p))
+                                .map(|(p, _, _)| p.to_string())
                                 .collect();
                             let quota_bytes = (self.role_quota_gb * 1024.0 * 1024.0 * 1024.0) as i64;
                             self.mutate(
@@ -2757,16 +2758,16 @@ impl AdminPanel {
                                     "storageQuotaOverrideEnabled": self.role_quota_override,
                                     "storageSpaceQuota": quota_bytes,
                                 })),
-                                "Rollen er opdateret.",
+                                tr!("Rollen er opdateret.", "The role was updated."),
                             );
                         }
                     }
                     if ui
                         .add_enabled(
                             !is_default && !is_owner,
-                            egui::Button::new("Sæt som standard"),
+                            egui::Button::new(tr!("Sæt som standard", "Set as default")),
                         )
-                        .on_hover_text("Nye brugere får denne rolle automatisk.")
+                        .on_hover_text(tr!("Nye brugere får denne rolle automatisk.", "New users get this role automatically."))
                         .clicked()
                     {
                         self.mutate(
@@ -2774,15 +2775,15 @@ impl AdminPanel {
                             "admin.roles.edit",
                             "roles.setDefault",
                             Some(json!({ "roleId": selected })),
-                            "Standardrollen er opdateret.",
+                            tr!("Standardrollen er opdateret.", "The default role was updated."),
                         );
                     }
                     if ui
                         .add_enabled(
                             !is_default && !is_persistent,
-                            egui::Button::new("Slet"),
+                            egui::Button::new(tr!("Slet", "Delete")),
                         )
-                        .on_hover_text("Sletter rollen. Brugere, der havde den, får standardrollen i stedet.")
+                        .on_hover_text(tr!("Sletter rollen. Brugere, der havde den, får standardrollen i stedet.", "Deletes the role. Users who had it get the default role instead."))
                         .clicked()
                     {
                         self.confirm_delete_role = true;
@@ -2790,19 +2791,19 @@ impl AdminPanel {
                 });
                 if self.confirm_delete_role {
                     ui.horizontal(|ui| {
-                        ui.colored_label(WARN, "Slet rollen? Brugere falder tilbage til standardrollen.");
-                        if ui.button("Ja, slet").clicked() {
+                        ui.colored_label(WARN, tr!("Slet rollen? Brugere falder tilbage til standardrollen.", "Delete the role? Users fall back to the default role."));
+                        if ui.button(tr!("Ja, slet", "Yes, delete")).clicked() {
                             self.confirm_delete_role = false;
                             self.mutate(
                                 cmd_tx,
                                 "admin.roles.edit",
                                 "roles.delete",
                                 Some(json!({ "roleId": selected })),
-                                "Rollen er slettet.",
+                                tr!("Rollen er slettet.", "The role was deleted."),
                             );
                             self.selected_role = None;
                         }
-                        if ui.button("Annuller").clicked() {
+                        if ui.button(tr!("Annuller", "Cancel")).clicked() {
                             self.confirm_delete_role = false;
                         }
                     });
@@ -2819,8 +2820,8 @@ impl AdminPanel {
         base_url: &str,
         images: &mut ImageCache,
     ) {
-        ui.heading(egui::RichText::new("Emojis").color(TEXT));
-        hint(ui, "Serverens tilpassede emojis. Vælg en til venstre for at redigere eller slette, eller upload en ny. De bruges i beskeder som :navn:.");
+        ui.heading(egui::RichText::new(tr!("Emojis", "Emojis")).color(TEXT));
+        hint(ui, tr!("Serverens tilpassede emojis. Vælg en til venstre for at redigere eller slette, eller upload en ny. De bruges i beskeder som :navn:.", "The server's custom emojis. Choose one on the left to edit or delete, or upload a new one. They are used in messages as :name:."));
         if self.ui_loading(ui, "admin.emojis") {
             return;
         }
@@ -2831,7 +2832,7 @@ impl AdminPanel {
             .cloned()
             .unwrap_or_default();
         if emojis.is_empty() {
-            ui.weak("Ingen tilpassede emojis endnu.");
+            ui.weak(tr!("Ingen tilpassede emojis endnu.", "No custom emojis yet."));
         }
         let query = self.emoji_search.trim().to_lowercase();
         let filtered: Vec<Value> = emojis
@@ -2859,10 +2860,10 @@ impl AdminPanel {
                 ui.set_width(230.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.emoji_search)
-                        .hint_text("Søg emoji...")
+                        .hint_text(tr!("Søg emoji...", "Search emoji..."))
                         .desired_width(220.0),
                 );
-                hint(ui, "Skriv et navn for at finde en emoji.");
+                hint(ui, tr!("Skriv et navn for at finde en emoji.", "Type a name to find an emoji."));
                 egui::ScrollArea::vertical()
                     .id_salt("admin_emoji_list")
                     .max_height(360.0)
@@ -2901,7 +2902,7 @@ impl AdminPanel {
             ui.vertical(|ui| {
                 ui.set_min_width(360.0);
                 let Some(selected) = self.selected_emoji else {
-                    ui.weak("Vælg en emoji.");
+                    ui.weak(tr!("Vælg en emoji.", "Choose an emoji."));
                     return;
                 };
                 let Some(e) = emojis
@@ -2909,7 +2910,7 @@ impl AdminPanel {
                     .find(|e| e.get("id").and_then(Value::as_i64) == Some(selected))
                     .cloned()
                 else {
-                    ui.weak("Vælg en emoji.");
+                    ui.weak(tr!("Vælg en emoji.", "Choose an emoji."));
                     return;
                 };
                 let id = selected;
@@ -2920,7 +2921,7 @@ impl AdminPanel {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                ui.label(egui::RichText::new("Rediger emoji").color(TEXT).strong());
+                ui.label(egui::RichText::new(tr!("Rediger emoji", "Edit emoji")).color(TEXT).strong());
                 let tex = images::emoji_file_url(base_url, &e)
                     .and_then(|url| images.texture(ui.ctx(), cmd_tx, &url));
                 if let Some(tex) = tex {
@@ -2935,11 +2936,11 @@ impl AdminPanel {
                     ui.label(egui::RichText::new(format!(":{name}:")).size(28.0));
                 }
                 if !creator.is_empty() {
-                    ui.weak(format!("af {creator}"));
+                    ui.weak(tr_fmt!("af {creator}", "by {creator}"));
                 }
-                hint(ui, "Navnet bruges i beskeder som :navn:. Brug kun bogstaver, tal og bindestreg.");
+                hint(ui, tr!("Navnet bruges i beskeder som :navn:. Brug kun bogstaver, tal og bindestreg.", "The name is used in messages as :name:. Use only letters, numbers and hyphen."));
                 ui.horizontal(|ui| {
-                    ui.label("Navn");
+                    ui.label(tr!("Navn", "Name"));
                     let buf = self
                         .emoji_names
                         .entry(id)
@@ -2953,7 +2954,7 @@ impl AdminPanel {
                     if ui
                         .add_enabled(
                             !new_name.is_empty() && new_name != name,
-                            egui::Button::new("Gem"),
+                            egui::Button::new(tr!("Gem", "Save")),
                         )
                         .clicked()
                     {
@@ -2962,27 +2963,27 @@ impl AdminPanel {
                             "admin.emojis.edit",
                             "emojis.update",
                             Some(json!({ "emojiId": id, "name": new_name })),
-                            "Emojien er opdateret.",
+                            tr!("Emojien er opdateret.", "The emoji was updated."),
                         );
                     }
-                    if ui.button("Slet").clicked() {
+                    if ui.button(tr!("Slet", "Delete")).clicked() {
                         self.confirm_delete_emoji = Some(id);
                     }
                 });
                 if self.confirm_delete_emoji == Some(id) {
                     ui.horizontal(|ui| {
-                        ui.colored_label(WARN, "Slet emojien?");
-                        if ui.button("Ja, slet").clicked() {
+                        ui.colored_label(WARN, tr!("Slet emojien?", "Delete the emoji?"));
+                        if ui.button(tr!("Ja, slet", "Yes, delete")).clicked() {
                             self.confirm_delete_emoji = None;
                             self.mutate(
                                 cmd_tx,
                                 "admin.emojis.edit",
                                 "emojis.delete",
                                 Some(json!({ "emojiId": id })),
-                                "Emojien er slettet.",
+                                tr!("Emojien er slettet.", "The emoji was deleted."),
                             );
                         }
-                        if ui.button("Annuller").clicked() {
+                        if ui.button(tr!("Annuller", "Cancel")).clicked() {
                             self.confirm_delete_emoji = None;
                         }
                     });
@@ -2991,18 +2992,18 @@ impl AdminPanel {
         });
         ui.add_space(10.0);
         ui.separator();
-        ui.label(egui::RichText::new("Tilføj emoji").color(TEXT).strong());
-        hint(ui, "Skriv et navn og stien til en billedfil på computeren. Emojien kan bagefter bruges i beskeder af alle på serveren.");
+        ui.label(egui::RichText::new(tr!("Tilføj emoji", "Add emoji")).color(TEXT).strong());
+        hint(ui, tr!("Skriv et navn og stien til en billedfil på computeren. Emojien kan bagefter bruges i beskeder af alle på serveren.", "Type a name and the path to an image file on your computer. Everyone on the server can then use the emoji in messages."));
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.new_emoji_name)
-                    .hint_text("Navn (1-32 tegn)")
+                    .hint_text(tr!("Navn (1-32 tegn)", "Name (1-32 characters)"))
                     .desired_width(170.0)
                     .char_limit(32),
             );
             ui.add(
                 egui::TextEdit::singleline(&mut self.new_emoji_path)
-                    .hint_text("Sti til billedfil")
+                    .hint_text(tr!("Sti til billedfil", "Path to image file"))
                     .desired_width(280.0),
             );
             let name = self.new_emoji_name.trim().to_string();
@@ -3010,12 +3011,12 @@ impl AdminPanel {
             if ui
                 .add_enabled(
                     !name.is_empty() && !path.is_empty(),
-                    egui::Button::new("Tilføj emoji"),
+                    egui::Button::new(tr!("Tilføj emoji", "Add emoji")),
                 )
                 .clicked()
             {
                 self.error = None;
-                self.message = Some("Uploader emoji...".to_string());
+                self.message = Some(tr!("Uploader emoji...", "Uploading emoji...").to_string());
                 let _ = cmd_tx.send(UiCommand::AddEmoji {
                     name,
                     file_path: path,
@@ -3026,13 +3027,14 @@ impl AdminPanel {
 
     // ------------------------------------------------------------------- Storage
     fn ui_storage(&mut self, ui: &mut egui::Ui, cmd_tx: &UnboundedSender<UiCommand>) {
-        ui.heading(egui::RichText::new("Lager").color(TEXT));
-        hint(ui, "Her bestemmer du, hvor meget plads filer må bruge, og hvor store filer folk må uploade.");
+        ui.heading(egui::RichText::new(tr!("Lager", "Storage")).color(TEXT));
+        hint(ui, tr!("Her bestemmer du, hvor meget plads filer må bruge, og hvor store filer folk må uploade.", "Here you decide how much space files may use and how large files people may upload."));
         if self.ui_loading(ui, "admin.storage") {
             return;
         }
-        hint(ui, "Størrelser skrives i bytes, som er den mindste enhed for filstørrelse. 1 MB er ca. 1.000.000 bytes, og 1 GB er ca. 1.000.000.000 bytes. En kvote er en grænse for, hvor meget der må ligge på serveren.");
-        for (field, label, kind) in STORAGE_FIELDS {
+        hint(ui, tr!("Størrelser skrives i bytes, som er den mindste enhed for filstørrelse. 1 MB er ca. 1.000.000 bytes, og 1 GB er ca. 1.000.000.000 bytes. En kvote er en grænse for, hvor meget der må ligge på serveren.", "Sizes are written in bytes, the smallest unit for file size. 1 MB is about 1,000,000 bytes and 1 GB is about 1,000,000,000 bytes. A quota is a limit on how much may be stored on the server."));
+        for (field, label_da, label_en, kind) in STORAGE_FIELDS {
+            let label = crate::lang::tr(label_da, label_en);
             match kind {
                 0 => {
                     let mut checked = self
@@ -3053,9 +3055,9 @@ impl AdminPanel {
                         .unwrap_or("prevent")
                         .to_string();
                     let selected = if current == "delete" {
-                        "Slet ældste filer"
+                        tr!("Slet ældste filer", "Delete oldest files")
                     } else {
-                        "Forhindr nye uploads"
+                        tr!("Forhindr nye uploads", "Block new uploads")
                     };
                     ui.horizontal(|ui| {
                         ui.label(label);
@@ -3063,14 +3065,14 @@ impl AdminPanel {
                             .selected_text(selected)
                             .show_ui(ui, |ui| {
                                 if ui
-                                    .selectable_label(current == "prevent", "Forhindr nye uploads")
+                                    .selectable_label(current == "prevent", tr!("Forhindr nye uploads", "Block new uploads"))
                                     .clicked()
                                 {
                                     self.storage_form
                                         .insert(field.to_string(), json!("prevent"));
                                 }
                                 if ui
-                                    .selectable_label(current == "delete", "Slet ældste filer")
+                                    .selectable_label(current == "delete", tr!("Slet ældste filer", "Delete oldest files"))
                                     .clicked()
                                 {
                                     self.storage_form
@@ -3093,14 +3095,14 @@ impl AdminPanel {
         ui.add_space(8.0);
         if let Some(disk) = self.data.get("admin.storage").and_then(|d| d.get("diskMetrics")) {
             ui.separator();
-            ui.label(egui::RichText::new("Diskforbrug").color(TEXT).strong());
-            hint(ui, "Viser hvor meget plads hele computerens harddisk har, og hvor meget Sharkord bruger.");
+            ui.label(egui::RichText::new(tr!("Diskforbrug", "Disk usage")).color(TEXT).strong());
+            hint(ui, tr!("Viser hvor meget plads hele computerens harddisk har, og hvor meget Sharkord bruger.", "Shows how much space the computer's disk has and how much Sharkord uses."));
             let total = disk.get("totalSpace").and_then(Value::as_f64).unwrap_or(0.0);
             let used = disk.get("usedSpace").and_then(Value::as_f64).unwrap_or(0.0);
             let free = disk.get("freeSpace").and_then(Value::as_f64).unwrap_or(0.0);
             let sharkord = disk.get("sharkordUsedSpace").and_then(Value::as_f64).unwrap_or(0.0);
-            ui.label(format!(
-                "Total: {}   ·   Ledig: {}   ·   System brugt: {}   ·   Sharkord: {}",
+            ui.label(tr_fmt!(
+                "Total: {}   ·   Ledig: {}   ·   System brugt: {}   ·   Sharkord: {}", "Total: {}   ·   Free: {}   ·   System used: {}   ·   Sharkord: {}",
                 fmt_bytes(total),
                 fmt_bytes(free),
                 fmt_bytes(used),
@@ -3109,27 +3111,27 @@ impl AdminPanel {
         }
         if let Some(plugins) = self.data.get("admin.storage").and_then(|d| d.get("pluginStorage")).and_then(Value::as_array) {
             if !plugins.is_empty() {
-                ui.label(egui::RichText::new("Plads brugt af plugins").color(TEXT).strong());
-                hint(ui, "Hvor mange filer og hvor meget plads hver tilføjelse (plugin) bruger.");
+                ui.label(egui::RichText::new(tr!("Plads brugt af udvidelser", "Space used by extensions")).color(TEXT).strong());
+                hint(ui, tr!("Hvor mange filer og hvor meget plads hver udvidelse bruger.", "How many files and how much space each extension uses."));
                 for p in plugins {
                     let id = p.get("pluginId").and_then(Value::as_str).unwrap_or("?");
                     let used = p.get("usedSpace").and_then(Value::as_f64).unwrap_or(0.0);
                     let files = p.get("fileCount").and_then(Value::as_i64).unwrap_or(0);
-                    ui.label(format!("{id}: {} filer, {}", files, fmt_bytes(used)));
+                    ui.label(tr_fmt!("{id}: {} filer, {}", "{id}: {} files, {}", files, fmt_bytes(used)));
                 }
             }
         }
         ui.add_space(10.0);
         if ui
             .add(
-                egui::Button::new(egui::RichText::new("Gem lagerindstillinger").color(WHITE).strong())
+                egui::Button::new(egui::RichText::new(tr!("Gem lagerindstillinger", "Save storage settings")).color(WHITE).strong())
                     .fill(BLURPLE),
             )
             .clicked()
         {
             let mut out = Map::new();
             let mut error = None;
-            for (field, _, kind) in STORAGE_FIELDS {
+            for (field, _, _, kind) in STORAGE_FIELDS {
                 match kind {
                     0 => {
                         let b = self
@@ -3158,8 +3160,8 @@ impl AdminPanel {
                                 out.insert(field.to_string(), json!(n));
                             }
                             _ => {
-                                error = Some(format!(
-                                    "Ugyldigt tal for '{}': {}",
+                                error = Some(tr_fmt!(
+                                    "Ugyldigt tal for '{}': {}", "Invalid number for '{}': {}",
                                     field, raw
                                 ));
                                 break;
@@ -3177,7 +3179,7 @@ impl AdminPanel {
                     "admin.storage.edit",
                     "others.updateSettings",
                     Some(Value::Object(out)),
-                    "Lagerindstillingerne er gemt.",
+                    tr!("Lagerindstillingerne er gemt.", "The storage settings are saved."),
                 );
             }
         }
@@ -3185,31 +3187,32 @@ impl AdminPanel {
 
     // ---------------------------------------------------------------- Rate limits
     fn ui_rate_limits(&mut self, ui: &mut egui::Ui, cmd_tx: &UnboundedSender<UiCommand>) {
-        ui.heading(egui::RichText::new("Rate limits (grænser for handlinger)").color(TEXT));
-        hint(ui, "Her bestemmer du, hvor ofte en bruger må lave noget, fx sende beskeder eller logge ind. Det beskytter serveren mod spam og ondskab.");
+        ui.heading(egui::RichText::new(tr!("Hastighedsgrænser for handlinger", "Rate limits for actions")).color(TEXT));
+        hint(ui, tr!("Her bestemmer du, hvor ofte en bruger må lave noget, fx sende beskeder eller logge ind. Det beskytter serveren mod spam og ondskab.", "Here you decide how often a user may do something, such as send messages or log in. It protects the server from spam and abuse."));
         if self.ui_loading(ui, "admin.ratelimits") {
             return;
         }
         if !self.rl_enabled_in_config {
-            ui.colored_label(WARN, "Grænserne er slået fra i serverens opsætning uden for appen. Du kan stadig ændre tallene her.");
+            ui.colored_label(WARN, tr!("Grænserne er slået fra i serverens opsætning uden for appen. Du kan stadig ændre tallene her.", "The limits are turned off in the server's configuration outside the app. You can still change the numbers here."));
         }
         let rl = self.rl_form.clone().unwrap_or_else(|| json!({}));
         let mut enabled = rl.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-        if ui.checkbox(&mut enabled, "Aktivér grænser").changed() {
+        if ui.checkbox(&mut enabled, tr!("Aktivér grænser", "Enable limits")).changed() {
             if let Some(obj) = self.rl_form.as_mut().and_then(Value::as_object_mut) {
                 obj.insert("enabled".to_string(), json!(enabled));
             }
         }
-        hint(ui, "Slå til for at bruge grænserne. Ellers kan alle lave så mange handlinger, de vil.");
+        hint(ui, tr!("Slå til for at bruge grænserne. Ellers kan alle lave så mange handlinger, de vil.", "Turn on to use the limits. Otherwise anyone can perform as many actions as they want."));
         ui.add_space(4.0);
-        ui.label(egui::RichText::new("Fælles grænse").color(TEXT).strong());
-        hint(ui, "Hvor mange handlinger en bruger må lave i alt inden for et tidsrum. Første felt er antallet. Andet felt er tiden i millisekunder: 1000 millisekunder er 1 sekund.");
-        self.rl_num_row(ui, &rl, "global.maxRequests", &["global", "maxRequests"], "Maks. antal");
-        self.rl_num_row(ui, &rl, "global.windowMs", &["global", "windowMs"], "Tid (millisekunder)");
+        ui.label(egui::RichText::new(tr!("Fælles grænse", "Shared limit")).color(TEXT).strong());
+        hint(ui, tr!("Hvor mange handlinger en bruger må lave i alt inden for et tidsrum. Første felt er antallet. Andet felt er tiden i millisekunder: 1000 millisekunder er 1 sekund.", "How many actions a user may take in total within a period. The first field is the count. The second field is the time in milliseconds: 1000 milliseconds is 1 second."));
+        self.rl_num_row(ui, &rl, "global.maxRequests", &["global", "maxRequests"], tr!("Maks. antal", "Max count"));
+        self.rl_num_row(ui, &rl, "global.windowMs", &["global", "windowMs"], tr!("Tid (millisekunder)", "Time (milliseconds)"));
         ui.add_space(6.0);
-        ui.label(egui::RichText::new("Grænser for hver ting").color(TEXT).strong());
-        hint(ui, "Hver linje har to felter: hvor mange gange noget må ske, og hvor lang tid grænsen gælder i millisekunder (1000 millisekunder = 1 sekund).");
-        for (key, label) in RATE_LIMITERS {
+        ui.label(egui::RichText::new(tr!("Grænser for hver ting", "Limits for each action")).color(TEXT).strong());
+        hint(ui, tr!("Hver linje har to felter: hvor mange gange noget må ske, og hvor lang tid grænsen gælder i millisekunder (1000 millisekunder = 1 sekund).", "Each row has two fields: how many times something may happen and how long the limit applies in milliseconds (1000 milliseconds = 1 second)."));
+        for (key, label_da, label_en) in RATE_LIMITERS {
+            let label = crate::lang::tr(label_da, label_en);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(label).color(MUTED));
                 let path_max = ["overrides", key, "maxRequests"];
@@ -3225,20 +3228,20 @@ impl AdminPanel {
                     self.rl_nums.insert(k_win.clone(), value_to_display_number(&v));
                 }
                 let buf = self.rl_nums.entry(k_max).or_default();
-                ui.add(egui::TextEdit::singleline(buf).desired_width(64.0).hint_text("maks"));
+                ui.add(egui::TextEdit::singleline(buf).desired_width(64.0).hint_text(tr!("maks", "max")));
                 let buf = self.rl_nums.entry(k_win).or_default();
                 ui.add(egui::TextEdit::singleline(buf).desired_width(82.0).hint_text("ms"));
             });
             hint(ui, rate_limiter_hint(key));
         }
         ui.add_space(6.0);
-        ui.label(egui::RichText::new("Blokér login efter for mange fejl").color(TEXT).strong());
-        hint(ui, "Låser login i et stykke tid, hvis nogen skriver forkert adgangskode for mange gange. Tider skrives i millisekunder: 1000 millisekunder = 1 sekund.");
+        ui.label(egui::RichText::new(tr!("Blokér login efter for mange fejl", "Block login after too many failures")).color(TEXT).strong());
+        hint(ui, tr!("Låser login i et stykke tid, hvis nogen skriver forkert adgangskode for mange gange. Tider skrives i millisekunder: 1000 millisekunder = 1 sekund.", "Locks login for a while if someone enters the wrong password too many times. Times are in milliseconds: 1000 milliseconds = 1 second."));
         for (key, label) in [
-            ("maxFailures", "Maks. forkerte forsøg"),
-            ("windowMs", "Tid (millisekunder)"),
-            ("blockMs", "Blokering i (millisekunder)"),
-            ("maxBlockMs", "Længste blokering (millisekunder)"),
+            ("maxFailures", tr!("Maks. forkerte forsøg", "Max failed attempts")),
+            ("windowMs", tr!("Tid (millisekunder)", "Time (milliseconds)")),
+            ("blockMs", tr!("Blokering i (millisekunder)", "Block for (milliseconds)")),
+            ("maxBlockMs", tr!("Længste blokering (millisekunder)", "Longest block (milliseconds)")),
         ] {
             let path = ["loginLockout", key];
             self.rl_num_row(
@@ -3253,7 +3256,7 @@ impl AdminPanel {
         ui.add_space(10.0);
         if ui
             .add(
-                egui::Button::new(egui::RichText::new("Gem grænser").color(WHITE).strong())
+                egui::Button::new(egui::RichText::new(tr!("Gem grænser", "Save limits")).color(WHITE).strong())
                     .fill(BLURPLE),
             )
             .clicked()
@@ -3269,7 +3272,7 @@ impl AdminPanel {
                 match raw.trim().parse::<i64>() {
                     Ok(n) if n >= 0 => set_path(&mut out, &path, json!(n)),
                     _ => {
-                        error = Some(format!("Ugyldigt tal for {key}: {raw}"));
+                        error = Some(tr_fmt!("Ugyldigt tal for {key}: {raw}", "Invalid number for {key}: {raw}"));
                         break;
                     }
                 }
@@ -3283,7 +3286,7 @@ impl AdminPanel {
                     "admin.ratelimits.edit",
                     "others.updateRateLimits",
                     Some(out),
-                    "Rate limits er gemt.",
+                    tr!("Hastighedsgrænserne er gemt.", "The rate limits are saved."),
                 );
             }
         }
@@ -3294,7 +3297,7 @@ impl AdminPanel {
             ("global.maxRequests".to_string(), vec!["global", "maxRequests"]),
             ("global.windowMs".to_string(), vec!["global", "windowMs"]),
         ];
-        for (key, _) in RATE_LIMITERS {
+        for (key, _, _) in RATE_LIMITERS {
             out.push((
                 format!("overrides.{key}.maxRequests"),
                 vec!["overrides", key, "maxRequests"],
@@ -3339,8 +3342,8 @@ impl AdminPanel {
         cmd_tx: &UnboundedSender<UiCommand>,
         images: &mut ImageCache,
     ) {
-        ui.heading(egui::RichText::new("Brugere").color(TEXT));
-        hint(ui, "Vælg en bruger til venstre for at se oplysninger, roller, sessioner og handlinger som ban eller slet.");
+        ui.heading(egui::RichText::new(tr!("Brugere", "Users")).color(TEXT));
+        hint(ui, tr!("Vælg en bruger til venstre for at se oplysninger, roller, sessioner og handlinger som ban eller slet.", "Choose a user on the left to see details, roles, sessions and actions such as ban or delete."));
         if self.ui_loading(ui, "admin.users") {
             return;
         }
@@ -3404,8 +3407,8 @@ impl AdminPanel {
                             let label = format!(
                                 "{}{}  [{status}]{}",
                                 name,
-                                if id == state.own_user_id { " (dig)" } else { "" },
-                                if banned { " (bannet)" } else { "" }
+                                if id == state.own_user_id { tr!(" (dig)", " (you)") } else { "" },
+                                if banned { tr!(" (bannet)", " (banned)") } else { "" }
                             );
                             let avatar_user = state.users.iter().find(|x| x.id == id);
                             let avatar_tex = avatar_user
@@ -3460,7 +3463,7 @@ impl AdminPanel {
             ui.vertical(|ui| {
                 ui.set_min_width(420.0);
                 let Some(selected) = self.selected_user else {
-                    ui.weak("Vælg en bruger.");
+                    ui.weak(tr!("Vælg en bruger.", "Choose a user."));
                     return;
                 };
                 let Some(user) = users
@@ -3496,11 +3499,11 @@ impl AdminPanel {
                     ui.label(egui::RichText::new(bio).color(MUTED));
                 }
                 if let Some(reason) = user.get("banReason").and_then(Value::as_str).filter(|r| !r.is_empty()) {
-                    ui.colored_label(RED, format!("Ban-årsag: {reason}"));
+                    ui.colored_label(RED, tr_fmt!("Ban-årsag: {reason}", "Ban reason: {reason}"));
                 }
                 ui.label(
-                    egui::RichText::new(format!(
-                        "Oprettet: {}   ·   Sidste login: {}   ·   Sessioner: {}",
+                    egui::RichText::new(tr_fmt!(
+                        "Oprettet: {}   ·   Sidste login: {}   ·   Sessioner: {}", "Created: {}   ·   Last login: {}   ·   Sessions: {}",
                         fmt_ms(user.get("createdAt").and_then(Value::as_i64)),
                         fmt_ms(user.get("lastLoginAt").and_then(Value::as_i64)),
                         user.get("sessionCount").and_then(Value::as_i64).unwrap_or(0)
@@ -3509,8 +3512,8 @@ impl AdminPanel {
                     .size(11.5),
                 );
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new("Roller").color(TEXT).strong());
-                hint(ui, "Slå til for at give brugeren rollen, og slå fra for at fjerne den. Rollen bestemmer, hvad brugeren må.");
+                ui.label(egui::RichText::new(tr!("Roller", "Roles")).color(TEXT).strong());
+                hint(ui, tr!("Slå til for at give brugeren rollen, og slå fra for at fjerne den. Rollen bestemmer, hvad brugeren må.", "Turn on to give the user the role and off to remove it. The role controls what the user may do."));
                 let user_roles: Vec<i64> = user
                     .get("roleIds")
                     .and_then(Value::as_array)
@@ -3523,9 +3526,9 @@ impl AdminPanel {
                     let resp = ui.add(egui::Checkbox::new(&mut has, format!("{rname} (#{rid})")));
                     if resp.changed() {
                         let (path, ok) = if has {
-                            ("users.addRole", "Rollen er tilføjet.")
+                            ("users.addRole", tr!("Rollen er tilføjet.", "The role was added."))
                         } else {
-                            ("users.removeRole", "Rollen er fjernet.")
+                            ("users.removeRole", tr!("Rollen er fjernet.", "The role was removed."))
                         };
                         self.mutate(
                             cmd_tx,
@@ -3538,21 +3541,21 @@ impl AdminPanel {
                 }
                 ui.add_space(8.0);
                 ui.separator();
-                ui.label(egui::RichText::new("Moderation").color(TEXT).strong());
-                hint(ui, "Her kan du sparke, banne eller slette brugeren, og se hvilke enheder brugeren er logget ind fra.");
+                ui.label(egui::RichText::new(tr!("Moderation", "Moderation")).color(TEXT).strong());
+                hint(ui, tr!("Her kan du sparke, banne eller slette brugeren, og se hvilke enheder brugeren er logget ind fra.", "Here you can kick, ban or delete the user and see which devices the user is logged in from."));
                 ui.horizontal(|ui| {
-                    ui.label("Årsag");
+                    ui.label(tr!("Årsag", "Reason"));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.user_reason)
                             .desired_width(280.0)
-                            .hint_text("Valgfri årsag"),
+                            .hint_text(tr!("Valgfri årsag", "Optional reason")),
                     );
                 });
-                hint(ui, "Årsagen er valgfri. Den vises i loggen og kan hjælpe andre administratorer.");
+                hint(ui, tr!("Årsagen er valgfri. Den vises i loggen og kan hjælpe andre administratorer.", "The reason is optional. It is shown in the log and can help other administrators."));
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled(!is_self, egui::Button::new("Kick"))
-                        .on_hover_text("Smider brugeren ud af serveren, men de kan komme ind igen.")
+                        .add_enabled(!is_self, egui::Button::new(tr!("Spark ud", "Kick")))
+                        .on_hover_text(tr!("Smider brugeren ud af serveren, men de kan komme ind igen.", "Kicks the user from the server, but they can join again."))
                         .clicked()
                     {
                         let reason = self.user_reason.trim();
@@ -3560,12 +3563,12 @@ impl AdminPanel {
                         if !reason.is_empty() {
                             input["reason"] = json!(reason);
                         }
-                        self.mutate(cmd_tx, "admin.users.edit", "users.kick", Some(input), "Brugeren er kicket.");
+                        self.mutate(cmd_tx, "admin.users.edit", "users.kick", Some(input), tr!("Brugeren er sparket ud.", "The user was kicked."));
                     }
                     if banned {
                         if ui
-                            .add_enabled(!is_self, egui::Button::new("Ophæv ban"))
-                            .on_hover_text("Lukker brugeren ind igen.")
+                            .add_enabled(!is_self, egui::Button::new(tr!("Ophæv ban", "Unban")))
+                            .on_hover_text(tr!("Lukker brugeren ind igen.", "Lets the user in again."))
                             .clicked()
                         {
                             self.mutate(
@@ -3573,12 +3576,12 @@ impl AdminPanel {
                                 "admin.users.edit",
                                 "users.unban",
                                 Some(json!({ "userId": selected })),
-                                "Banningen er ophævet.",
+                                tr!("Banningen er ophævet.", "The ban was lifted."),
                             );
                         }
                     } else if ui
-                        .add_enabled(!is_self, egui::Button::new("Ban"))
-                        .on_hover_text("Lukker brugeren ude, så de ikke kan komme ind igen.")
+                        .add_enabled(!is_self, egui::Button::new(tr!("Ban", "Ban")))
+                        .on_hover_text(tr!("Lukker brugeren ude, så de ikke kan komme ind igen.", "Blocks the user so they cannot join again."))
                         .clicked()
                     {
                         let reason = self.user_reason.trim();
@@ -3586,11 +3589,11 @@ impl AdminPanel {
                         if !reason.is_empty() {
                             input["reason"] = json!(reason);
                         }
-                        self.mutate(cmd_tx, "admin.users.edit", "users.ban", Some(input), "Brugeren er bannet.");
+                        self.mutate(cmd_tx, "admin.users.edit", "users.ban", Some(input), tr!("Brugeren er bannet.", "The user was banned."));
                     }
                     if ui
-                        .add_enabled(!is_self, egui::Button::new("Hent sessioner"))
-                        .on_hover_text("Viser hvilke enheder brugeren er logget ind fra.")
+                        .add_enabled(!is_self, egui::Button::new(tr!("Hent sessioner", "Load sessions")))
+                        .on_hover_text(tr!("Viser hvilke enheder brugeren er logget ind fra.", "Shows which devices the user is logged in from."))
                         .clicked()
                     {
                         self.user_sessions = None;
@@ -3608,11 +3611,11 @@ impl AdminPanel {
                     if self.sessions_loading {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("Henter sessioner...");
+                            ui.label(tr!("Henter sessioner...", "Loading sessions..."));
                         });
                     } else if let Some(sessions) = self.user_sessions.clone() {
                         if sessions.is_empty() {
-                            ui.weak("Ingen aktive sessioner.");
+                            ui.weak(tr!("Ingen aktive sessioner.", "No active sessions."));
                         }
                         for s in &sessions {
                             let sid = s.get("id").and_then(Value::as_str).unwrap_or("").to_string();
@@ -3620,15 +3623,15 @@ impl AdminPanel {
                                 .get("device")
                                 .or_else(|| s.get("browser"))
                                 .and_then(Value::as_str)
-                                .unwrap_or("Ukendt enhed");
+                                .unwrap_or(tr!("Ukendt enhed", "Unknown device"));
                             let ip = s.get("ip").and_then(Value::as_str).unwrap_or("");
                             let current = s.get("current").and_then(Value::as_bool).unwrap_or(false);
                             ui.horizontal(|ui| {
                                 ui.label(format!(
                                     "{device} {ip}{}",
-                                    if current { " (denne)" } else { "" }
+                                    if current { tr!(" (denne)", " (this device)") } else { "" }
                                 ));
-                                if ui.button("Afbryd").on_hover_text("Logger brugeren ud på den enhed.").clicked() {
+                                if ui.button(tr!("Afbryd", "Disconnect")).on_hover_text(tr!("Logger brugeren ud på den enhed.", "Logs the user out on that device.")).clicked() {
                                     let mut input = json!({ "userId": selected, "sessionId": sid });
                                     let reason = self.user_reason.trim();
                                     if !reason.is_empty() {
@@ -3639,7 +3642,7 @@ impl AdminPanel {
                                         "admin.usersessions.edit",
                                         "users.disconnectSession",
                                         Some(input),
-                                        "Sessionen er afbrudt.",
+                                        tr!("Sessionen er afbrudt.", "The session was disconnected."),
                                     );
                                 }
                             });
@@ -3653,18 +3656,18 @@ impl AdminPanel {
                         .add_enabled(
                             !is_self,
                             egui::Button::new(
-                                egui::RichText::new("Slet bruger").color(WHITE),
+                                egui::RichText::new(tr!("Slet bruger", "Delete user")).color(WHITE),
                             )
                             .fill(RED),
                         )
-                        .on_hover_text("Sletter brugerens konto permanent.")
+                        .on_hover_text(tr!("Sletter brugerens konto permanent.", "Deletes the user's account permanently."))
                         .clicked()
                     {
                         self.confirm_delete_user = true;
                     }
                     if ui
-                        .checkbox(&mut self.user_wipe, "Slet også alle brugerens beskeder og filer (wipe)")
-                        .on_hover_text("Sletter alt brugeren har skrevet og uploadet. Ellers vises beskeder som 'Slettet bruger'.")
+                        .checkbox(&mut self.user_wipe, tr!("Slet også alle brugerens beskeder og filer (wipe)", "Also delete all the user's messages and files (wipe)"))
+                        .on_hover_text(tr!("Sletter alt brugeren har skrevet og uploadet. Ellers vises beskeder som 'Slettet bruger'.", "Deletes everything the user wrote and uploaded. Otherwise messages appear as 'Deleted user'."))
                         .changed()
                     {
                         if self.confirm_delete_user {
@@ -3677,23 +3680,23 @@ impl AdminPanel {
                         ui.colored_label(
                             WARN,
                             if self.user_wipe {
-                                "Slet brugeren og alt indhold permanent?"
+                                tr!("Slet brugeren og alt indhold permanent?", "Delete the user and all content permanently?")
                             } else {
-                                "Slet brugeren? Beskeder flyttes til 'Slettet bruger'."
+                                tr!("Slet brugeren? Beskeder flyttes til 'Slettet bruger'.", "Delete the user? Messages move to 'Deleted user'.")
                             },
                         );
-                        if ui.button("Ja, slet").clicked() {
+                        if ui.button(tr!("Ja, slet", "Yes, delete")).clicked() {
                             self.confirm_delete_user = false;
                             self.mutate(
                                 cmd_tx,
                                 "admin.users.edit",
                                 "users.delete",
                                 Some(json!({ "userId": selected, "wipe": self.user_wipe })),
-                                "Brugeren er slettet.",
+                                tr!("Brugeren er slettet.", "The user was deleted."),
                             );
                             self.selected_user = None;
                         }
-                        if ui.button("Annuller").clicked() {
+                        if ui.button(tr!("Annuller", "Cancel")).clicked() {
                             self.confirm_delete_user = false;
                         }
                     });
@@ -3710,8 +3713,8 @@ impl AdminPanel {
         base_url: &str,
         cmd_tx: &UnboundedSender<UiCommand>,
     ) {
-        ui.heading(egui::RichText::new("Invites (invitationer)").color(TEXT));
-        hint(ui, "En invitation er et link, som nye personer kan bruge for at komme ind på serveren. Du kan bestemme, hvor mange der må bruge det, og hvornår det udløber.");
+        ui.heading(egui::RichText::new(tr!("Invitationer", "Invites")).color(TEXT));
+        hint(ui, tr!("En invitation er et link, som nye personer kan bruge for at komme ind på serveren. Du kan bestemme, hvor mange der må bruge det, og hvornår det udløber.", "An invite is a link new people can use to join the server. You can decide how many people may use it and when it expires."));
         if self.ui_loading(ui, "admin.invites") {
             return;
         }
@@ -3728,7 +3731,7 @@ impl AdminPanel {
             .cloned()
             .unwrap_or_else(|| state.roles.clone());
         if invites.is_empty() {
-            ui.weak("Ingen invites endnu.");
+            ui.weak(tr!("Ingen invitationer endnu.", "No invites yet."));
         }
         let now = chrono::Utc::now().timestamp_millis();
         for inv in &invites {
@@ -3741,7 +3744,7 @@ impl AdminPanel {
                 .get("role")
                 .and_then(|r| r.get("name"))
                 .and_then(Value::as_str)
-                .unwrap_or("Standardrolle");
+                .unwrap_or(tr!("Standardrolle", "Default role"));
             let creator = inv
                 .get("creator")
                 .and_then(|c| c.get("name"))
@@ -3750,45 +3753,45 @@ impl AdminPanel {
             let expired = expires.is_some_and(|e| e < now);
             let maxed = max_uses > 0 && uses >= max_uses;
             let status = if expired {
-                "udløbet"
+                tr!("udløbet", "expired")
             } else if maxed {
-                "brugt op"
+                tr!("brugt op", "used up")
             } else {
                 "aktiv"
             };
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(code).monospace().color(TEXT));
-                if ui.small_button("Kopiér link").on_hover_text("Kopierer invitationslinket, så du kan sende det til en anden.").clicked() {
+                if ui.small_button(tr!("Kopiér link", "Copy link")).on_hover_text(tr!("Kopierer invitationslinket, så du kan sende det til en anden.", "Copies the invite link so you can send it to someone else.")).clicked() {
                     let link = format!("{}/?invite={code}", base_url.trim_end_matches('/'));
                     ui.ctx().copy_text(link);
                 }
                 ui.label(
-                    egui::RichText::new(format!(
-                        "rolle: {role} · oprettet af {creator} · {uses}/{} · {status}",
+                    egui::RichText::new(tr_fmt!(
+                        "rolle: {role} · oprettet af {creator} · {uses}/{} · {status}", "role: {role} · created by {creator} · {uses}/{} · {status}",
                         if max_uses == 0 { "∞".to_string() } else { max_uses.to_string() }
                     ))
                     .color(if expired || maxed { RED } else { MUTED })
                     .size(12.0),
                 );
-                if ui.small_button("Slet").on_hover_text("Sletter invitationen, så linket ikke længere virker.").clicked() {
+                if ui.small_button(tr!("Slet", "Delete")).on_hover_text(tr!("Sletter invitationen, så linket ikke længere virker.", "Deletes the invite so the link no longer works.")).clicked() {
                     self.confirm_delete_invite = Some(id);
                 }
             });
             if self.confirm_delete_invite == Some(id) {
                 ui.horizontal(|ui| {
                     ui.add_space(16.0);
-                    ui.colored_label(WARN, "Slet invite?");
-                    if ui.button("Ja, slet").clicked() {
+                    ui.colored_label(WARN, tr!("Slet invitation?", "Delete invite?"));
+                    if ui.button(tr!("Ja, slet", "Yes, delete")).clicked() {
                         self.confirm_delete_invite = None;
                         self.mutate(
                             cmd_tx,
                             "admin.invites.edit",
                             "invites.delete",
                             Some(json!({ "inviteId": id })),
-                            "Inviten er slettet.",
+                            tr!("Invitationen er slettet.", "The invite was deleted."),
                         );
                     }
-                    if ui.button("Annuller").clicked() {
+                    if ui.button(tr!("Annuller", "Cancel")).clicked() {
                         self.confirm_delete_invite = None;
                     }
                 });
@@ -3796,35 +3799,35 @@ impl AdminPanel {
         }
         ui.add_space(10.0);
         ui.separator();
-        ui.label(egui::RichText::new("Opret invite").color(TEXT).strong());
-        hint(ui, "Udfyld felterne for at lave en invitation. Maks. brug er, hvor mange gange linket må bruges (0 = så mange som helst). Udløber om er antal dage, til linket holder op med at virke. Egen kode er et valgfrit navn til linket (4 til 64 tegn). Rollen er den rolle, nye brugere får.");
+        ui.label(egui::RichText::new(tr!("Opret invitation", "Create invite")).color(TEXT).strong());
+        hint(ui, tr!("Udfyld felterne for at lave en invitation. Maks. brug er, hvor mange gange linket må bruges (0 = så mange som helst). Udløber om er antal dage, til linket holder op med at virke. Egen kode er et valgfrit navn til linket (4 til 64 tegn). Rollen er den rolle, nye brugere får.", "Fill in the fields to create an invite. Max uses is how many times the link may be used (0 = as many as you like). Expires in is the number of days until the link stops working. Custom code is an optional name for the link (4 to 64 characters). The role is the role new users get."));
         egui::Grid::new("invite_create_grid")
             .num_columns(2)
             .spacing([10.0, 6.0])
             .show(ui, |ui| {
-                ui.label("Maks. brug (0 = ubegrænset)");
+                ui.label(tr!("Maks. brug (0 = ubegrænset)", "Max uses (0 = unlimited)"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.invite_max_uses)
                         .desired_width(120.0)
                         .hint_text("0"),
                 );
                 ui.end_row();
-                ui.label("Udløber om (dage, tom = aldrig)");
+                ui.label(tr!("Udløber om (dage, tom = aldrig)", "Expires in (days, empty = never)"));
                 // Hint for every field is shown above the grid.
                 ui.add(
                     egui::TextEdit::singleline(&mut self.invite_days)
                         .desired_width(120.0)
-                        .hint_text("aldrig"),
+                        .hint_text(tr!("aldrig", "never")),
                 );
                 ui.end_row();
-                ui.label("Egen kode (valgfri, 4-64 tegn)");
+                ui.label(tr!("Egen kode (valgfri, 4-64 tegn)", "Custom code (optional, 4-64 characters)"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.invite_code)
                         .desired_width(220.0)
                         .char_limit(64),
                 );
                 ui.end_row();
-                ui.label("Rolle");
+                ui.label(tr!("Rolle", "Role"));
                 let current = self
                     .invite_role
                     .and_then(|rid| {
@@ -3834,11 +3837,11 @@ impl AdminPanel {
                             .and_then(|r| r.get("name").and_then(Value::as_str))
                             .map(str::to_string)
                     })
-                    .unwrap_or_else(|| "Standardrolle".to_string());
+                    .unwrap_or_else(|| tr!("Standardrolle", "Default role").to_string());
                 egui::ComboBox::from_id_salt("invite_role")
                     .selected_text(current)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.invite_role, None, "Standardrolle");
+                        ui.selectable_value(&mut self.invite_role, None, tr!("Standardrolle", "Default role"));
                         for role in &roles_source {
                             let rid = role.get("id").and_then(Value::as_i64).unwrap_or(0);
                             let rname = role.get("name").and_then(Value::as_str).unwrap_or("");
@@ -3850,7 +3853,7 @@ impl AdminPanel {
         ui.add_space(6.0);
         if ui
             .add(
-                egui::Button::new(egui::RichText::new("Opret invite").color(WHITE).strong())
+                egui::Button::new(egui::RichText::new(tr!("Opret invitation", "Create invite")).color(WHITE).strong())
                     .fill(BLURPLE),
             )
             .clicked()
@@ -3863,7 +3866,7 @@ impl AdminPanel {
                     Ok(n) if (0..=100).contains(&n) => n,
                     _ => {
                         self.message = None;
-                        self.error = Some("Maks. brug skal være mellem 0 og 100.".to_string());
+                        self.error = Some(tr!("Maks. brug skal være mellem 0 og 100.", "Max uses must be between 0 and 100.").to_string());
                         return;
                     }
                 }
@@ -3879,7 +3882,7 @@ impl AdminPanel {
                         }
                         _ => {
                             self.message = None;
-                            self.error = Some("Udløb skal være et helt antal dage (>= 1).".to_string());
+                            self.error = Some(tr!("Udløb skal være et helt antal dage (>= 1).", "Expiry must be a whole number of days (>= 1).").to_string());
                             return;
                         }
                     }
@@ -3892,7 +3895,7 @@ impl AdminPanel {
             if !code.is_empty() {
                 if code.len() < 4 {
                     self.message = None;
-                    self.error = Some("Egen kode skal være mindst 4 tegn.".to_string());
+                    self.error = Some(tr!("Egen kode skal være mindst 4 tegn.", "Custom code must be at least 4 characters.").to_string());
                     return;
                 }
                 input.insert("code".to_string(), json!(code));
@@ -3908,15 +3911,15 @@ impl AdminPanel {
                 "admin.invites.edit",
                 "invites.add",
                 Some(Value::Object(input)),
-                "Inviten er oprettet.",
+                tr!("Invitationen er oprettet.", "The invite was created."),
             );
         }
     }
 
     // ------------------------------------------------------------------ Updates
     fn ui_updates(&mut self, ui: &mut egui::Ui, cmd_tx: &UnboundedSender<UiCommand>) {
-        ui.heading(egui::RichText::new("Opdateringer").color(TEXT));
-        hint(ui, "Her kan du se om serveren har en ny version, og starte opdateringen hvis serveren selv kan opdatere.");
+        ui.heading(egui::RichText::new(tr!("Opdateringer", "Updates")).color(TEXT));
+        hint(ui, tr!("Her kan du se om serveren har en ny version, og starte opdateringen hvis serveren selv kan opdatere.", "Here you can see if the server has a new version and start the update if the server can update itself."));
         if self.ui_loading(ui, "admin.update") {
             return;
         }
@@ -3925,28 +3928,28 @@ impl AdminPanel {
         let latest = info.get("latestVersion").and_then(Value::as_str).unwrap_or("?");
         let has_update = info.get("hasUpdate").and_then(Value::as_bool).unwrap_or(false);
         let can_update = info.get("canUpdate").and_then(Value::as_bool).unwrap_or(false);
-        hint(ui, "Nuværende version er den udgave, serveren kører nu. Nyeste version er den nyeste udgave, der findes.");
-        ui.label(format!("Nuværende version: {current}"));
-        ui.label(format!("Nyeste version: {latest}"));
+        hint(ui, tr!("Nuværende version er den udgave, serveren kører nu. Nyeste version er den nyeste udgave, der findes.", "Current version is the version the server runs now. Latest version is the newest version available."));
+        ui.label(tr_fmt!("Nuværende version: {current}", "Current version: {current}"));
+        ui.label(tr_fmt!("Nyeste version: {latest}", "Latest version: {latest}"));
         ui.colored_label(
             if has_update { WARN } else { GREEN },
             if has_update {
-                "En ny version er tilgængelig."
+                tr!("En ny version er tilgængelig.", "A new version is available.")
             } else {
-                "Serveren er opdateret."
+                tr!("Serveren er opdateret.", "The server is updated.")
             },
         );
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if ui.button("Tjek igen").on_hover_text("Spørg serveren, om der er en ny version.").clicked() {
+            if ui.button(tr!("Tjek igen", "Check again")).on_hover_text(tr!("Spørg serveren, om der er en ny version.", "Ask the server if there is a new version.")).clicked() {
                 self.data.remove("admin.update");
                 self.query(cmd_tx, "admin.update", "others.getUpdate", None);
             }
             if has_update {
                 if ui
-                    .add_enabled(can_update, egui::Button::new("Opdater server"))
-                    .on_disabled_hover_text("Serveren kan ikke opdatere sig selv i denne opsætning.")
-                    .on_hover_text("Installerer den nye version. Serveren genstarter bagefter.")
+                    .add_enabled(can_update, egui::Button::new(tr!("Opdater server", "Update server")))
+                    .on_disabled_hover_text(tr!("Serveren kan ikke opdatere sig selv i denne opsætning.", "The server cannot update itself in this setup."))
+                    .on_hover_text(tr!("Installerer den nye version. Serveren genstarter bagefter.", "Installs the new version. The server restarts afterwards."))
                     .clicked()
                 {
                     self.confirm_update = true;
@@ -3955,18 +3958,18 @@ impl AdminPanel {
         });
         if self.confirm_update {
             ui.horizontal(|ui| {
-                ui.colored_label(WARN, "Opdater serveren nu? Serveren genstarter.");
-                if ui.button("Ja, opdater").clicked() {
+                ui.colored_label(WARN, tr!("Opdater serveren nu? Serveren genstarter.", "Update the server now? The server restarts."));
+                if ui.button(tr!("Ja, opdater", "Yes, update")).clicked() {
                     self.confirm_update = false;
                     self.mutate(
                         cmd_tx,
                         "admin.update.edit",
                         "others.updateServer",
                         None,
-                        "Opdateringen er startet.",
+                        tr!("Opdateringen er startet.", "The update has started."),
                     );
                 }
-                if ui.button("Annuller").clicked() {
+                if ui.button(tr!("Annuller", "Cancel")).clicked() {
                     self.confirm_update = false;
                 }
             });
@@ -3975,10 +3978,10 @@ impl AdminPanel {
 
     // ------------------------------------------------------------------ Metrics
     fn ui_metrics(&mut self, ui: &mut egui::Ui, cmd_tx: &UnboundedSender<UiCommand>) {
-        ui.heading(egui::RichText::new("Metrics (statistik)").color(TEXT));
-        hint(ui, "Tal om hvordan serveren klarer sig i det valgte tidsrum, fx hvor hårdt computeren arbejder, og hvor mange der er online. Kræver at statistik er slået til under Generelt.");
+        ui.heading(egui::RichText::new(tr!("Statistik", "Metrics")).color(TEXT));
+        hint(ui, tr!("Tal om hvordan serveren klarer sig i det valgte tidsrum, fx hvor hårdt computeren arbejder, og hvor mange der er online. Kræver at statistik er slået til under Generelt.", "Figures on how the server is doing in the selected period, such as how hard the computer works and how many are online. Requires metrics to be enabled under General."));
         ui.horizontal(|ui| {
-            ui.label("Tidsrum");
+            ui.label(tr!("Tidsrum", "Period"));
             let old_range = self.metrics_range.clone();
             egui::ComboBox::from_id_salt("metrics_range")
                 .selected_text(metric_range_label(&self.metrics_range))
@@ -4009,7 +4012,7 @@ impl AdminPanel {
         }
         let data = self.data.get("admin.metrics").cloned().unwrap_or_default();
         if !data.get("enabled").and_then(Value::as_bool).unwrap_or(false) {
-            ui.colored_label(WARN, "Metrics er deaktiveret i serverindstillingerne.");
+            ui.colored_label(WARN, tr!("Statistik er deaktiveret i serverindstillingerne.", "Metrics is disabled in the server settings."));
             return;
         }
         let samples = data
@@ -4018,50 +4021,50 @@ impl AdminPanel {
             .cloned()
             .unwrap_or_default();
         if samples.is_empty() {
-            ui.weak("Ingen målinger i dette tidsrum.");
+            ui.weak(tr!("Ingen målinger i dette tidsrum.", "No measurements in this period."));
             return;
         }
         let latest = samples.last().cloned().unwrap_or_default();
-        ui.label(format!("{} målinger", samples.len()));
-        hint(ui, "Her kan du se, hvor hårdt serveren arbejder. 'Serverens program' og 'Hele computeren' viser brug af regnekraft og hukommelse. Lyd- og videodelen viser, hvor mange der sender og modtager lyd eller video. Forsinkelse viser, hvor hurtigt serveren svarer – lavere er bedre.");
+        ui.label(tr_fmt!("{} målinger", "{} measurements", samples.len()));
+        hint(ui, tr!("Her kan du se, hvor hårdt serveren arbejder. 'Serverens program' og 'Hele computeren' viser brug af regnekraft og hukommelse. Lyd- og videodelen viser, hvor mange der sender og modtager lyd eller video. Forsinkelse viser, hvor hurtigt serveren svarer – lavere er bedre.", "Here you can see how hard the server is working. 'Server process' and 'Whole computer' show use of CPU and memory. The audio/video share shows how many are sending and receiving audio or video. Latency shows how quickly the server responds – lower is better."));
         let f = |key: &str| latest.get(key).and_then(Value::as_f64);
         let i = |key: &str| latest.get(key).and_then(Value::as_i64);
         egui::Grid::new("metrics_grid")
             .num_columns(4)
             .spacing([18.0, 6.0])
             .show(ui, |ui| {
-                ui.label("Serverens program");
+                ui.label(tr!("Serverens program", "Server process"));
                 ui.label(format!("{:.1} %", f("cpu").unwrap_or(0.0)));
-                ui.label("Hukommelse");
+                ui.label(tr!("Hukommelse", "Memory"));
                 ui.label(fmt_bytes(f("memory").unwrap_or(0.0)));
                 ui.end_row();
-                ui.label("Hele computeren");
+                ui.label(tr!("Hele computeren", "Whole computer"));
                 ui.label(format!("{:.1} %", f("systemCpu").unwrap_or(0.0)));
-                ui.label("Systemhukommelse");
+                ui.label(tr!("Systemhukommelse", "System memory"));
                 ui.label(format!(
                     "{} / {}",
                     fmt_bytes(f("systemMemoryUsed").unwrap_or(0.0)),
                     fmt_bytes(f("systemMemoryTotal").unwrap_or(0.0))
                 ));
                 ui.end_row();
-                ui.label("Online brugere");
+                ui.label(tr!("Online brugere", "Online users"));
                 ui.label(i("onlineUsers").unwrap_or(0).to_string());
-                ui.label("I stemme");
+                ui.label(tr!("I stemme", "In voice"));
                 ui.label(i("voiceUsers").unwrap_or(0).to_string());
                 ui.end_row();
-                ui.label("Sender lyd/video");
+                ui.label(tr!("Sender lyd/video", "Sending audio/video"));
                 ui.label(i("voiceProducers").unwrap_or(0).to_string());
-                ui.label("Modtager lyd/video");
+                ui.label(tr!("Modtager lyd/video", "Receiving audio/video"));
                 ui.label(i("voiceConsumers").unwrap_or(0).to_string());
                 ui.end_row();
-                ui.label("Lyd- og videodel");
+                ui.label(tr!("Lyd- og videodel", "Audio and video share"));
                 ui.label(f("workerCpu").map(|v| format!("{v:.1} %")).unwrap_or_else(|| "–".into()));
-                ui.label("Lyd- og videohukommelse");
+                ui.label(tr!("Lyd- og videohukommelse", "Audio and video memory"));
                 ui.label(f("workerMemory").map(fmt_bytes).unwrap_or_else(|| "–".into()));
                 ui.end_row();
-                ui.label("Forsinkelse (ms)");
+                ui.label(tr!("Forsinkelse (ms)", "Latency (ms)"));
                 ui.label(format!("{:.1} ms", f("eventLoopLag").unwrap_or(0.0)));
-                ui.label("Lyd ind/ud");
+                ui.label(tr!("Lyd ind/ud", "Audio in/out"));
                 ui.label(format!(
                     "{:.1} / {:.1}",
                     f("voiceRx").unwrap_or(0.0),
@@ -4069,7 +4072,7 @@ impl AdminPanel {
                 ));
                 ui.end_row();
             });
-        hint(ui, "Grafen viser, hvordan brugen af serverens program har ændret sig i det valgte tidsrum.");
+        hint(ui, tr!("Grafen viser, hvordan brugen af serverens program har ændret sig i det valgte tidsrum.", "The graph shows how the server process usage changed in the selected period."));
         // Simple sparkline of CPU across the samples.
         let (rect, _) = ui.allocate_exact_size(
             egui::vec2(ui.available_width().min(640.0), 120.0),
@@ -4098,7 +4101,7 @@ impl AdminPanel {
             painter.text(
                 egui::pos2(rect.left() + 6.0, rect.top() + 10.0),
                 egui::Align2::LEFT_TOP,
-                format!("CPU (maks {max:.1} %)"),
+                tr_fmt!("CPU (maks {max:.1} %)", "CPU (max {max:.1} %)"),
                 egui::FontId::proportional(11.0),
                 MUTED,
             );
@@ -4113,19 +4116,19 @@ impl AdminPanel {
         base_url: &str,
         images: &mut ImageCache,
     ) {
-        ui.heading(egui::RichText::new("Plugins (tilføjelser)").color(TEXT));
-        hint(ui, "En plugin er et ekstra program, der giver serveren nye funktioner. Installerede er dem, serveren allerede har. Markedspladsen er en liste over tilføjelser, du kan hente.");
+        ui.heading(egui::RichText::new(tr!("Udvidelser", "Plugins")).color(TEXT));
+        hint(ui, tr!("En udvidelse er et ekstra program, der giver serveren nye funktioner. Installerede er dem, serveren allerede har. Markedspladsen er en liste over udvidelser, du kan hente.", "An extension is an extra program that gives the server new features. Installed are the ones the server already has. The marketplace is a list of extensions you can download."));
         ui.horizontal(|ui| {
             if ui
-                .selectable_label(self.plugins_subtab == 0, "Installerede")
-                .on_hover_text("Tilføjelser, som allerede er på serveren.")
+                .selectable_label(self.plugins_subtab == 0, tr!("Installerede", "Installed"))
+                .on_hover_text(tr!("Tilføjelser, som allerede er på serveren.", "Extensions that are already on the server."))
                 .clicked()
             {
                 self.plugins_subtab = 0;
             }
             if ui
-                .selectable_label(self.plugins_subtab == 1, "Markedsplads")
-                .on_hover_text("Liste over tilføjelser, du kan installere.")
+                .selectable_label(self.plugins_subtab == 1, tr!("Markedsplads", "Marketplace"))
+                .on_hover_text(tr!("Liste over tilføjelser, du kan installere.", "List of extensions you can install."))
                 .clicked()
             {
                 self.plugins_subtab = 1;
@@ -4146,16 +4149,16 @@ impl AdminPanel {
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.plugin_search)
-                        .hint_text("Søg installerede plugins...")
+                        .hint_text(tr!("Søg installerede udvidelser...", "Search installed extensions..."))
                         .desired_width(260.0),
                 );
-                if ui.button("Opdater").on_hover_text("Henter listen over installerede tilføjelser igen.").clicked() {
+                if ui.button(tr!("Opdater", "Refresh")).on_hover_text(tr!("Henter listen over installerede tilføjelser igen.", "Reloads the list of installed extensions.")).clicked() {
                     self.data.remove("admin.plugins");
                     self.loading.remove("admin.plugins");
                     self.query(cmd_tx, "admin.plugins", "plugins.get", None);
                 }
             });
-            hint(ui, "Skriv et navn for at finde en installeret tilføjelse.");
+            hint(ui, tr!("Skriv et navn for at finde en installeret tilføjelse.", "Type a name to find an installed extension."));
             let query = self.plugin_search.trim().to_lowercase();
             let filtered: Vec<Value> = plugins
                 .iter()
@@ -4172,9 +4175,9 @@ impl AdminPanel {
                 .collect();
             if filtered.is_empty() {
                 ui.weak(if plugins.is_empty() {
-                    "Ingen plugins installeret."
+                    tr!("Ingen udvidelser installeret.", "No extensions installed.")
                 } else {
-                    "Ingen plugins matcher søgningen."
+                    tr!("Ingen udvidelser matcher søgningen.", "No extensions match the search.")
                 });
             }
             for p in &filtered {
@@ -4213,11 +4216,11 @@ impl AdminPanel {
                                         ui.weak(format!("v{version}"));
                                     }
                                     if !author.is_empty() {
-                                        ui.weak(format!("af {author}"));
+                                        ui.weak(tr_fmt!("af {author}", "by {author}"));
                                     }
                                 });
                                 if let Some(err) = load_error {
-                                    ui.colored_label(RED, format!("Kunne ikke indlæse: {err}"));
+                                    ui.colored_label(RED, tr_fmt!("Kunne ikke indlæse: {err}", "Could not load: {err}"));
                                 } else if !description.is_empty() {
                                     ui.label(
                                         egui::RichText::new(description).color(MUTED).size(12.0),
@@ -4225,38 +4228,38 @@ impl AdminPanel {
                                 }
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button("Fjern").on_hover_text("Fjerner tilføjelsen permanent fra serveren.").clicked() {
+                                if ui.button(tr!("Fjern", "Remove")).on_hover_text(tr!("Fjerner udvidelsen permanent fra serveren.", "Removes the extension from the server permanently.")).clicked() {
                                     self.confirm_remove_plugin = Some(id.clone());
                                 }
                             });
                         });
-                        if ui.checkbox(&mut enabled, "Aktivér plugin").on_hover_text("Slå til for at bruge tilføjelsen, slå fra for at stoppe den.").changed() {
+                        if ui.checkbox(&mut enabled, tr!("Aktivér udvidelse", "Enable extension")).on_hover_text(tr!("Slå til for at bruge tilføjelsen, slå fra for at stoppe den.", "Turn on to use the extension, turn off to stop it.")).changed() {
                             self.mutate(
                                 cmd_tx,
                                 "admin.plugins.edit",
                                 "plugins.toggle",
                                 Some(json!({ "pluginId": id, "enabled": enabled })),
                                 if enabled {
-                                    "Pluginet er aktiveret."
+                                    tr!("Udvidelsen er aktiveret.", "The extension was enabled.")
                                 } else {
-                                    "Pluginet er deaktiveret."
+                                    tr!("Udvidelsen er deaktiveret.", "The extension was disabled.")
                                 },
                             );
                         }
                         if self.confirm_remove_plugin.as_deref() == Some(id.as_str()) {
                             ui.horizontal(|ui| {
-                                ui.colored_label(WARN, "Fjern plugin permanent?");
-                                if ui.button("Ja, fjern").clicked() {
+                                ui.colored_label(WARN, tr!("Fjern udvidelsen permanent?", "Remove the extension permanently?"));
+                                if ui.button(tr!("Ja, fjern", "Yes, remove")).clicked() {
                                     self.confirm_remove_plugin = None;
                                     self.mutate(
                                         cmd_tx,
                                         "admin.plugins.edit",
                                         "plugins.remove",
                                         Some(json!({ "pluginId": id })),
-                                        "Pluginet er fjernet.",
+                                        tr!("Udvidelsen er fjernet.", "The extension was removed."),
                                     );
                                 }
-                                if ui.button("Annuller").clicked() {
+                                if ui.button(tr!("Annuller", "Cancel")).clicked() {
                                     self.confirm_remove_plugin = None;
                                 }
                             });
@@ -4266,17 +4269,17 @@ impl AdminPanel {
             }
             ui.add_space(8.0);
             ui.separator();
-            ui.label(egui::RichText::new("Installér plugin").color(TEXT).strong());
-            hint(ui, "Skriv tilføjelsens korte navn (ID) og version for at hente den fra Sharkords liste. Du kan finde dem på Markedsplads.");
+            ui.label(egui::RichText::new(tr!("Installér udvidelse", "Install extension")).color(TEXT).strong());
+            hint(ui, tr!("Skriv tilføjelsens korte navn (ID) og version for at hente den fra Sharkords liste. Du kan finde dem på Markedsplads.", "Enter the extension's short name (ID) and version to fetch it from Sharkord's list. You can find them in the Marketplace."));
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.plugin_install_id)
-                        .hint_text("Tilføjelsens korte navn (ID)")
+                        .hint_text(tr!("Tilføjelsens korte navn (ID)", "Extension short name (ID)"))
                         .desired_width(180.0),
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut self.plugin_install_version)
-                        .hint_text("Version")
+                        .hint_text(tr!("Version", "Version"))
                         .desired_width(100.0),
                 );
                 let pid = self.plugin_install_id.trim().to_string();
@@ -4284,7 +4287,7 @@ impl AdminPanel {
                 if ui
                     .add_enabled(
                         !pid.is_empty() && !ver.is_empty(),
-                        egui::Button::new("Installér"),
+                        egui::Button::new(tr!("Installér", "Install")),
                     )
                     .clicked()
                 {
@@ -4293,32 +4296,32 @@ impl AdminPanel {
                         "admin.plugins.edit",
                         "plugins.install",
                         Some(json!({ "pluginId": pid, "version": ver })),
-                        "Pluginet er installeret.",
+                        tr!("Udvidelsen er installeret.", "The extension was installed."),
                     );
                 }
             });
             ui.add_space(6.0);
-            ui.label(egui::RichText::new("Upload plugin-arkiv").color(TEXT).strong());
-            hint(ui, "Har du en tilføjelse som en pakkefil på computeren, kan du uploade den her. Skriv stien til filen.");
+            ui.label(egui::RichText::new(tr!("Upload udvidelsesarkiv", "Upload extension archive")).color(TEXT).strong());
+            hint(ui, tr!("Har du en tilføjelse som en pakkefil på computeren, kan du uploade den her. Skriv stien til filen.", "If you have an extension as an archive file on your computer, you can upload it here. Enter the path to the file."));
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.plugin_upload_path)
-                        .hint_text("Sti til plugin-arkiv (.tar / .tar.gz / .tgz)")
+                        .hint_text(tr!("Sti til udvidelsesarkiv (.tar / .tar.gz / .tgz)", "Path to extension archive (.tar / .tar.gz / .tgz)"))
                         .desired_width(360.0),
                 );
                 let path = self.plugin_upload_path.trim().to_string();
                 if ui
-                    .add_enabled(!path.is_empty(), egui::Button::new("Upload"))
+                    .add_enabled(!path.is_empty(), egui::Button::new(tr!("Upload", "Upload")))
                     .clicked()
                 {
                     self.error = None;
-                    self.message = Some("Uploader plugin...".to_string());
+                    self.message = Some(tr!("Uploader udvidelse...", "Uploading extension...").to_string());
                     let _ = cmd_tx.send(UiCommand::UploadPlugin { file_path: path });
                 }
             });
             ui.label(
                 egui::RichText::new(
-                    "Nogle tilføjelser har deres egen skærm, som kun vises i browserudgaven. Kommandoer og indstillinger virker stadig her.",
+                    tr!("Nogle tilføjelser har deres egen skærm, som kun vises i browserudgaven. Kommandoer og indstillinger virker stadig her.", "Some extensions have their own screen that only appears in the browser version. Commands and settings still work here."),
                 )
                 .color(MUTED)
                 .size(11.5),
@@ -4334,14 +4337,14 @@ impl AdminPanel {
                     url: MARKETPLACE_URL.to_string(),
                 });
             }
-            hint(ui, "Her kan du finde tilføjelser fra Sharkords liste og installere dem med ét klik.");
+            hint(ui, tr!("Her kan du finde tilføjelser fra Sharkords liste og installere dem med ét klik.", "Here you can find extensions from Sharkord's list and install them with one click."));
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.marketplace_search)
-                        .hint_text("Søg i markedspladsen...")
+                        .hint_text(tr!("Søg i markedspladsen...", "Search the marketplace..."))
                         .desired_width(260.0),
                 );
-                if ui.button("Opdater").on_hover_text("Henter listen over tilgængelige tilføjelser igen.").clicked() {
+                if ui.button(tr!("Opdater", "Refresh")).on_hover_text(tr!("Henter listen over tilgængelige tilføjelser igen.", "Reloads the list of available extensions.")).clicked() {
                     self.marketplace_entries = None;
                     self.marketplace_error = None;
                     self.marketplace_loading = true;
@@ -4355,7 +4358,7 @@ impl AdminPanel {
                 }
             });
             if let Some(err) = self.marketplace_error.clone() {
-                ui.colored_label(WARN, format!("Kunne ikke hente markedspladsen: {err}"));
+                ui.colored_label(WARN, tr_fmt!("Kunne ikke hente markedspladsen: {err}", "Could not fetch the marketplace: {err}"));
             }
             let entries = self.marketplace_entries.clone().unwrap_or_default();
             let query = self.marketplace_search.trim().to_lowercase();
@@ -4394,7 +4397,7 @@ impl AdminPanel {
                 && self.marketplace_entries.is_some()
                 && filtered.is_empty()
             {
-                ui.weak("Ingen plugins matcher søgningen.");
+                ui.weak(tr!("Ingen udvidelser matcher søgningen.", "No extensions match the search."));
             }
             let mut install_action: Option<(String, String, bool)> = None;
             for entry in &filtered {
@@ -4469,14 +4472,14 @@ impl AdminPanel {
                                     ui.label(egui::RichText::new(&name).color(TEXT).strong());
                                     if verified {
                                         ui.label(
-                                            egui::RichText::new("✔ Verificeret")
+                                            egui::RichText::new(tr!("✔ Verificeret", "✔ Verified"))
                                                 .color(GREEN)
                                                 .size(11.0)
                                                 .strong(),
                                         );
                                     }
                                     if !author.is_empty() {
-                                        ui.weak(format!("af {author}"));
+                                        ui.weak(tr_fmt!("af {author}", "by {author}"));
                                     }
                                 });
                                 if !description.is_empty() {
@@ -4498,7 +4501,7 @@ impl AdminPanel {
                                 }
                                 ui.horizontal(|ui| {
                                     if !latest.is_empty() {
-                                        ui.weak(format!("Nyeste: v{latest}"));
+                                        ui.weak(tr_fmt!("Nyeste: v{latest}", "Latest: v{latest}"));
                                     }
                                     match installed.as_deref() {
                                         None => {
@@ -4506,7 +4509,7 @@ impl AdminPanel {
                                                 && ui
                                                     .add(
                                                         egui::Button::new(
-                                                            egui::RichText::new("Installér")
+                                                            egui::RichText::new(tr!("Installér", "Install"))
                                                                 .color(WHITE)
                                                                 .strong(),
                                                         )
@@ -4519,13 +4522,13 @@ impl AdminPanel {
                                             }
                                         }
                                         Some(current) => {
-                                            ui.colored_label(GREEN, format!("Installeret v{current}"));
+                                            ui.colored_label(GREEN, tr_fmt!("Installeret v{current}", "Installed v{current}"));
                                             if !latest.is_empty()
                                                 && version_newer(&latest, current)
                                                 && ui
                                                     .add(
                                                         egui::Button::new(
-                                                            egui::RichText::new("Opdatér")
+                                                            egui::RichText::new(tr!("Opdatér", "Update"))
                                                                 .color(WHITE)
                                                                 .strong(),
                                                         )
@@ -4555,9 +4558,9 @@ impl AdminPanel {
                     },
                     Some(json!({ "pluginId": plugin_id, "version": version })),
                     if is_update {
-                        "Pluginet er opdateret."
+                        tr!("Udvidelsen er opdateret.", "The extension was updated.")
                     } else {
-                        "Pluginet er installeret."
+                        tr!("Udvidelsen er installeret.", "The extension was installed.")
                     },
                 );
             }
@@ -4609,7 +4612,7 @@ impl AdminPanel {
                         .find(|c| c.id == id)
                         .map(|c| c.name.clone())
                         .unwrap_or_default();
-                    format!("Slet kategorien \"{name}\" og alle dens kanaler?")
+                    tr_fmt!("Slet kategorien \"{name}\" og alle dens kanaler?", "Delete the category \"{name}\" and all its channels?")
                 }
                 DeleteTarget::Channel(id) => {
                     let name = channels
@@ -4617,12 +4620,12 @@ impl AdminPanel {
                         .find(|c| c.id == id)
                         .map(|c| c.name.clone())
                         .unwrap_or_default();
-                    format!("Slet kanalen \"{name}\"?")
+                    tr_fmt!("Slet kanalen \"{name}\"?", "Delete the channel \"{name}\"?")
                 }
             };
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(WARN, question);
-                if ui.button("Ja, slet").clicked() {
+                if ui.button(tr!("Ja, slet", "Yes, delete")).clicked() {
                     self.confirm_delete = None;
                     match target {
                         DeleteTarget::Category(id) => self.mutate(
@@ -4630,30 +4633,30 @@ impl AdminPanel {
                             "admin.channels.edit",
                             "categories.delete",
                             Some(json!({ "categoryId": id })),
-                            "Kategorien er slettet.",
+                            tr!("Kategorien er slettet.", "The category was deleted."),
                         ),
                         DeleteTarget::Channel(id) => self.mutate(
                             cmd_tx,
                             "admin.channels.edit",
                             "channels.delete",
                             Some(json!({ "channelId": id })),
-                            "Kanalen er slettet.",
+                            tr!("Kanalen er slettet.", "The channel was deleted."),
                         ),
                     }
                 }
-                if ui.button("Annuller").clicked() {
+                if ui.button(tr!("Annuller", "Cancel")).clicked() {
                     self.confirm_delete = None;
                 }
             });
             ui.separator();
         }
 
-        ui.heading(egui::RichText::new("Kategorier og kanaler").color(TEXT));
-        hint(ui, "En kategori er en mappe i venstre side, som samler kanaler. En tekstkanal er til skriftlige beskeder. En stemmekanal er til samtaler med lyd og video.");
-        hint(ui, "Skriv et nyt navn eller emne og tryk Gem for at ændre en kategori eller kanal. Pilene ændrer rækkefølgen.");
+        ui.heading(egui::RichText::new(tr!("Kategorier og kanaler", "Categories and channels")).color(TEXT));
+        hint(ui, tr!("En kategori er en mappe i venstre side, som samler kanaler. En tekstkanal er til skriftlige beskeder. En stemmekanal er til samtaler med lyd og video.", "A category is a folder on the left that groups channels. A text channel is for written messages. A voice channel is for conversations with audio and video."));
+        hint(ui, tr!("Skriv et nyt navn eller emne og tryk Gem for at ændre en kategori eller kanal. Pilene ændrer rækkefølgen.", "Type a new name or topic and press Save to change a category or channel. The arrows change the order."));
         ui.add_space(4.0);
         if categories.is_empty() {
-            ui.weak("Ingen kategorier endnu.");
+            ui.weak(tr!("Ingen kategorier endnu.", "No categories yet."));
         }
         let cat_ids: Vec<i64> = categories.iter().map(|c| c.id).collect();
         for (cat_index, cat) in categories.iter().enumerate() {
@@ -4661,7 +4664,7 @@ impl AdminPanel {
                 if can_categories {
                     if ui
                         .add_enabled(cat_index > 0, egui::Button::new("↑"))
-                        .on_hover_text("Flyt kategori op")
+                        .on_hover_text(tr!("Flyt kategori op", "Move category up"))
                         .clicked()
                     {
                         let mut ids = cat_ids.clone();
@@ -4671,12 +4674,12 @@ impl AdminPanel {
                             "admin.channels.edit",
                             "categories.reorder",
                             Some(json!({ "categoryIds": ids })),
-                            "Rækkefølgen er gemt.",
+                            tr!("Rækkefølgen er gemt.", "The order was saved."),
                         );
                     }
                     if ui
                         .add_enabled(cat_index + 1 < cat_ids.len(), egui::Button::new("↓"))
-                        .on_hover_text("Flyt kategori ned")
+                        .on_hover_text(tr!("Flyt kategori ned", "Move category down"))
                         .clicked()
                     {
                         let mut ids = cat_ids.clone();
@@ -4686,11 +4689,11 @@ impl AdminPanel {
                             "admin.channels.edit",
                             "categories.reorder",
                             Some(json!({ "categoryIds": ids })),
-                            "Rækkefølgen er gemt.",
+                            tr!("Rækkefølgen er gemt.", "The order was saved."),
                         );
                     }
                 }
-                                    hint(ui, "Kategorinavnet kan ændres. Tryk Gem bagefter. Slet fjerner kategorien og alle kanaler i den.");
+                                    hint(ui, tr!("Kategorinavnet kan ændres. Tryk Gem bagefter. Slet fjerner kategorien og alle kanaler i den.", "The category name can be changed. Press Save afterwards. Delete removes the category and all channels in it."));
                     let buf = self
                         .category_names
                         .entry(cat.id)
@@ -4705,7 +4708,7 @@ impl AdminPanel {
                 if ui
                     .add_enabled(
                         can_categories && changed,
-                        egui::Button::new("Gem"),
+                        egui::Button::new(tr!("Gem", "Save")),
                     )
                     .clicked()
                 {
@@ -4714,11 +4717,11 @@ impl AdminPanel {
                         "admin.channels.edit",
                         "categories.update",
                         Some(json!({ "categoryId": cat.id, "name": new_name })),
-                        "Kategorien er opdateret.",
+                        tr!("Kategorien er opdateret.", "The category was updated."),
                     );
                 }
                 if ui
-                    .add_enabled(can_categories, egui::Button::new("Slet"))
+                    .add_enabled(can_categories, egui::Button::new(tr!("Slet", "Delete")))
                     .clicked()
                 {
                     self.confirm_delete = Some(DeleteTarget::Category(cat.id));
@@ -4730,15 +4733,15 @@ impl AdminPanel {
                 .filter(|c| c.category_id == Some(cat.id))
                 .collect();
             let in_cat_ids: Vec<i64> = in_cat.iter().map(|c| c.id).collect();
-            hint(ui, "For hver kanal: skriv navn og emne (en kort tekst om kanalen), vælg om den skal være privat (kun udvalgte kan se den), og tryk Gem. Rettigheder åbner særlige regler for netop denne kanal. Slet fjerner kanalen.");
+            hint(ui, tr!("For hver kanal: skriv navn og emne (en kort tekst om kanalen), vælg om den skal være privat (kun udvalgte kan se den), og tryk Gem. Rettigheder åbner særlige regler for netop denne kanal. Slet fjerner kanalen.", "For each channel: type a name and topic (a short text about the channel), choose whether it should be private (only selected people can see it), and press Save. Permissions opens special rules for this channel. Delete removes the channel."));
             for (ch_index, ch) in in_cat.iter().enumerate() {
                 ui.horizontal(|ui| {
                     ui.add_space(12.0);
-                    ui.weak(if ch.is_voice() { "Stemme" } else { "Tekst" });
+                    ui.weak(if ch.is_voice() { tr!("Stemme", "Voice") } else { tr!("Tekst", "Text") });
                     if can_channels {
                         if ui
                             .add_enabled(ch_index > 0, egui::Button::new("↑"))
-                            .on_hover_text("Flyt kanal op")
+                            .on_hover_text(tr!("Flyt kanal op", "Move channel up"))
                             .clicked()
                         {
                             let mut ids = in_cat_ids.clone();
@@ -4748,7 +4751,7 @@ impl AdminPanel {
                                 "admin.channels.edit",
                                 "channels.reorder",
                                 Some(json!({ "categoryId": cat.id, "channelIds": ids })),
-                                "Rækkefølgen er gemt.",
+                                tr!("Rækkefølgen er gemt.", "The order was saved."),
                             );
                         }
                         if ui
@@ -4756,7 +4759,7 @@ impl AdminPanel {
                                 ch_index + 1 < in_cat_ids.len(),
                                 egui::Button::new("↓"),
                             )
-                            .on_hover_text("Flyt kanal ned")
+                            .on_hover_text(tr!("Flyt kanal ned", "Move channel down"))
                             .clicked()
                         {
                             let mut ids = in_cat_ids.clone();
@@ -4766,7 +4769,7 @@ impl AdminPanel {
                                 "admin.channels.edit",
                                 "channels.reorder",
                                 Some(json!({ "categoryId": cat.id, "channelIds": ids })),
-                                "Rækkefølgen er gemt.",
+                                tr!("Rækkefølgen er gemt.", "The order was saved."),
                             );
                         }
                     }
@@ -4780,20 +4783,20 @@ impl AdminPanel {
                     let topic_buf = self.channel_topics.entry(ch.id).or_default();
                     ui.add(
                         egui::TextEdit::singleline(topic_buf)
-                            .hint_text("Emne")
+                            .hint_text(tr!("Emne", "Topic"))
                             .desired_width(170.0),
                     );
                     let new_topic = topic_buf.trim().to_string();
                     let topic_changed = new_topic != ch.topic.clone().unwrap_or_default();
                     let mut private_val = *self.channel_private.entry(ch.id).or_insert(ch.private);
-                    let private_changed = ui.checkbox(&mut private_val, "Privat").changed();
+                    let private_changed = ui.checkbox(&mut private_val, tr!("Privat", "Private")).changed();
                     if private_changed {
                         self.channel_private.insert(ch.id, private_val);
                     }
                     if ui
                         .add_enabled(
                             can_channels && (name_changed || topic_changed || private_changed),
-                            egui::Button::new("Gem"),
+                            egui::Button::new(tr!("Gem", "Save")),
                         )
                         .clicked()
                     {
@@ -4807,17 +4810,17 @@ impl AdminPanel {
                                 "topic": new_topic,
                                 "private": private_val,
                             })),
-                            "Kanalen er opdateret.",
+                            tr!("Kanalen er opdateret.", "The channel was updated."),
                         );
                     }
                     if can_perms
                         && ui
                             .button(if self.perm_channel == Some(ch.id) {
-                                "Luk rettigheder"
+                                tr!("Luk rettigheder", "Close permissions")
                             } else {
-                                "Rettigheder"
+                                tr!("Rettigheder", "Permissions")
                             })
-                            .on_hover_text("Åbn eller luk særlige regler for denne kanal.")
+                            .on_hover_text(tr!("Åbn eller luk særlige regler for denne kanal.", "Open or close special rules for this channel."))
                             .clicked()
                     {
                         if self.perm_channel == Some(ch.id) {
@@ -4838,7 +4841,7 @@ impl AdminPanel {
                         }
                     }
                     if ui
-                        .add_enabled(can_channels, egui::Button::new("Slet"))
+                        .add_enabled(can_channels, egui::Button::new(tr!("Slet", "Delete")))
                         .clicked()
                     {
                         self.confirm_delete = Some(DeleteTarget::Channel(ch.id));
@@ -4853,12 +4856,12 @@ impl AdminPanel {
 
         // Uncategorized channels (no reorder because the API needs a category id).
         if channels.iter().any(|c| c.category_id.is_none()) {
-            hint(ui, "Kanaler uden for en kategori. Du kan ændre navn, emne, privat og rettigheder på samme måde som i en kategori.");
+            hint(ui, tr!("Kanaler uden for en kategori. Du kan ændre navn, emne, privat og rettigheder på samme måde som i en kategori.", "Channels outside a category. You can change name, topic, private and permissions in the same way as in a category."));
         }
         ui.add_space(4.0);
         for ch in channels.iter().filter(|c| c.category_id.is_none()) {
             ui.horizontal(|ui| {
-                ui.weak(if ch.is_voice() { "Stemme" } else { "Tekst" });
+                ui.weak(if ch.is_voice() { tr!("Stemme", "Voice") } else { tr!("Tekst", "Text") });
                 let buf = self
                     .channel_names
                     .entry(ch.id)
@@ -4869,20 +4872,20 @@ impl AdminPanel {
                 let topic_buf = self.channel_topics.entry(ch.id).or_default();
                 ui.add(
                     egui::TextEdit::singleline(topic_buf)
-                        .hint_text("Emne")
+                        .hint_text(tr!("Emne", "Topic"))
                         .desired_width(180.0),
                 );
                 let new_topic = topic_buf.trim().to_string();
                 let topic_changed = new_topic != ch.topic.clone().unwrap_or_default();
                 let mut private_val = *self.channel_private.entry(ch.id).or_insert(ch.private);
-                let private_changed = ui.checkbox(&mut private_val, "Privat").changed();
+                let private_changed = ui.checkbox(&mut private_val, tr!("Privat", "Private")).changed();
                 if private_changed {
                     self.channel_private.insert(ch.id, private_val);
                 }
                 if ui
                     .add_enabled(
                         can_channels && (name_changed || topic_changed || private_changed),
-                        egui::Button::new("Gem"),
+                        egui::Button::new(tr!("Gem", "Save")),
                     )
                     .clicked()
                 {
@@ -4896,17 +4899,17 @@ impl AdminPanel {
                             "topic": new_topic,
                             "private": private_val,
                         })),
-                        "Kanalen er opdateret.",
+                        tr!("Kanalen er opdateret.", "The channel was updated."),
                     );
                 }
                 if can_perms
                     && ui
                         .button(if self.perm_channel == Some(ch.id) {
-                            "Luk rettigheder"
+                            tr!("Luk rettigheder", "Close permissions")
                         } else {
-                            "Rettigheder"
+                            tr!("Rettigheder", "Permissions")
                         })
-                        .on_hover_text("Åbn eller luk særlige regler for denne kanal.")
+                        .on_hover_text(tr!("Åbn eller luk særlige regler for denne kanal.", "Open or close special rules for this channel."))
                         .clicked()
                 {
                     if self.perm_channel == Some(ch.id) {
@@ -4925,7 +4928,7 @@ impl AdminPanel {
                     }
                 }
                 if ui
-                    .add_enabled(can_channels, egui::Button::new("Slet"))
+                    .add_enabled(can_channels, egui::Button::new(tr!("Slet", "Delete")))
                     .clicked()
                 {
                     self.confirm_delete = Some(DeleteTarget::Channel(ch.id));
@@ -4938,17 +4941,17 @@ impl AdminPanel {
 
         if can_categories {
             ui.separator();
-            hint(ui, "Skriv et navn og tryk Tilføj kategori for at lave en ny mappe til kanaler.");
+            hint(ui, tr!("Skriv et navn og tryk Tilføj kategori for at lave en ny mappe til kanaler.", "Type a name and press Add category to make a new folder for channels."));
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_category)
-                        .hint_text("Ny kategori")
+                        .hint_text(tr!("Ny kategori", "New category"))
                         .desired_width(210.0)
                         .char_limit(32),
                 );
                 let name = self.new_category.trim().to_string();
                 if ui
-                    .add_enabled(!name.is_empty(), egui::Button::new("Tilføj kategori"))
+                    .add_enabled(!name.is_empty(), egui::Button::new(tr!("Tilføj kategori", "Add category")))
                     .clicked()
                 {
                     self.new_category.clear();
@@ -4957,7 +4960,7 @@ impl AdminPanel {
                         "admin.channels.edit",
                         "categories.add",
                         Some(json!({ "name": name })),
-                        "Kategorien er oprettet.",
+                        tr!("Kategorien er oprettet.", "The category was created."),
                     );
                 }
             });
@@ -4965,10 +4968,10 @@ impl AdminPanel {
 
         if can_channels {
             ui.add_space(10.0);
-            ui.strong("Ny kanal");
-            hint(ui, "Vælg en kategori og om det skal være en tekst- eller stemmekanal. Skriv et navn og tryk Tilføj kanal.");
+            ui.strong(tr!("Ny kanal", "New channel"));
+            hint(ui, tr!("Vælg en kategori og om det skal være en tekst- eller stemmekanal. Skriv et navn og tryk Tilføj kanal.", "Choose a category and whether it should be a text or voice channel. Type a name and press Add channel."));
             if categories.is_empty() {
-                ui.weak("Opret en kategori først.");
+                ui.weak(tr!("Opret en kategori først.", "Create a category first."));
                 return;
             }
             if self.new_channel_category.is_none()
@@ -4996,9 +4999,9 @@ impl AdminPanel {
                         }
                     });
                 let kind_label = if self.new_channel_kind == "VOICE" {
-                    "Stemme"
+                    tr!("Stemme", "Voice")
                 } else {
-                    "Tekst"
+                    tr!("Tekst", "Text")
                 };
                 egui::ComboBox::from_id_salt("admin_new_channel_kind")
                     .selected_text(kind_label)
@@ -5006,17 +5009,17 @@ impl AdminPanel {
                         ui.selectable_value(
                             &mut self.new_channel_kind,
                             "TEXT".to_string(),
-                            "Tekst",
+                            tr!("Tekst", "Text"),
                         );
                         ui.selectable_value(
                             &mut self.new_channel_kind,
                             "VOICE".to_string(),
-                            "Stemme",
+                            tr!("Stemme", "Voice"),
                         );
                     });
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_channel_name)
-                        .hint_text("Kanalnavn")
+                        .hint_text(tr!("Kanalnavn", "Channel name"))
                         .desired_width(150.0)
                         .char_limit(27),
                 );
@@ -5024,7 +5027,7 @@ impl AdminPanel {
                 if ui
                     .add_enabled(
                         !name.is_empty() && self.new_channel_category.is_some(),
-                        egui::Button::new("Tilføj kanal"),
+                        egui::Button::new(tr!("Tilføj kanal", "Add channel")),
                     )
                     .clicked()
                 {
@@ -5039,7 +5042,7 @@ impl AdminPanel {
                             "type": self.new_channel_kind,
                             "categoryId": category_id,
                         })),
-                        "Kanalen er oprettet.",
+                        tr!("Kanalen er oprettet.", "The channel was created."),
                     );
                 }
             });
@@ -5060,17 +5063,17 @@ impl AdminPanel {
             .inner_margin(8.0)
             .show(ui, |ui| {
                 ui.label(
-                    egui::RichText::new("Særlige rettigheder for denne kanal")
+                    egui::RichText::new(tr!("Særlige rettigheder for denne kanal", "Special permissions for this channel"))
                         .color(TEXT)
                         .strong(),
                 );
-                hint(ui, "Her kan du give en rolle eller en bruger andre regler for netop denne kanal end ellers. Fx at en rolle ikke må skrive, eller at en bruger godt må.");
+                hint(ui, tr!("Her kan du give en rolle eller en bruger andre regler for netop denne kanal end ellers. Fx at en rolle ikke må skrive, eller at en bruger godt må.", "Here you can give a role or user different rules for this channel than elsewhere. For example a role may not write, while a user may."));
                 if self.loading.contains("admin.channelperms")
                     && !self.data.contains_key("admin.channelperms")
                 {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Henter...");
+                        ui.label(tr!("Henter...", "Loading..."));
                     });
                     return;
                 }
@@ -5097,31 +5100,31 @@ impl AdminPanel {
                         .unwrap_or("?");
                     let list = perm_names(entry);
                     ui.horizontal(|ui| {
-                        ui.label(format!("Rolle {rname}: {}", list.join(", ")));
-                        if ui.small_button("Redigér").clicked() {
+                        ui.label(tr_fmt!("Rolle {rname}: {}", "Role {rname}: {}", list.join(", ")));
+                        if ui.small_button(tr!("Redigér", "Edit")).clicked() {
                             self.perm_is_user = false;
                             self.perm_role_id = Some(rid);
                             self.perm_user_id = None;
                             self.perm_selected = list.iter().cloned().collect();
                         }
-                        if ui.small_button("Slet").clicked() {
+                        if ui.small_button(tr!("Slet", "Delete")).clicked() {
                             self.confirm_delete_perm = Some((false, rid));
                         }
                     });
                     if self.confirm_delete_perm == Some((false, rid)) {
                         ui.horizontal(|ui| {
-                            ui.colored_label(WARN, "Fjern reglerne for denne bruger?");
-                            if ui.button("Ja").clicked() {
+                            ui.colored_label(WARN, tr!("Fjern reglerne for denne bruger?", "Remove the rules for this user?"));
+                            if ui.button(tr!("Ja", "Yes")).clicked() {
                                 self.confirm_delete_perm = None;
                                 self.mutate(
                                     cmd_tx,
                                     "admin.perms.edit",
                                     "channels.deletePermissions",
                                     Some(json!({ "channelId": channel_id, "roleId": rid })),
-                                    "De særlige regler er fjernet.",
+                                    tr!("De særlige regler er fjernet.", "The special rules were removed."),
                                 );
                             }
-                            if ui.button("Nej").clicked() {
+                            if ui.button(tr!("Nej", "No")).clicked() {
                                 self.confirm_delete_perm = None;
                             }
                         });
@@ -5132,42 +5135,42 @@ impl AdminPanel {
                     let uname = state.user_name(uid);
                     let list = perm_names(entry);
                     ui.horizontal(|ui| {
-                        ui.label(format!("Bruger {uname}: {}", list.join(", ")));
-                        if ui.small_button("Redigér").clicked() {
+                        ui.label(tr_fmt!("Bruger {uname}: {}", "User {uname}: {}", list.join(", ")));
+                        if ui.small_button(tr!("Redigér", "Edit")).clicked() {
                             self.perm_is_user = true;
                             self.perm_user_id = Some(uid);
                             self.perm_role_id = None;
                             self.perm_selected = list.iter().cloned().collect();
                         }
-                        if ui.small_button("Slet").clicked() {
+                        if ui.small_button(tr!("Slet", "Delete")).clicked() {
                             self.confirm_delete_perm = Some((true, uid));
                         }
                     });
                     if self.confirm_delete_perm == Some((true, uid)) {
                         ui.horizontal(|ui| {
-                            ui.colored_label(WARN, "Fjern reglerne for denne bruger?");
-                            if ui.button("Ja").clicked() {
+                            ui.colored_label(WARN, tr!("Fjern reglerne for denne bruger?", "Remove the rules for this user?"));
+                            if ui.button(tr!("Ja", "Yes")).clicked() {
                                 self.confirm_delete_perm = None;
                                 self.mutate(
                                     cmd_tx,
                                     "admin.perms.edit",
                                     "channels.deletePermissions",
                                     Some(json!({ "channelId": channel_id, "userId": uid })),
-                                    "De særlige regler er fjernet.",
+                                    tr!("De særlige regler er fjernet.", "The special rules were removed."),
                                 );
                             }
-                            if ui.button("Nej").clicked() {
+                            if ui.button(tr!("Nej", "No")).clicked() {
                                 self.confirm_delete_perm = None;
                             }
                         });
                     }
                 }
                 ui.separator();
-                hint(ui, "Vælg om reglerne skal gælde for en rolle eller for én bestemt bruger. Sæt flueben i det, personen må i denne kanal, og tryk Gem.");
+                hint(ui, tr!("Vælg om reglerne skal gælde for en rolle eller for én bestemt bruger. Sæt flueben i det, personen må i denne kanal, og tryk Gem.", "Choose whether the rules apply to a role or to one specific user. Tick what they may do in this channel and press Save."));
                 ui.horizontal(|ui| {
-                    ui.label("Gælder for:");
-                    ui.selectable_value(&mut self.perm_is_user, false, "Rolle");
-                    ui.selectable_value(&mut self.perm_is_user, true, "Bruger");
+                    ui.label(tr!("Gælder for:", "Applies to:"));
+                    ui.selectable_value(&mut self.perm_is_user, false, tr!("Rolle", "Role"));
+                    ui.selectable_value(&mut self.perm_is_user, true, tr!("Bruger", "User"));
                     if self.perm_is_user {
                         let users: Vec<(i64, String)> = state
                             .sorted_users()
@@ -5177,7 +5180,7 @@ impl AdminPanel {
                         let current = self
                             .perm_user_id
                             .map(|id| state.user_name(id))
-                            .unwrap_or_else(|| "Vælg bruger".to_string());
+                            .unwrap_or_else(|| tr!("Vælg bruger", "Choose user").to_string());
                         egui::ComboBox::from_id_salt("perm_user")
                             .selected_text(current)
                             .show_ui(ui, |ui| {
@@ -5196,7 +5199,7 @@ impl AdminPanel {
                                     .and_then(|r| r.get("name").and_then(Value::as_str))
                                     .map(str::to_string)
                             })
-                            .unwrap_or_else(|| "Vælg rolle".to_string());
+                            .unwrap_or_else(|| tr!("Vælg rolle", "Choose role").to_string());
                         egui::ComboBox::from_id_salt("perm_role")
                             .selected_text(current)
                             .show_ui(ui, |ui| {
@@ -5208,11 +5211,11 @@ impl AdminPanel {
                             });
                     }
                 });
-                hint(ui, "Se kanal lader brugeren se kanalen. Send beskeder gælder tekstkanaler. Deltag, Tal, Del skærm og Webcam gælder stemmekanaler.");
+                hint(ui, tr!("Se kanal lader brugeren se kanalen. Send beskeder gælder tekstkanaler. Deltag, Tal, Del skærm og webkamera gælder stemmekanaler.", "View channel lets the user see the channel. Send messages applies to text channels. Join, Speak, Share screen and Webcam apply to voice channels."));
                 ui.horizontal_wrapped(|ui| {
-                    for (perm, label) in CHANNEL_PERMISSIONS {
+                    for (perm, label_da, label_en) in CHANNEL_PERMISSIONS {
                         let mut checked = self.perm_selected.contains(perm);
-                        if ui.checkbox(&mut checked, label).changed() {
+                        if ui.checkbox(&mut checked, crate::lang::tr(label_da, label_en)).changed() {
                             if checked {
                                 self.perm_selected.insert(perm.to_string());
                             } else {
@@ -5227,11 +5230,11 @@ impl AdminPanel {
                     self.perm_role_id
                 };
                 if let Some(target) = target_id {
-                    if ui.button("Gem override").clicked() {
+                    if ui.button(tr!("Gem særregler", "Save overrides")).clicked() {
                         let allowed: Vec<String> = CHANNEL_PERMISSIONS
                             .iter()
-                            .filter(|(p, _)| self.perm_selected.contains(*p))
-                            .map(|(p, _)| p.to_string())
+                            .filter(|(p, _, _)| self.perm_selected.contains(*p))
+                            .map(|(p, _, _)| p.to_string())
                             .collect();
                         let mut input = json!({
                             "channelId": channel_id,
@@ -5247,7 +5250,7 @@ impl AdminPanel {
                             "admin.perms.edit",
                             "channels.updatePermissions",
                             Some(input),
-                            "Kanalrettighederne er gemt.",
+                            tr!("Kanalrettighederne er gemt.", "The channel permissions were saved."),
                         );
                     }
                 }
@@ -5370,67 +5373,67 @@ fn version_newer(next: &str, current: &str) -> bool {
 
 fn metric_range_label(range: &str) -> &'static str {
     match range {
-        "5m" => "5 minutter",
-        "15m" => "15 minutter",
-        "1h" => "1 time",
-        "6h" => "6 timer",
-        "24h" => "24 timer",
-        "7d" => "7 dage",
-        "30d" => "30 dage",
-        _ => "Valgt tidsrum",
+        "5m" => tr!("5 minutter", "5 minutes"),
+        "15m" => tr!("15 minutter", "15 minutes"),
+        "1h" => tr!("1 time", "1 hour"),
+        "6h" => tr!("6 timer", "6 hours"),
+        "24h" => tr!("24 timer", "24 hours"),
+        "7d" => tr!("7 dage", "7 days"),
+        "30d" => tr!("30 dage", "30 days"),
+        _ => tr!("Valgt tidsrum", "Selected period"),
     }
 }
 
 fn storage_field_hint(field: &str) -> &'static str {
     match field {
-        "storageUploadEnabled" => "Lad brugere uploade filer og billeder.",
-        "storageFileSharingInDirectMessages" => "Lad brugere sende filer i private beskeder.",
-        "storageQuota" => "Største samlede plads til alle filer på serveren, skrevet i bytes.",
-        "storageUploadMaxFileSize" => "Den største fil, en bruger må uploade, skrevet i bytes.",
-        "storageMaxAvatarSize" => "Den største filstørrelse for et profilbillede, skrevet i bytes.",
-        "storageMaxBannerSize" => "Den største filstørrelse for et banner, skrevet i bytes.",
-        "storageMaxFilesPerMessage" => "Hvor mange filer der må være i én besked.",
-        "storageSpaceQuotaByUser" => "Hvor meget én bruger må uploade i alt, skrevet i bytes. 0 betyder ingen grænse.",
-        "storageOverflowAction" => "Vælg, hvad der skal ske, når lageret er fuldt: afvis nye uploads, eller slet de ældste filer.",
-        "storageSignedUrlsEnabled" => "Brug links, der kun virker i et stykke tid. Det gør det sværere at dele filer med andre.",
-        "storageSignedUrlsTtlSeconds" => "Hvor mange sekunder et midlertidigt fillink virker. 60 er 1 minut, 3600 er 1 time.",
-        "storageSignedUrlsIncludeAssets" => "Brug også midlertidige links til billeder og andre filer, som siden viser frem.",
-        "storageImageOptimizationEnabled" => "Gør uploadede billeder mindre, så de bruger mindre plads.",
-        "storageImageOptimizationQuality" => "Hvor skarpe billederne skal være efter formindskelse. 1 er lav kvalitet, 100 er bedst.",
-        "storageMediaProxyEnabled" => "Lad serveren hente billeder og videoer fra andre sider, så brugernes egne adresser ikke bliver delt.",
-        "storageMediaProxyMaxSize" => "Den største fil, serveren må hente fra en anden side, skrevet i bytes.",
-        "storageMediaProxyTimeoutSeconds" => "Hvor mange sekunder serveren må vente på et svar fra en anden side.",
-        "storageMediaProxyCacheSeconds" => "Hvor mange sekunder serveren gemmer et hentet billede eller en video.",
-        "storageMediaProxyMaxRedirects" => "Hvor mange gange serveren må følge et videresendt link.",
-        _ => "Indstilling for filer og lagerplads.",
+        "storageUploadEnabled" => tr!("Lad brugere uploade filer og billeder.", "Let users upload files and images."),
+        "storageFileSharingInDirectMessages" => tr!("Lad brugere sende filer i private beskeder.", "Let users send files in private messages."),
+        "storageQuota" => tr!("Største samlede plads til alle filer på serveren, skrevet i bytes.", "Largest total space for all files on the server, written in bytes."),
+        "storageUploadMaxFileSize" => tr!("Den største fil, en bruger må uploade, skrevet i bytes.", "The largest file a user may upload, written in bytes."),
+        "storageMaxAvatarSize" => tr!("Den største filstørrelse for et profilbillede, skrevet i bytes.", "The largest file size for a profile image, written in bytes."),
+        "storageMaxBannerSize" => tr!("Den største filstørrelse for et banner, skrevet i bytes.", "The largest file size for a banner, written in bytes."),
+        "storageMaxFilesPerMessage" => tr!("Hvor mange filer der må være i én besked.", "How many files may be in one message."),
+        "storageSpaceQuotaByUser" => tr!("Hvor meget én bruger må uploade i alt, skrevet i bytes. 0 betyder ingen grænse.", "How much one user may upload in total, written in bytes. 0 means no limit."),
+        "storageOverflowAction" => tr!("Vælg, hvad der skal ske, når lageret er fuldt: afvis nye uploads, eller slet de ældste filer.", "Choose what happens when storage is full: block new uploads or delete the oldest files."),
+        "storageSignedUrlsEnabled" => tr!("Brug links, der kun virker i et stykke tid. Det gør det sværere at dele filer med andre.", "Use links that only work for a while. This makes it harder to share files with others."),
+        "storageSignedUrlsTtlSeconds" => tr!("Hvor mange sekunder et midlertidigt fillink virker. 60 er 1 minut, 3600 er 1 time.", "How many seconds a temporary file link works. 60 is 1 minute, 3600 is 1 hour."),
+        "storageSignedUrlsIncludeAssets" => tr!("Brug også midlertidige links til billeder og andre filer, som siden viser frem.", "Also use temporary links for images and other files the page displays."),
+        "storageImageOptimizationEnabled" => tr!("Gør uploadede billeder mindre, så de bruger mindre plads.", "Make uploaded images smaller so they use less space."),
+        "storageImageOptimizationQuality" => tr!("Hvor skarpe billederne skal være efter formindskelse. 1 er lav kvalitet, 100 er bedst.", "How sharp images are after shrinking. 1 is low quality, 100 is best."),
+        "storageMediaProxyEnabled" => tr!("Lad serveren hente billeder og videoer fra andre sider, så brugernes egne adresser ikke bliver delt.", "Let the server fetch images and videos from other sites so users' own addresses are not shared."),
+        "storageMediaProxyMaxSize" => tr!("Den største fil, serveren må hente fra en anden side, skrevet i bytes.", "The largest file the server may fetch from another site, written in bytes."),
+        "storageMediaProxyTimeoutSeconds" => tr!("Hvor mange sekunder serveren må vente på et svar fra en anden side.", "How many seconds the server may wait for a reply from another site."),
+        "storageMediaProxyCacheSeconds" => tr!("Hvor mange sekunder serveren gemmer et hentet billede eller en video.", "How many seconds the server keeps a fetched image or video."),
+        "storageMediaProxyMaxRedirects" => tr!("Hvor mange gange serveren må følge et videresendt link.", "How many times the server may follow a redirect."),
+        _ => tr!("Indstilling for filer og lagerplads.", "Setting for files and storage."),
     }
 }
 
 fn rate_limiter_hint(key: &str) -> &'static str {
     match key {
-        "login" => "Hvor ofte nogen må forsøge at logge ind.",
-        "joinServer" => "Hvor ofte nogen må forsøge at komme ind på serveren med en invitation.",
-        "useSecretToken" => "Hvor ofte et hemmeligt login-link må bruges.",
-        "password" => "Hvor ofte nogen må prøve en adgangskode.",
-        "sendMessage" => "Hvor mange beskeder en bruger må sende.",
-        "search" => "Hvor ofte en bruger må søge.",
-        "signalTyping" => "Hvor ofte appen må vise 'skriver...'.",
-        "joinVoiceChannel" => "Hvor ofte en bruger må skifte til en stemmekanal.",
-        "voiceReaction" => "Hvor ofte en bruger må sende lydeffekter i en stemmekanal.",
-        "voiceState" => "Hvor ofte mikrofonen må slås til eller fra.",
-        "voiceStream" => "Hvor ofte en lyd- eller videostrøm må startes.",
-        "mediaProxy" => "Hvor ofte serveren må hente billeder og videoer fra andre sider.",
-        _ => "Grænse for, hvor ofte handlingen må ske.",
+        "login" => tr!("Hvor ofte nogen må forsøge at logge ind.", "How often someone may try to log in."),
+        "joinServer" => tr!("Hvor ofte nogen må forsøge at komme ind på serveren med en invitation.", "How often someone may try to join the server with an invite."),
+        "useSecretToken" => tr!("Hvor ofte et hemmeligt login-link må bruges.", "How often a secret login link may be used."),
+        "password" => tr!("Hvor ofte nogen må prøve en adgangskode.", "How often someone may try a password."),
+        "sendMessage" => tr!("Hvor mange beskeder en bruger må sende.", "How many messages a user may send."),
+        "search" => tr!("Hvor ofte en bruger må søge.", "How often a user may search."),
+        "signalTyping" => tr!("Hvor ofte appen må vise 'skriver...'.", "How often the app may show 'typing...'."),
+        "joinVoiceChannel" => tr!("Hvor ofte en bruger må skifte til en stemmekanal.", "How often a user may switch to a voice channel."),
+        "voiceReaction" => tr!("Hvor ofte en bruger må sende lydeffekter i en stemmekanal.", "How often a user may send sound effects in a voice channel."),
+        "voiceState" => tr!("Hvor ofte mikrofonen må slås til eller fra.", "How often the microphone may be turned on or off."),
+        "voiceStream" => tr!("Hvor ofte en lyd- eller videostrøm må startes.", "How often an audio or video stream may be started."),
+        "mediaProxy" => tr!("Hvor ofte serveren må hente billeder og videoer fra andre sider.", "How often the server may fetch images and videos from other sites."),
+        _ => tr!("Grænse for, hvor ofte handlingen må ske.", "Limit for how often the action may happen."),
     }
 }
 
 fn login_lockout_hint(key: &str) -> &'static str {
     match key {
-        "maxFailures" => "Antal forkerte adgangskoder, før login bliver låst.",
-        "windowMs" => "Hvor lang tid de forkerte forsøg tælles over. 1000 ms er 1 sekund.",
-        "blockMs" => "Hvor længe login er låst efter for mange forkerte forsøg. 1000 ms er 1 sekund.",
-        "maxBlockMs" => "Den længste tid login må være låst. 1000 ms er 1 sekund.",
-        _ => "Indstilling for at blokere login efter for mange fejl.",
+        "maxFailures" => tr!("Antal forkerte adgangskoder, før login bliver låst.", "Number of wrong passwords before login is locked."),
+        "windowMs" => tr!("Hvor lang tid de forkerte forsøg tælles over. 1000 ms er 1 sekund.", "How long the wrong attempts are counted over. 1000 ms is 1 second."),
+        "blockMs" => tr!("Hvor længe login er låst efter for mange forkerte forsøg. 1000 ms er 1 sekund.", "How long login is locked after too many wrong attempts. 1000 ms is 1 second."),
+        "maxBlockMs" => tr!("Den længste tid login må være låst. 1000 ms er 1 sekund.", "The longest time login may be locked. 1000 ms is 1 second."),
+        _ => tr!("Indstilling for at blokere login efter for mange fejl.", "Setting for blocking login after too many failures."),
     }
 }
 

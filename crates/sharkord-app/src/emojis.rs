@@ -7,20 +7,28 @@ use crate::emojis_data::EMOJIS;
 
 pub struct EmojiCategory {
     pub label: &'static str,
+    pub label_en: &'static str,
     pub icon: &'static str,
+}
+
+impl EmojiCategory {
+    /// Category name in the active UI language.
+    pub fn label(&self) -> &'static str {
+        crate::lang::tr(self.label, self.label_en)
+    }
 }
 
 /// Index 0 is "recent"; 1..=8 are the standard categories.
 pub const CATEGORIES: [EmojiCategory; 9] = [
-    EmojiCategory { label: "Seneste", icon: "🕐" },
-    EmojiCategory { label: "Smileys og personer", icon: "😀" },
-    EmojiCategory { label: "Dyr og natur", icon: "🐻" },
-    EmojiCategory { label: "Mad og drikke", icon: "🍕" },
-    EmojiCategory { label: "Aktiviteter", icon: "⚽" },
-    EmojiCategory { label: "Rejser og steder", icon: "✈️" },
-    EmojiCategory { label: "Ting", icon: "💡" },
-    EmojiCategory { label: "Symboler", icon: "💕" },
-    EmojiCategory { label: "Flag", icon: "🏳️" },
+    EmojiCategory { label: "Seneste", label_en: "Recent", icon: "🕐" },
+    EmojiCategory { label: "Smileys og personer", label_en: "Smileys & people", icon: "😀" },
+    EmojiCategory { label: "Dyr og natur", label_en: "Animals & nature", icon: "🐻" },
+    EmojiCategory { label: "Mad og drikke", label_en: "Food & drink", icon: "🍕" },
+    EmojiCategory { label: "Aktiviteter", label_en: "Activities", icon: "⚽" },
+    EmojiCategory { label: "Rejser og steder", label_en: "Travel & places", icon: "✈️" },
+    EmojiCategory { label: "Ting", label_en: "Objects", icon: "💡" },
+    EmojiCategory { label: "Symboler", label_en: "Symbols", icon: "💕" },
+    EmojiCategory { label: "Flag", label_en: "Flags", icon: "🏳️" },
 ];
 
 /// Custom server emojis are shown as this extra pseudo-category.

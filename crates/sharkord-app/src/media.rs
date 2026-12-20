@@ -269,14 +269,14 @@ impl MediaStore {
         if let Some(DownloadEntry::Failed(err)) = status {
             ui.colored_label(
                 ERROR_COLOR,
-                format!("Kunne ikke hente {}: {err}", att.display_name()),
+                tr_fmt!("Kunne ikke hente {}: {err}", "Could not load {}: {err}", att.display_name()),
             );
             return None;
         }
         let Some(path) = path else {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.weak(format!("Henter {}...", att.display_name()));
+                ui.weak(tr_fmt!("Henter {}...", "Loading {}...", att.display_name()));
             });
             return None;
         };
@@ -338,7 +338,7 @@ impl MediaStore {
                     egui::Image::new(egui::load::SizedTexture::new(tex.id(), size))
                         .sense(egui::Sense::click()),
                 )
-                .on_hover_text("Klik for at se billedet stort");
+                .on_hover_text(tr!("Klik for at se billedet stort", "Click to view the image large"));
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -347,7 +347,7 @@ impl MediaStore {
         } else if let Some(err) = self.image_errors.get(&key) {
             ui.colored_label(
                 ERROR_COLOR,
-                format!("Kunne ikke vise billede {}: {err}", att.display_name()),
+                tr_fmt!("Kunne ikke vise billede {}: {err}", "Could not show image {}: {err}", att.display_name()),
             );
         }
         if clicked {
@@ -460,7 +460,7 @@ impl MediaStore {
                         painter.text(
                             screen.center(),
                             egui::Align2::CENTER_CENTER,
-                            format!("Kunne ikke vise billedet: {e}"),
+                            tr_fmt!("Kunne ikke vise billedet: {e}", "Could not show the image: {e}"),
                             egui::FontId::proportional(16.0),
                             egui::Color32::from_rgb(248, 160, 160),
                         );
@@ -476,7 +476,7 @@ impl MediaStore {
                 painter.text(
                     egui::pos2(screen.center().x, screen.bottom() - 18.0),
                     egui::Align2::CENTER_BOTTOM,
-                    "Klik udenfor eller tryk Esc for at lukke",
+                    tr!("Klik udenfor eller tryk Esc for at lukke", "Click outside or press Esc to close"),
                     egui::FontId::proportional(13.0),
                     egui::Color32::from_gray(190),
                 );
@@ -539,11 +539,11 @@ impl MediaStore {
             ui.weak(format!("({})", att.size_label()));
         });
         if let Some(err) = &entry.open_error {
-            ui.colored_label(ERROR_COLOR, format!("Video kunne ikke afspilles: {err}"));
+            ui.colored_label(ERROR_COLOR, tr_fmt!("Video kunne ikke afspilles: {err}", "Video could not be played: {err}"));
             return;
         }
         if entry.player.is_none() {
-            if ui.button("▶ Afspil video").clicked() {
+            if ui.button(tr!("▶ Afspil video", "▶ Play video")).clicked() {
                 entry.open(&key, allow_hw, &gpu_name);
             }
             return;
@@ -558,11 +558,11 @@ impl MediaStore {
         }
         ui.horizontal(|ui| {
             let label = if entry.playing {
-                "⏸ Pause"
+                tr!("⏸ Pause", "⏸ Pause")
             } else if entry.eof {
-                "↻ Start forfra"
+                tr!("↻ Start forfra", "↻ Start over")
             } else {
-                "▶ Afspil"
+                tr!("▶ Afspil", "▶ Play")
             };
             if ui.button(label).clicked() {
                 entry.toggle(&key, allow_hw, &gpu_name);
@@ -573,9 +573,9 @@ impl MediaStore {
                 format_time(entry.duration_ms as i64)
             ));
             ui.weak(if entry.hardware {
-                "GPU-afkodning: ja"
+                tr!("GPU-afkodning: ja", "GPU decoding: yes")
             } else {
-                "GPU-afkodning: nej (software)"
+                tr!("GPU-afkodning: nej (software)", "GPU decoding: no (software)")
             });
         });
     }
@@ -599,8 +599,8 @@ fn load_image_scaled(
         .into_dimensions()
         .map_err(|e| e.to_string())?;
     if !crate::images::image_within_limits(dims.0, dims.1) {
-        return Err(format!(
-            "billedet er for stort ({}x{} pixel)",
+        return Err(tr_fmt!(
+            "billedet er for stort ({}x{} pixel)", "the image is too large ({}x{} pixels)",
             dims.0, dims.1
         ));
     }
@@ -1026,7 +1026,7 @@ mod win {
                             diag.push_str("valgt=software ");
                             reader_and_hw = Some((r, false));
                         }
-                        Err(e) => return Err(format!("åbn video: {e} ({diag})")),
+                        Err(e) => return Err(tr_fmt!("åbn video: {e} ({diag})", "open video: {e} ({diag})")),
                     }
                 }
                 let (reader, d3d_enabled) = reader_and_hw.unwrap();
@@ -1058,7 +1058,7 @@ mod win {
                         }
                     }
                 }
-                let (format, _mt) = chosen.ok_or("kunne ikke vælge video-outputtype")?;
+                let (format, _mt) = chosen.ok_or(tr!("kunne ikke vælge video-outputtype", "could not select video output type"))?;
 
                 let current = reader
                     .GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
@@ -1069,7 +1069,7 @@ mod win {
                 let width = (frame_size >> 32) as u32;
                 let height = (frame_size & 0xFFFF_FFFF) as u32;
                 if width == 0 || height == 0 {
-                    return Err("video har ukendte dimensioner".to_string());
+                    return Err(tr!("video har ukendte dimensioner", "video has unknown dimensions").to_string());
                 }
 
                 let duration_100ns = reader
@@ -1177,51 +1177,51 @@ mod win {
                     .collect();
                 let mut attrs: Option<IMFAttributes> = None;
                 MFCreateAttributes(&mut attrs, 2)
-                    .map_err(|e| format!("lyd-attrs: {e}"))?;
-                let attrs = attrs.ok_or_else(|| "lyd-attrs mangler".to_string())?;
+                    .map_err(|e| tr_fmt!("lyd-attrs: {e}", "audio attributes: {e}"))?;
+                let attrs = attrs.ok_or_else(|| tr!("lyd-attrs mangler", "audio attributes are missing").to_string())?;
                 let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attrs)
-                    .map_err(|e| format!("åbn lyd: {e}"))?;
+                    .map_err(|e| tr_fmt!("åbn lyd: {e}", "open audio: {e}"))?;
                 reader
                     .SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
-                    .map_err(|e| format!("lyd stream-valg: {e}"))?;
+                    .map_err(|e| tr_fmt!("lyd stream-valg: {e}", "audio stream selection: {e}"))?;
                 reader
                     .SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, true)
-                    .map_err(|e| format!("lyd stream-valg: {e}"))?;
-                let out_type = MFCreateMediaType().map_err(|e| format!("lyd-type: {e}"))?;
+                    .map_err(|e| tr_fmt!("lyd stream-valg: {e}", "audio stream selection: {e}"))?;
+                let out_type = MFCreateMediaType().map_err(|e| tr_fmt!("lyd-type: {e}", "audio type: {e}"))?;
                 out_type
                     .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
-                    .map_err(|e| format!("lyd major: {e}"))?;
+                    .map_err(|e| tr_fmt!("lyd major: {e}", "audio major type: {e}"))?;
                 out_type
                     .SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)
-                    .map_err(|e| format!("lyd subtype: {e}"))?;
+                    .map_err(|e| tr_fmt!("lyd subtype: {e}", "audio subtype: {e}"))?;
                 out_type
                     .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels as u32)
-                    .map_err(|e| format!("lyd kanaler: {e}"))?;
+                    .map_err(|e| tr_fmt!("lyd kanaler: {e}", "audio channels: {e}"))?;
                 out_type
                     .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate)
-                    .map_err(|e| format!("lyd rate: {e}"))?;
+                    .map_err(|e| tr_fmt!("lyd rate: {e}", "audio rate: {e}"))?;
                 out_type
                     .SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)
-                    .map_err(|e| format!("lyd bits: {e}"))?;
+                    .map_err(|e| tr_fmt!("lyd bits: {e}", "audio bits: {e}"))?;
                 out_type
                     .SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, (channels as u32) * 2)
-                    .map_err(|e| format!("lyd blok: {e}"))?;
+                    .map_err(|e| tr_fmt!("lyd blok: {e}", "audio block: {e}"))?;
                 out_type
                     .SetUINT32(
                         &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
                         sample_rate * (channels as u32) * 2,
                     )
-                    .map_err(|e| format!("lyd bytes: {e}"))?;
+                    .map_err(|e| tr_fmt!("lyd bytes: {e}", "audio bytes: {e}"))?;
                 reader
                     .SetCurrentMediaType(
                         MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
                         None,
                         &out_type,
                     )
-                    .map_err(|e| format!("lyd-outputtype: {e}"))?;
+                    .map_err(|e| tr_fmt!("lyd-outputtype: {e}", "audio output type: {e}"))?;
                 let current = reader
                     .GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32)
-                    .map_err(|e| format!("lyd-current: {e}"))?;
+                    .map_err(|e| tr_fmt!("lyd-current: {e}", "audio current type: {e}"))?;
                 let rate = current
                     .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
                     .unwrap_or(sample_rate);
@@ -1255,7 +1255,7 @@ mod win {
                             Some(&mut ts),
                             Some(&mut sample),
                         )
-                        .map_err(|e| format!("lyd ReadSample: {e}"))?;
+                        .map_err(|e| tr_fmt!("lyd ReadSample: {e}", "audio ReadSample: {e}"))?;
                     if flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
                         self.eof = true;
                         return Ok(None);
@@ -1268,12 +1268,12 @@ mod win {
                     };
                     let buffer = sample
                         .ConvertToContiguousBuffer()
-                        .map_err(|e| format!("lyd buffer: {e}"))?;
+                        .map_err(|e| tr_fmt!("lyd buffer: {e}", "audio buffer: {e}"))?;
                     let mut ptr: *mut u8 = std::ptr::null_mut();
                     let mut len: u32 = 0;
                     buffer
                         .Lock(&mut ptr, None, Some(&mut len))
-                        .map_err(|e| format!("lyd lock: {e}"))?;
+                        .map_err(|e| tr_fmt!("lyd lock: {e}", "audio lock: {e}"))?;
                     if ptr.is_null() || len == 0 {
                         let _ = buffer.Unlock();
                         continue;
@@ -1306,8 +1306,8 @@ mod win {
         let (w, h) = (width as usize, height as usize);
         let needed = w * h * 4;
         if data.len() < needed {
-            return Err(format!(
-                "for lille billedbuffer: {} bytes, forventede {needed}",
+            return Err(tr_fmt!(
+                "for lille billedbuffer: {} bytes, forventede {needed}", "image buffer too small: {} bytes, expected {needed}",
                 data.len()
             ));
         }
@@ -1331,8 +1331,8 @@ mod win {
         let y_size = w * h;
         let needed = y_size + (w.div_ceil(2)) * 2 * h.div_ceil(2);
         if data.len() < y_size + (w * h) / 2 || data.len() < needed.min(y_size) {
-            return Err(format!(
-                "for lille NV12-buffer: {} bytes, forventede mindst {}",
+            return Err(tr_fmt!(
+                "for lille NV12-buffer: {} bytes, forventede mindst {}", "NV12 buffer too small: {} bytes, expected at least {}",
                 data.len(),
                 y_size + (w * h) / 2
             ));
@@ -1378,7 +1378,7 @@ impl AudioDecoder {
         _sample_rate: u32,
         _channels: u16,
     ) -> Result<AudioDecoder, String> {
-        Err("lyd i video understøttes kun på Windows".to_string())
+        Err(tr!("lyd i video understøttes kun på Windows", "audio in video is only supported on Windows").to_string())
     }
 
     pub fn next_pcm(&mut self) -> Result<Option<Vec<f32>>, String> {
@@ -1396,17 +1396,17 @@ pub struct VideoDecoder {
 #[cfg(not(windows))]
 impl VideoDecoder {
     pub fn open(_path: &Path) -> Result<VideoDecoder, String> {
-        Err("videoafspilning understøttes kun på Windows".to_string())
+        Err(tr!("videoafspilning understøttes kun på Windows", "video playback is only supported on Windows").to_string())
     }
     pub fn open_with_hardware(_path: &Path, _allow_hardware: bool) -> Result<VideoDecoder, String> {
-        Err("videoafspilning understøttes kun på Windows".to_string())
+        Err(tr!("videoafspilning understøttes kun på Windows", "video playback is only supported on Windows").to_string())
     }
     pub fn open_with_gpu(
         _path: &Path,
         _allow_hardware: bool,
         _gpu_name: &str,
     ) -> Result<VideoDecoder, String> {
-        Err("videoafspilning understøttes kun på Windows".to_string())
+        Err(tr!("videoafspilning understøttes kun på Windows", "video playback is only supported on Windows").to_string())
     }
     pub fn next_frame(&mut self) -> Result<Option<DecodedFrame>, String> {
         Ok(None)

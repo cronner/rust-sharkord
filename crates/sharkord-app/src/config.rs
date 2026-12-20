@@ -67,6 +67,10 @@ pub struct Prefs {
     pub mute_stream_audio_by_default: bool,
     pub start_on_channel_list: bool,
     pub language: String,
+    /// True once the user picked a language in settings. Older builds stored
+    /// `"en"` as a default although the UI was always Danish; without this
+    /// flag that old value is reset to Danish on load.
+    pub language_explicit: bool,
     // Remembered last channel / voice channel.
     pub last_channel_id: Option<i64>,
     pub last_voice_channel_id: Option<i64>,
@@ -125,7 +129,8 @@ impl Default for Prefs {
             pause_new_streams_by_default: false,
             mute_stream_audio_by_default: false,
             start_on_channel_list: false,
-            language: "en".to_string(),
+            language: "da".to_string(),
+            language_explicit: false,
             last_channel_id: None,
             last_voice_channel_id: None,
         }
@@ -295,7 +300,17 @@ pub fn load() -> StoredConfig {
     } else {
         "h264".to_string()
     };
+    normalize_language(&mut cfg.prefs);
     cfg
+}
+
+/// Keep only the two supported UI languages and make Danish the default.
+fn normalize_language(prefs: &mut Prefs) {
+    if prefs.language_explicit && prefs.language.eq_ignore_ascii_case("en") {
+        prefs.language = "en".to_string();
+    } else {
+        prefs.language = "da".to_string();
+    }
 }
 
 /// Prepare the token fields for disk. The token is only kept when it could be
@@ -375,6 +390,28 @@ mod compat_tests {
         let cfg: StoredConfig =
             serde_json::from_str(r#"{"base_url": "https://chat.example"}"#).expect("minimal config loads");
         assert_eq!(cfg.prefs, Prefs::default());
+        assert_eq!(cfg.prefs.language, "da");
+    }
+
+    #[test]
+    fn old_default_english_is_reset_to_danish() {
+        let mut prefs = Prefs::default();
+        prefs.language = "en".to_string();
+        prefs.language_explicit = false;
+        normalize_language(&mut prefs);
+        assert_eq!(prefs.language, "da");
+
+        // An explicit English choice is kept.
+        prefs.language = "en".to_string();
+        prefs.language_explicit = true;
+        normalize_language(&mut prefs);
+        assert_eq!(prefs.language, "en");
+
+        // Unsupported languages fall back to Danish.
+        prefs.language = "fr".to_string();
+        prefs.language_explicit = true;
+        normalize_language(&mut prefs);
+        assert_eq!(prefs.language, "da");
     }
 }
 

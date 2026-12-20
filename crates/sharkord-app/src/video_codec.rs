@@ -493,11 +493,11 @@ fn conversion_threads(rows: usize) -> usize {
 /// made 60 fps impossible.
 fn rgba_to_nv12(rgba: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
     if w == 0 || h == 0 {
-        return Err("ugyldig video-størrelse".to_string());
+        return Err(tr!("ugyldig video-størrelse", "invalid video size").to_string());
     }
     if rgba.len() < w * h * 4 {
-        return Err(format!(
-            "RGBA-buffer for lille: {} bytes, forventede {}",
+        return Err(tr_fmt!(
+            "RGBA-buffer for lille: {} bytes, forventede {}", "RGBA buffer too small: {} bytes, expected {}",
             rgba.len(),
             w * h * 4
         ));
@@ -582,13 +582,13 @@ fn rgba_to_nv12(rgba: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
 /// NV12 -> RGBA, fixed-point and split across cores.
 fn nv12_to_rgba(data: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
     if w == 0 || h == 0 {
-        return Err("ugyldig video-størrelse".to_string());
+        return Err(tr!("ugyldig video-størrelse", "invalid video size").to_string());
     }
     let y_size = w * h;
     let needed = y_size + (w / 2) * (h / 2) * 2;
     if data.len() < needed {
-        return Err(format!(
-            "NV12-buffer for lille: {} bytes, forventede {needed}",
+        return Err(tr_fmt!(
+            "NV12-buffer for lille: {} bytes, forventede {needed}", "NV12 buffer too small: {} bytes, expected {needed}",
             data.len()
         ));
     }
@@ -637,8 +637,8 @@ fn nv12_to_rgba(data: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
 fn rgb32_to_rgba(data: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
     let needed = w * h * 4;
     if data.len() < needed {
-        return Err(format!(
-            "RGB32-buffer for lille: {} bytes, forventede {needed}",
+        return Err(tr_fmt!(
+            "RGB32-buffer for lille: {} bytes, forventede {needed}", "RGB32 buffer too small: {} bytes, expected {needed}",
             data.len()
         ));
     }
@@ -889,9 +889,9 @@ unsafe fn take_async_event(
     loop {
         match events.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
             Ok(ev) => {
-                let typ = ev.GetType().map_err(|e| format!("hændelse: {e}"))?;
+                let typ = ev.GetType().map_err(|e| tr_fmt!("hændelse: {e}", "event: {e}"))?;
                 if typ == MEError.0 as u32 {
-                    return Err("media-hændelse meldte fejl".to_string());
+                    return Err(tr!("media-hændelse meldte fejl", "media event reported an error").to_string());
                 }
                 if typ == wanted {
                     count += 1;
@@ -1014,7 +1014,7 @@ impl H264Encoder {
         let width = width & !1;
         let height = height & !1;
         if width < 16 || height < 16 {
-            return Err("ugyldig video-størrelse".to_string());
+            return Err(tr!("ugyldig video-størrelse", "invalid video size").to_string());
         }
         let fps = fps.max(1);
         unsafe {
@@ -1051,7 +1051,7 @@ impl H264Encoder {
             ) {
                 candidates.push((a, false));
             }
-            let mut last_err = format!("ingen {}-encoder fundet", codec.label());
+            let mut last_err = tr_fmt!("ingen {}-encoder fundet", "no {} encoder found", codec.label());
             // Open the first candidate that accepts the media types. Its
             // output is validated on the first real frame (see `encode_nv12`),
             // so no synthetic frame is consumed here: encoders that only make
@@ -1076,8 +1076,8 @@ impl H264Encoder {
                     Err(e) => last_err = format!("{label} MFT #{idx}: {e}"),
                 }
             }
-            Err(format!(
-                "kunne ikke åbne {}-encoder: {last_err}",
+            Err(tr_fmt!(
+                "kunne ikke åbne {}-encoder: {last_err}", "could not open {} encoder: {last_err}",
                 codec.label()
             ))
         }
@@ -1153,8 +1153,8 @@ impl H264Encoder {
         force_keyframe: bool,
     ) -> Result<Vec<EncodedAu>, String> {
         if width != self.width || height != self.height {
-            return Err(format!(
-                "ramme er {}x{}, encoder er sat til {}x{}",
+            return Err(tr_fmt!(
+                "ramme er {}x{}, encoder er sat til {}x{}", "frame is {}x{}, encoder is set to {}x{}",
                 width, height, self.width, self.height
             ));
         }
@@ -1192,8 +1192,8 @@ impl H264Encoder {
     ) -> Result<Vec<EncodedAu>, String> {
         let needed = (self.width as usize * self.height as usize * 3) / 2;
         if nv12.len() < needed {
-            return Err(format!(
-                "NV12-buffer for lille: {} bytes, forventede {needed}",
+            return Err(tr_fmt!(
+                "NV12-buffer for lille: {} bytes, forventede {needed}", "NV12 buffer too small: {} bytes, expected {needed}",
                 nv12.len()
             ));
         }
@@ -1207,7 +1207,7 @@ impl H264Encoder {
                 if self.pending_frames <= 8 {
                     return Ok(out);
                 }
-                self.reject_active("encoderen gav ingen billeder")?;
+                self.reject_active(tr!("encoderen gav ingen billeder", "the encoder produced no pictures"))?;
                 continue;
             }
             if self.first_keyframe_ok(&out) {
@@ -1216,7 +1216,7 @@ impl H264Encoder {
             }
             // Garbage output or no keyframe: try the next candidate and
             // encode this same frame on it.
-            self.reject_active("encoderen gav ugyldig video eller intet keyframe")?;
+            self.reject_active(tr!("encoderen gav ugyldig video eller intet keyframe", "the encoder produced invalid video or no keyframe"))?;
         }
     }
 
@@ -1252,8 +1252,8 @@ impl H264Encoder {
                 Err(e) => last_err = format!("{label} MFT #{idx}: {e}"),
             }
         }
-        Err(format!(
-            "ingen brugbar {}-encoder ({last_err})",
+        Err(tr_fmt!(
+            "ingen brugbar {}-encoder ({last_err})", "no usable {} encoder ({last_err})",
             self.codec.label()
         ))
     }
@@ -1549,7 +1549,7 @@ unsafe fn configure_encoder(
         }
     }
     if !configured {
-        return Err(format!("kunne ikke sætte medie-typer: {last_err}"));
+        return Err(tr_fmt!("kunne ikke sætte medie-typer: {last_err}", "could not set media types: {last_err}"));
     }
     let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
@@ -1866,10 +1866,10 @@ impl H264Decoder {
             }
             let (transform, fmt, hw_used, is_async) = chosen.ok_or_else(|| {
                 if last_err.is_empty() {
-                    format!("kunne ikke oprette {}-decoder", codec.label())
+                    tr_fmt!("kunne ikke oprette {}-decoder", "could not create {} decoder", codec.label())
                 } else {
-                    format!(
-                        "kunne ikke oprette {}-decoder: {last_err}",
+                    tr_fmt!(
+                        "kunne ikke oprette {}-decoder: {last_err}", "could not create {} decoder: {last_err}",
                         codec.label()
                     )
                 }
@@ -2091,7 +2091,7 @@ unsafe fn set_decoder_output_type_with_size(
             Err(e) => return Err(format!("SetOutputType: {e}")),
         }
     }
-    Err("ingen NV12-outputtype fra video-decoder".to_string())
+    Err(tr!("ingen NV12-outputtype fra video-decoder", "no NV12 output type from video decoder").to_string())
 }
 
 unsafe fn set_decoder_output_type(transform: &IMFTransform, codec: VideoCodec) -> Result<DecodeOut, String> {
@@ -2444,13 +2444,13 @@ pub fn list_capture_targets() -> Vec<CaptureTargetInfo> {
                     CaptureTarget::Monitor(m.hmon)
                 };
                 let subtitle = if m.primary {
-                    format!("Hovedskærm · {w}×{h}")
+                    tr_fmt!("Hovedskærm · {w}×{h}", "Main screen · {w}×{h}")
                 } else {
-                    format!("Skærm · {w}×{h}")
+                    tr_fmt!("Skærm · {w}×{h}", "Screen · {w}×{h}")
                 };
                 CaptureTargetInfo {
                     target,
-                    title: format!("Skærm {}", i + 1),
+                    title: tr_fmt!("Skærm {}", "Screen {}", i + 1),
                     subtitle,
                 }
             })
@@ -2458,8 +2458,8 @@ pub fn list_capture_targets() -> Vec<CaptureTargetInfo> {
         if out.is_empty() {
             out.push(CaptureTargetInfo {
                 target: CaptureTarget::Monitor(0),
-                title: "Skærm 1".to_string(),
-                subtitle: "Hovedskærm".to_string(),
+                title: tr!("Skærm 1", "Screen 1").to_string(),
+                subtitle: tr!("Hovedskærm", "Main screen").to_string(),
             });
         }
         let mut windows = WindowList {
@@ -2499,7 +2499,7 @@ unsafe fn read_dib(screen_dc: HDC, bitmap: HBITMAP, sw: u32, sh: u32) -> Result<
         DIB_RGB_COLORS,
     );
     if lines == 0 {
-        return Err("GetDIBits fejlede".to_string());
+        return Err(tr!("GetDIBits fejlede", "GetDIBits failed").to_string());
     }
     Ok(bgra)
 }
@@ -2645,16 +2645,16 @@ fn fit_capture_dims(sw: u32, sh: u32, max_w: u32, max_h: u32) -> (u32, u32) {
 /// across cores. One pass straight from the captured pixels.
 fn bgra_to_nv12(bgra: &[u8], pitch: usize, w: usize, h: usize) -> Result<Vec<u8>, String> {
     if w == 0 || h == 0 {
-        return Err("ugyldig video-størrelse".to_string());
+        return Err(tr!("ugyldig video-størrelse", "invalid video size").to_string());
     }
     if w % 2 != 0 || h % 2 != 0 {
-        return Err(format!("NV12 kræver lige størrelse, fik {w}x{h}"));
+        return Err(tr_fmt!("NV12 kræver lige størrelse, fik {w}x{h}", "NV12 requires an even size, got {w}x{h}"));
     }
     let row_bytes = w * 4;
     let pitch = pitch.max(row_bytes);
     if bgra.len() < pitch * (h - 1) + row_bytes {
-        return Err(format!(
-            "BGRA-buffer for lille: {} bytes",
+        return Err(tr_fmt!(
+            "BGRA-buffer for lille: {} bytes", "BGRA buffer too small: {} bytes",
             bgra.len()
         ));
     }
@@ -2743,14 +2743,14 @@ fn bgra_to_nv12_scaled_pitch(
     max_h: u32,
 ) -> Result<(Vec<u8>, u32, u32), String> {
     if sw == 0 || sh == 0 {
-        return Err("ugyldig video-størrelse".to_string());
+        return Err(tr!("ugyldig video-størrelse", "invalid video size").to_string());
     }
     let sw_u = sw as usize;
     let sh_u = sh as usize;
     let row_bytes = sw_u * 4;
     let pitch = pitch.max(row_bytes);
     if bgra.len() < pitch.saturating_mul(sh_u - 1) + row_bytes {
-        return Err("BGRA-buffer for lille".to_string());
+        return Err(tr!("BGRA-buffer for lille", "BGRA buffer too small").to_string());
     }
     let (out_w, out_h) = fit_capture_dims(sw, sh, max_w, max_h);
     let ow = out_w as usize;
@@ -2946,7 +2946,7 @@ fn make_captured_from_rgba(
     preview: bool,
 ) -> Result<CapturedVideo, String> {
     if w < 2 || h < 2 {
-        return Err(format!("ugyldig video-størrelse: {w}x{h}"));
+        return Err(tr_fmt!("ugyldig video-størrelse: {w}x{h}", "invalid video size: {w}x{h}"));
     }
     let (ew, eh) = (w & !1, h & !1);
     let padded = if ew != w || eh != h {
@@ -3001,7 +3001,7 @@ unsafe fn capture_monitor(
         )
         .as_bool()
         {
-            return Err("kunne ikke læse skærmen".to_string());
+            return Err(tr!("kunne ikke læse skærmen", "could not read the screen").to_string());
         }
         let r = mi.monitorInfo.rcMonitor;
         (
@@ -3016,22 +3016,22 @@ unsafe fn capture_monitor(
         (0, 0, sw.max(0) as u32, sh.max(0) as u32)
     };
     if sw == 0 || sh == 0 {
-        return Err("kunne ikke læse skærmstørrelse".to_string());
+        return Err(tr!("kunne ikke læse skærmstørrelse", "could not read the screen size").to_string());
     }
     let screen_dc: HDC = GetDC(HWND(ptr::null_mut()));
     if screen_dc.0.is_null() {
-        return Err("GetDC fejlede".to_string());
+        return Err(tr!("GetDC fejlede", "GetDC failed").to_string());
     }
     let mem_dc = CreateCompatibleDC(screen_dc);
     if mem_dc.0.is_null() {
         ReleaseDC(HWND(ptr::null_mut()), screen_dc);
-        return Err("CreateCompatibleDC fejlede".to_string());
+        return Err(tr!("CreateCompatibleDC fejlede", "CreateCompatibleDC failed").to_string());
     }
     let bitmap = CreateCompatibleBitmap(screen_dc, sw as i32, sh as i32);
     if bitmap.0.is_null() {
         let _ = DeleteDC(mem_dc);
         ReleaseDC(HWND(ptr::null_mut()), screen_dc);
-        return Err("CreateCompatibleBitmap fejlede".to_string());
+        return Err(tr!("CreateCompatibleBitmap fejlede", "CreateCompatibleBitmap failed").to_string());
     }
     let old = SelectObject(mem_dc, bitmap);
     let rop = windows::Win32::Graphics::Gdi::ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0);
@@ -3040,7 +3040,7 @@ unsafe fn capture_monitor(
     let dib = if blt.is_ok() {
         read_dib(screen_dc, bitmap, sw, sh)
     } else {
-        Err(format!("BitBlt fejlede: {:?}", blt.err()))
+        Err(tr_fmt!("BitBlt fejlede: {:?}", "BitBlt failed: {:?}", blt.err()))
     };
     let _ = DeleteObject(bitmap);
     let _ = DeleteDC(mem_dc);
@@ -3056,32 +3056,32 @@ unsafe fn capture_window(
 ) -> Result<(Vec<u8>, u32, u32), String> {
     let hwnd = HWND(hwnd_raw as *mut c_void);
     if !IsWindow(hwnd).as_bool() {
-        return Err("vinduet findes ikke længere".to_string());
+        return Err(tr!("vinduet findes ikke længere", "the window no longer exists").to_string());
     }
     if IsIconic(hwnd).as_bool() {
-        return Err("vinduet er minimeret".to_string());
+        return Err(tr!("vinduet er minimeret", "the window is minimized").to_string());
     }
     let mut rect = RECT::default();
-    GetWindowRect(hwnd, &mut rect).map_err(|e| format!("GetWindowRect fejlede: {e}"))?;
+    GetWindowRect(hwnd, &mut rect).map_err(|e| tr_fmt!("GetWindowRect fejlede: {e}", "GetWindowRect failed: {e}"))?;
     let sw = (rect.right - rect.left).max(0) as u32;
     let sh = (rect.bottom - rect.top).max(0) as u32;
     if sw < 16 || sh < 16 {
-        return Err("vinduet er for lille".to_string());
+        return Err(tr!("vinduet er for lille", "the window is too small").to_string());
     }
     let screen_dc = GetDC(HWND(ptr::null_mut()));
     if screen_dc.0.is_null() {
-        return Err("GetDC fejlede".to_string());
+        return Err(tr!("GetDC fejlede", "GetDC failed").to_string());
     }
     let mem_dc = CreateCompatibleDC(screen_dc);
     if mem_dc.0.is_null() {
         ReleaseDC(HWND(ptr::null_mut()), screen_dc);
-        return Err("CreateCompatibleDC fejlede".to_string());
+        return Err(tr!("CreateCompatibleDC fejlede", "CreateCompatibleDC failed").to_string());
     }
     let bitmap = CreateCompatibleBitmap(screen_dc, sw as i32, sh as i32);
     if bitmap.0.is_null() {
         let _ = DeleteDC(mem_dc);
         ReleaseDC(HWND(ptr::null_mut()), screen_dc);
-        return Err("CreateCompatibleBitmap fejlede".to_string());
+        return Err(tr!("CreateCompatibleBitmap fejlede", "CreateCompatibleBitmap failed").to_string());
     }
     let old = SelectObject(mem_dc, bitmap);
     let rop = windows::Win32::Graphics::Gdi::ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0);
@@ -3122,7 +3122,7 @@ unsafe fn capture_window(
     let _ = DeleteObject(bitmap);
     let _ = DeleteDC(mem_dc);
     ReleaseDC(HWND(ptr::null_mut()), screen_dc);
-    let bgra = dib.ok_or_else(|| "kunne ikke fange vinduet".to_string())?;
+    let bgra = dib.ok_or_else(|| tr!("kunne ikke fange vinduet", "could not capture the window").to_string())?;
     Ok(bgra_to_rgba_scaled(&bgra, sw, sh, max_w, max_h))
 }
 
@@ -3190,7 +3190,7 @@ impl DxgiGrabber {
             }
             let (adapter, output) = chosen
                 .or(first_attached)
-                .ok_or_else(|| "fant ingen skærm til DXGI".to_string())?;
+                .ok_or_else(|| tr!("fant ingen skærm til DXGI", "found no screen for DXGI").to_string())?;
             let out_desc = output
                 .GetDesc()
                 .map_err(|e| format!("DXGI-skærminfo: {e}"))?;
@@ -3199,7 +3199,7 @@ impl DxgiGrabber {
             let height = (out_desc.DesktopCoordinates.bottom - out_desc.DesktopCoordinates.top)
                 .max(0) as u32;
             if width == 0 || height == 0 {
-                return Err("skærmen har ingen størrelse".to_string());
+                return Err(tr!("skærmen har ingen størrelse", "the screen has no size").to_string());
             }
             let mut device: Option<ID3D11Device> = None;
             let mut context: Option<ID3D11DeviceContext> = None;
@@ -3219,8 +3219,8 @@ impl DxgiGrabber {
                 Some(&mut context),
             )
             .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
-            let device = device.ok_or_else(|| "D3D11 gav ingen enhed".to_string())?;
-            let context = context.ok_or_else(|| "D3D11 gav ingen context".to_string())?;
+            let device = device.ok_or_else(|| tr!("D3D11 gav ingen enhed", "D3D11 returned no device").to_string())?;
+            let context = context.ok_or_else(|| tr!("D3D11 gav ingen context", "D3D11 returned no context").to_string())?;
             let output1: IDXGIOutput1 = output
                 .cast()
                 .map_err(|e| format!("DXGI-output: {e}"))?;
@@ -3246,7 +3246,7 @@ impl DxgiGrabber {
             device
                 .CreateTexture2D(&staging_desc, None, Some(&mut staging))
                 .map_err(|e| format!("CreateTexture2D: {e}"))?;
-            let staging = staging.ok_or_else(|| "ingen staging-tekstur".to_string())?;
+            let staging = staging.ok_or_else(|| tr!("ingen staging-tekstur", "no staging texture").to_string())?;
             let staging_res: ID3D11Resource = staging
                 .cast()
                 .map_err(|e| format!("staging-resource: {e}"))?;
@@ -3279,7 +3279,7 @@ impl DxgiGrabber {
                 Ok(()) => {
                     let copied = (|| -> Result<(), String> {
                         let resource =
-                            resource.ok_or_else(|| "DXGI gav ingen ressource".to_string())?;
+                            resource.ok_or_else(|| tr!("DXGI gav ingen ressource", "DXGI returned no resource").to_string())?;
                         let tex: ID3D11Texture2D = resource
                             .cast()
                             .map_err(|e| format!("DXGI-tekstur: {e}"))?;
@@ -3294,7 +3294,7 @@ impl DxgiGrabber {
                 }
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => continue,
                 Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
-                    return Err("skærmadgang mistet (DXGI)".to_string())
+                    return Err(tr!("skærmadgang mistet (DXGI)", "screen access lost (DXGI)").to_string())
                 }
                 Err(e) => return Err(format!("AcquireNextFrame: {e}")),
             }
@@ -3380,7 +3380,7 @@ impl DxgiGrabber {
             let frame = self
                 .last_frame
                 .as_ref()
-                .ok_or_else(|| "kunne ikke hente et skærmbillede (DXGI)".to_string())?
+                .ok_or_else(|| tr!("kunne ikke hente et skærmbillede (DXGI)", "could not grab a screen picture (DXGI)").to_string())?
                 .clone();
             Ok((frame, self.last_w, self.last_h))
         }
@@ -3431,7 +3431,7 @@ impl DxgiGrabber {
             let frame = self
                 .last_frame
                 .as_ref()
-                .ok_or_else(|| "kunne ikke hente et skærmbillede (DXGI)".to_string())?
+                .ok_or_else(|| tr!("kunne ikke hente et skærmbillede (DXGI)", "could not grab a screen picture (DXGI)").to_string())?
                 .clone();
             Ok((frame, self.last_w, self.last_h))
         }
@@ -3477,14 +3477,14 @@ impl WindowGrabber {
             Self::Dxgi { grabber, hwnd } => unsafe {
                 let hwnd_w = HWND(*hwnd as *mut c_void);
                 if !IsWindow(hwnd_w).as_bool() {
-                    return Err("vinduet findes ikke længere".to_string());
+                    return Err(tr!("vinduet findes ikke længere", "the window no longer exists").to_string());
                 }
                 if IsIconic(hwnd_w).as_bool() {
-                    return Err("vinduet er minimeret".to_string());
+                    return Err(tr!("vinduet er minimeret", "the window is minimized").to_string());
                 }
                 let mut rect = RECT::default();
                 GetWindowRect(hwnd_w, &mut rect)
-                    .map_err(|e| format!("GetWindowRect fejlede: {e}"))?;
+                    .map_err(|e| tr_fmt!("GetWindowRect fejlede: {e}", "GetWindowRect failed: {e}"))?;
                 let (mx, my) = grabber.desktop_origin();
                 let (mw, mh) = grabber.dimensions();
                 let left = rect.left.max(mx);
@@ -3492,7 +3492,7 @@ impl WindowGrabber {
                 let right = rect.right.min(mx + mw as i32);
                 let bottom = rect.bottom.min(my + mh as i32);
                 if right - left < 2 || bottom - top < 2 {
-                    return Err("vinduet er uden for skærmen".to_string());
+                    return Err(tr!("vinduet er uden for skærmen", "the window is outside the screen").to_string());
                 }
                 grabber.capture_region_arc(
                     (left - mx) as u32,
@@ -3663,7 +3663,7 @@ impl ScreenGrabber {
                 )
                 .as_bool()
                 {
-                    return Err("kunne ikke læse skærmen".to_string());
+                    return Err(tr!("kunne ikke læse skærmen", "could not read the screen").to_string());
                 }
                 let r = mi.monitorInfo.rcMonitor;
                 (
@@ -3678,16 +3678,16 @@ impl ScreenGrabber {
                 (0, 0, sw.max(0) as u32, sh.max(0) as u32)
             };
             if sw == 0 || sh == 0 {
-                return Err("kunne ikke læse skærmstørrelse".to_string());
+                return Err(tr!("kunne ikke læse skærmstørrelse", "could not read the screen size").to_string());
             }
             let screen_dc = GetDC(HWND(ptr::null_mut()));
             if screen_dc.0.is_null() {
-                return Err("GetDC fejlede".to_string());
+                return Err(tr!("GetDC fejlede", "GetDC failed").to_string());
             }
             let mem_dc = CreateCompatibleDC(screen_dc);
             if mem_dc.0.is_null() {
                 ReleaseDC(HWND(ptr::null_mut()), screen_dc);
-                return Err("CreateCompatibleDC fejlede".to_string());
+                return Err(tr!("CreateCompatibleDC fejlede", "CreateCompatibleDC failed").to_string());
             }
             let mut bmi = BITMAPINFO::default();
             bmi.bmiHeader = BITMAPINFOHEADER {
@@ -3716,7 +3716,7 @@ impl ScreenGrabber {
                 Err(e) => {
                     let _ = DeleteDC(mem_dc);
                     ReleaseDC(HWND(ptr::null_mut()), screen_dc);
-                    return Err(format!("CreateDIBSection fejlede: {e}"));
+                    return Err(tr_fmt!("CreateDIBSection fejlede: {e}", "CreateDIBSection failed: {e}"));
                 }
             };
             let old_bitmap = SelectObject(mem_dc, bitmap);
@@ -3760,7 +3760,7 @@ impl ScreenGrabber {
                 rop,
             );
             if blt.is_err() {
-                return Err(format!("BitBlt fejlede: {:?}", blt.err()));
+                return Err(tr_fmt!("BitBlt fejlede: {:?}", "BitBlt failed: {:?}", blt.err()));
             }
             let len = self.width as usize * self.height as usize * 4;
             let bgra = std::slice::from_raw_parts(self.bits, len);
@@ -3794,7 +3794,7 @@ impl ScreenGrabber {
                 rop,
             );
             if blt.is_err() {
-                return Err(format!("BitBlt fejlede: {:?}", blt.err()));
+                return Err(tr_fmt!("BitBlt fejlede: {:?}", "BitBlt failed: {:?}", blt.err()));
             }
             let len = self.width as usize * self.height as usize * 4;
             let bgra = std::slice::from_raw_parts(self.bits, len);
@@ -3904,7 +3904,7 @@ pub fn list_cameras() -> Vec<String> {
                         Some(String::from_utf16_lossy(&buf[..n]))
                     })
                     .filter(|n| !n.is_empty())
-                    .unwrap_or_else(|| format!("Kamera {}", i + 1));
+                    .unwrap_or_else(|| tr_fmt!("Kamera {}", "Camera {}", i + 1));
                 names.push(name);
             }
         }
@@ -3934,7 +3934,7 @@ impl CameraCapture {
             let _ = CoInitializeEx(None::<*const c_void>, COINIT_MULTITHREADED);
             let mut attrs: Option<IMFAttributes> = None;
             MFCreateAttributes(&mut attrs, 2).map_err(|e| format!("MFCreateAttributes: {e}"))?;
-            let attrs = attrs.ok_or("MFCreateAttributes gav null")?;
+            let attrs = attrs.ok_or(tr!("MFCreateAttributes gav null", "MFCreateAttributes returned null"))?;
             attrs
                 .SetGUID(
                     &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
@@ -3949,7 +3949,7 @@ impl CameraCapture {
                 if !devices.is_null() {
                     CoTaskMemFree(Some(devices as *const c_void));
                 }
-                return Err("ingen kamera fundet".to_string());
+                return Err(tr!("ingen kamera fundet", "no camera found").to_string());
             }
             let activate = {
                 let list = std::slice::from_raw_parts(devices, count as usize);
@@ -3959,16 +3959,16 @@ impl CameraCapture {
             };
             CoTaskMemFree(Some(devices as *const c_void));
             let Some(activate) = activate else {
-                return Err("kamera kunne ikke åbnes".to_string());
+                return Err(tr!("kamera kunne ikke åbnes", "could not open the camera").to_string());
             };
             let source: IMFMediaSource = activate
                 .ActivateObject()
-                .map_err(|e| format!("aktiver kamera: {e}"))?;
+                .map_err(|e| tr_fmt!("aktiver kamera: {e}", "activate camera: {e}"))?;
 
             let mut r_attrs: Option<IMFAttributes> = None;
             MFCreateAttributes(&mut r_attrs, 2)
                 .map_err(|e| format!("MFCreateAttributes: {e}"))?;
-            let r_attrs = r_attrs.ok_or("MFCreateAttributes gav null")?;
+            let r_attrs = r_attrs.ok_or(tr!("MFCreateAttributes gav null", "MFCreateAttributes returned null"))?;
             let _ = r_attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
             let reader = MFCreateSourceReaderFromMediaSource(&source, &r_attrs)
                 .map_err(|e| format!("MFCreateSourceReaderFromMediaSource: {e}"))?;
@@ -4018,7 +4018,7 @@ impl CameraCapture {
                 }
             }
             let Some(nv12) = chosen else {
-                return Err(format!("kunne ikke vælge kamerastream: {last_err}"));
+                return Err(tr_fmt!("kunne ikke vælge kamerastream: {last_err}", "could not select camera stream: {last_err}"));
             };
             let current = reader
                 .GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
@@ -4029,11 +4029,11 @@ impl CameraCapture {
             let width = (size >> 32) as u32;
             let height = (size & 0xFFFF_FFFF) as u32;
             if width < 16 || height < 16 {
-                return Err(format!("ugyldig kamerastørrelse {width}x{height}"));
+                return Err(tr_fmt!("ugyldig kamerastørrelse {width}x{height}", "invalid camera size {width}x{height}"));
             }
             if width % 2 == 1 || height % 2 == 1 {
-                return Err(format!(
-                    "kameraets størrelse {width}x{height} kan ikke kodes som H.264"
+                return Err(tr_fmt!(
+                    "kameraets størrelse {width}x{height} kan ikke kodes som H.264", "the camera size {width}x{height} cannot be encoded as H.264"
                 ));
             }
             Ok(CameraCapture {

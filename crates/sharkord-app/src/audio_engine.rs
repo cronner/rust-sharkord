@@ -263,7 +263,7 @@ fn choose_input(device: &cpal::Device) -> Result<(SampleFormat, u32, u16), Strin
     }
     let def = device
         .default_input_config()
-        .map_err(|e| format!("kunne ikke læse mikrofonopsætning: {e}"))?;
+        .map_err(|e| tr_fmt!("kunne ikke læse mikrofonopsætning: {e}", "could not read microphone configuration: {e}"))?;
     Ok((def.sample_format(), def.sample_rate().0, def.channels()))
 }
 
@@ -299,7 +299,7 @@ pub fn start_mic(
                 })
                 .or_else(|| host.default_input_device());
             let Some(device) = device else {
-                let _ = ready_tx.send(Err("ingen mikrofon fundet".to_string()));
+                let _ = ready_tx.send(Err(tr!("ingen mikrofon fundet", "no microphone found").to_string()));
                 return;
             };
             let (format, rate, channels) = match choose_input(&device) {
@@ -324,7 +324,7 @@ pub fn start_mic(
             let mut encoder = match encoder {
                 Ok(e) => e,
                 Err(e) => {
-                    let _ = ready_tx.send(Err(format!("opus-koder fejl: {e}")));
+                    let _ = ready_tx.send(Err(tr_fmt!("opus-koder fejl: {e}", "Opus encoder error: {e}")));
                     return;
                 }
             };
@@ -490,8 +490,8 @@ pub fn start_mic(
                     )
                 }
                 other => {
-                    let _ = ready_tx.send(Err(format!(
-                        "mikrofonens sampleformat understøttes ikke: {other:?}"
+                    let _ = ready_tx.send(Err(tr_fmt!(
+                        "mikrofonens sampleformat understøttes ikke: {other:?}", "microphone sample format is not supported: {other:?}"
                     )));
                     return;
                 }
@@ -499,12 +499,12 @@ pub fn start_mic(
             let stream = match stream {
                 Ok(s) => s,
                 Err(e) => {
-                    let _ = ready_tx.send(Err(format!("kunne ikke åbne mikrofon: {e}")));
+                    let _ = ready_tx.send(Err(tr_fmt!("kunne ikke åbne mikrofon: {e}", "could not open microphone: {e}")));
                     return;
                 }
             };
             if let Err(e) = stream.play() {
-                let _ = ready_tx.send(Err(format!("kunne ikke starte mikrofon: {e}")));
+                let _ = ready_tx.send(Err(tr_fmt!("kunne ikke starte mikrofon: {e}", "could not start microphone: {e}")));
                 return;
             }
             let _ = ready_tx.send(Ok(()));
@@ -514,7 +514,7 @@ pub fn start_mic(
             }
             drop(stream);
         })
-        .map_err(|e| format!("kunne ikke starte mikrofontråd: {e}"))?;
+        .map_err(|e| tr_fmt!("kunne ikke starte mikrofontråd: {e}", "could not start microphone thread: {e}"))?;
 
     match ready_rx.recv_timeout(Duration::from_secs(5)) {
         Ok(Ok(())) => Ok(MicHandle {
@@ -524,7 +524,7 @@ pub fn start_mic(
             last_error,
         }),
         Ok(Err(e)) => Err(e),
-        Err(_) => Err("mikrofonen svarede ikke".to_string()),
+        Err(_) => Err(tr!("mikrofonen svarede ikke", "the microphone did not respond").to_string()),
     }
 }
 
@@ -556,14 +556,14 @@ impl PcmPlayer {
             .spawn(move || {
                 let host = cpal::default_host();
                 let Some(device) = host.default_output_device() else {
-                    let _ = ready_tx.send(Err("ingen højttaler fundet".to_string()));
+                    let _ = ready_tx.send(Err(tr!("ingen højttaler fundet", "no speaker found").to_string()));
                     return;
                 };
                 let def = match device.default_output_config() {
                     Ok(d) => d,
                     Err(e) => {
-                        let _ = ready_tx.send(Err(format!(
-                            "kunne ikke læse højttaleropsætning: {e}"
+                        let _ = ready_tx.send(Err(tr_fmt!(
+                            "kunne ikke læse højttaleropsætning: {e}", "could not read speaker configuration: {e}"
                         )));
                         return;
                     }
@@ -593,7 +593,7 @@ impl PcmPlayer {
                         }
                     }
                 };
-                let err_fn = |err| eprintln!("video-lydfejl: {err}");
+                let err_fn = |err| eprintln!("{}", tr_fmt!("video-lydfejl: {err}", "video audio error: {err}"));
                 let stream: Result<cpal::Stream, String> = match format {
                     SampleFormat::F32 => device
                         .build_output_stream(
@@ -602,7 +602,7 @@ impl PcmPlayer {
                             err_fn,
                             None,
                         )
-                        .map_err(|e| format!("kunne ikke åbne højttaler: {e}")),
+                        .map_err(|e| tr_fmt!("kunne ikke åbne højttaler: {e}", "could not open speaker: {e}")),
                     SampleFormat::I16 => {
                         let mut scratch: Vec<f32> = Vec::new();
                         device
@@ -618,7 +618,7 @@ impl PcmPlayer {
                                 err_fn,
                                 None,
                             )
-                            .map_err(|e| format!("kunne ikke åbne højttaler: {e}"))
+                            .map_err(|e| tr_fmt!("kunne ikke åbne højttaler: {e}", "could not open speaker: {e}"))
                     }
                     SampleFormat::U16 => {
                         let mut scratch: Vec<f32> = Vec::new();
@@ -635,10 +635,10 @@ impl PcmPlayer {
                                 err_fn,
                                 None,
                             )
-                            .map_err(|e| format!("kunne ikke åbne højttaler: {e}"))
+                            .map_err(|e| tr_fmt!("kunne ikke åbne højttaler: {e}", "could not open speaker: {e}"))
                     }
-                    other => Err(format!(
-                        "højttalerens sampleformat understøttes ikke: {other:?}"
+                    other => Err(tr_fmt!(
+                        "højttalerens sampleformat understøttes ikke: {other:?}", "speaker sample format is not supported: {other:?}"
                     )),
                 };
                 let stream = match stream {
@@ -649,14 +649,14 @@ impl PcmPlayer {
                     }
                 };
                 if let Err(e) = stream.play() {
-                    let _ = ready_tx.send(Err(format!("kunne ikke starte højttaler: {e}")));
+                    let _ = ready_tx.send(Err(tr_fmt!("kunne ikke starte højttaler: {e}", "could not start speaker: {e}")));
                     return;
                 }
                 let _ = ready_tx.send(Ok((rate, channels)));
                 let _ = stop_rx.recv();
                 drop(stream);
             })
-            .map_err(|e| format!("kunne ikke starte video-lydtråd: {e}"))?;
+            .map_err(|e| tr_fmt!("kunne ikke starte video-lydtråd: {e}", "could not start video audio thread: {e}"))?;
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok((rate, channels))) => Ok((
                 PcmPlayer {
@@ -670,7 +670,7 @@ impl PcmPlayer {
                 channels,
             )),
             Ok(Err(e)) => Err(e),
-            Err(_) => Err("højttaleren svarede ikke".to_string()),
+            Err(_) => Err(tr!("højttaleren svarede ikke", "the speaker did not respond").to_string()),
         }
     }
 
@@ -758,14 +758,14 @@ impl AudioPlayer {
                     })
                     .or_else(|| host.default_output_device());
                 let Some(device) = device else {
-                    let _ = ready_tx.send(Err("ingen højttaler fundet".to_string()));
+                    let _ = ready_tx.send(Err(tr!("ingen højttaler fundet", "no speaker found").to_string()));
                     return;
                 };
                 let def = match device.default_output_config() {
                     Ok(d) => d,
                     Err(e) => {
-                        let _ = ready_tx.send(Err(format!(
-                            "kunne ikke læse højttaleropsætning: {e}"
+                        let _ = ready_tx.send(Err(tr_fmt!(
+                            "kunne ikke læse højttaleropsætning: {e}", "could not read speaker configuration: {e}"
                         )));
                         return;
                     }
@@ -866,7 +866,7 @@ impl AudioPlayer {
                 };
 
                 let err_fn = move |err: cpal::StreamError| {
-                    eprintln!("højttalerfejl: {err}");
+                    eprintln!("{}", tr_fmt!("højttalerfejl: {err}", "speaker error: {err}"));
                     if let Ok(mut slot) = error_out.lock() {
                         *slot = Some(err.to_string());
                     }
@@ -879,7 +879,7 @@ impl AudioPlayer {
                             err_fn,
                             None,
                         )
-                        .map_err(|e| format!("kunne ikke åbne højttaler: {e}")),
+                        .map_err(|e| tr_fmt!("kunne ikke åbne højttaler: {e}", "could not open speaker: {e}")),
                     SampleFormat::I16 => {
                         let mut scratch: Vec<f32> = Vec::new();
                         device
@@ -895,7 +895,7 @@ impl AudioPlayer {
                                 err_fn,
                                 None,
                             )
-                            .map_err(|e| format!("kunne ikke åbne højttaler: {e}"))
+                            .map_err(|e| tr_fmt!("kunne ikke åbne højttaler: {e}", "could not open speaker: {e}"))
                     }
                     SampleFormat::U16 => {
                         let mut scratch: Vec<f32> = Vec::new();
@@ -912,10 +912,10 @@ impl AudioPlayer {
                                 err_fn,
                                 None,
                             )
-                            .map_err(|e| format!("kunne ikke åbne højttaler: {e}"))
+                            .map_err(|e| tr_fmt!("kunne ikke åbne højttaler: {e}", "could not open speaker: {e}"))
                     }
-                    other => Err(format!(
-                        "højttalerens sampleformat understøttes ikke: {other:?}"
+                    other => Err(tr_fmt!(
+                        "højttalerens sampleformat understøttes ikke: {other:?}", "speaker sample format is not supported: {other:?}"
                     )),
                 };
                 let stream = match stream {
@@ -926,7 +926,7 @@ impl AudioPlayer {
                     }
                 };
                 if let Err(e) = stream.play() {
-                    let _ = ready_tx.send(Err(format!("kunne ikke starte højttaler: {e}")));
+                    let _ = ready_tx.send(Err(tr_fmt!("kunne ikke starte højttaler: {e}", "could not start speaker: {e}")));
                     return;
                 }
                 let _ = ready_tx.send(Ok(()));
@@ -934,12 +934,12 @@ impl AudioPlayer {
                 let _ = stop_rx.recv();
                 drop(stream);
             })
-            .map_err(|e| format!("kunne ikke starte højttalertråd: {e}"))?;
+            .map_err(|e| tr_fmt!("kunne ikke starte højttalertråd: {e}", "could not start speaker thread: {e}"))?;
 
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(e),
-            Err(_) => return Err("højttaleren svarede ikke".to_string()),
+            Err(_) => return Err(tr!("højttaleren svarede ikke", "the speaker did not respond").to_string()),
         }
 
         let (payload_tx, payload_rx) = mpsc::sync_channel::<(String, Vec<u8>)>(256);
@@ -956,7 +956,7 @@ impl AudioPlayer {
                             match opus::Decoder::new(SAMPLE_RATE, opus::Channels::Mono) {
                                 Ok(d) => e.insert(d),
                                 Err(err) => {
-                                    eprintln!("opus-dekoder fejl: {err}");
+                                    eprintln!("{}", tr_fmt!("opus-dekoder fejl: {err}", "Opus decoder error: {err}"));
                                     continue;
                                 }
                             }
@@ -989,7 +989,7 @@ impl AudioPlayer {
                     }
                 }
             })
-            .map_err(|e| format!("kunne ikke starte dekodertråd: {e}"))?;
+            .map_err(|e| tr_fmt!("kunne ikke starte dekodertråd: {e}", "could not start decoder thread: {e}"))?;
 
         Ok(AudioPlayer {
             payload_tx,

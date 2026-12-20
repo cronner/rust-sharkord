@@ -11,7 +11,7 @@ A native desktop client for [Sharkord](https://github.com/Sharkord), written in 
 - Screen sharing with system audio (WASAPI loopback) and per-app audio capture
 - Codec choice for screen sharing: H.264 or AV1, hardware or software encoding through Windows Media Foundation
 - Server admin views: channels, roles, settings, plugins and plugin catalog
-- Danish UI with short explanations for each setting
+- Danish UI by default with English as an option in settings, and short explanations for each setting
 
 ## Repository layout
 

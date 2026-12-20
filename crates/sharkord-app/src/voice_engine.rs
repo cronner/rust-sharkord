@@ -59,17 +59,17 @@ impl ScreenQuality {
 
     pub fn label(self) -> String {
         match self {
-            ScreenQuality::Low => "Lav (360p, 15 fps)".to_string(),
-            ScreenQuality::Medium => "Mellem (540p, 30 fps)".to_string(),
-            ScreenQuality::High => "Høj (720p, 30 fps)".to_string(),
-            ScreenQuality::Ultra => "Meget høj (1080p, 30 fps)".to_string(),
+            ScreenQuality::Low => tr!("Lav (360p, 15 fps)", "Low (360p, 15 fps)").to_string(),
+            ScreenQuality::Medium => tr!("Mellem (540p, 30 fps)", "Medium (540p, 30 fps)").to_string(),
+            ScreenQuality::High => tr!("Høj (720p, 30 fps)", "High (720p, 30 fps)").to_string(),
+            ScreenQuality::Ultra => tr!("Meget høj (1080p, 30 fps)", "Very high (1080p, 30 fps)").to_string(),
             ScreenQuality::Custom {
                 width,
                 height,
                 fps,
                 bitrate,
-            } => format!(
-                "Brugerdefineret ({}x{}, {} fps, {} kbps)",
+            } => tr_fmt!(
+                "Brugerdefineret ({}x{}, {} fps, {} kbps)", "Custom ({}x{}, {} fps, {} kbps)",
                 width,
                 height,
                 fps,
@@ -595,23 +595,23 @@ fn make_peer(params: &Value, server_hosts: &[std::net::IpAddr]) -> Result<(Peer,
     let local_candidate =
         Candidate::host(local_addr, "udp").map_err(|e| format!("candidate: {e:?}"))?;
     if rtc.add_local_candidate(local_candidate).is_none() {
-        return Err("kunne ikke tilføje lokal kandidat".to_string());
+        return Err(tr!("kunne ikke tilføje lokal kandidat", "could not add local candidate").to_string());
     }
 
     let ice = &params["iceParameters"];
     let creds = IceCreds {
         ufrag: ice["usernameFragment"]
             .as_str()
-            .ok_or("mangler usernameFragment")?
+            .ok_or(tr!("mangler usernameFragment", "missing usernameFragment"))?
             .to_string(),
         pass: ice["password"]
             .as_str()
-            .ok_or("mangler password")?
+            .ok_or(tr!("mangler password", "missing password"))?
             .to_string(),
     };
     let fps = params["dtlsParameters"]["fingerprints"]
         .as_array()
-        .ok_or("mangler dtls fingerprints")?;
+        .ok_or(tr!("mangler dtls fingerprints", "missing DTLS fingerprints"))?;
     let fp = fps
         .iter()
         .find(|f| {
@@ -621,12 +621,12 @@ fn make_peer(params: &Value, server_hosts: &[std::net::IpAddr]) -> Result<(Peer,
                 .unwrap_or(false)
         })
         .or_else(|| fps.first())
-        .ok_or("tomme dtls fingerprints")?;
+        .ok_or(tr!("tomme dtls fingerprints", "empty DTLS fingerprints"))?;
     let hash_func = fp["algorithm"]
         .as_str()
-        .ok_or("mangler fingerprint-algoritme")?
+        .ok_or(tr!("mangler fingerprint-algoritme", "missing fingerprint algorithm"))?
         .to_lowercase();
-    let value = fp["value"].as_str().ok_or("mangler fingerprint-værdi")?;
+    let value = fp["value"].as_str().ok_or(tr!("mangler fingerprint-værdi", "missing fingerprint value"))?;
     let bytes: Vec<u8> = value
         .split(':')
         .map(|h| u8::from_str_radix(h, 16))
@@ -770,7 +770,7 @@ async fn wait_both_connected(
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    Err("WebRTC-transport blev ikke forbundet inden 8 s".to_string())
+    Err(tr!("WebRTC-transport blev ikke forbundet inden 8 s", "WebRTC transport was not connected within 8 s").to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1250,9 +1250,9 @@ impl TransportAccum {
         Self {
             stats: VoiceTransportStats {
                 role: role.to_string(),
-                state: "opretter".to_string(),
-                ice: "afventer".to_string(),
-                dtls: "afventer".to_string(),
+                state: tr!("opretter", "creating").to_string(),
+                ice: tr!("afventer", "waiting").to_string(),
+                dtls: tr!("afventer", "waiting").to_string(),
                 ..Default::default()
             },
             streams: HashMap::new(),
@@ -1286,13 +1286,13 @@ impl TransportAccum {
 
 fn ice_label(state: str0m::IceConnectionState) -> String {
     match format!("{state:?}").as_str() {
-        "New" => "ny",
-        "Checking" => "tjekker",
-        "Connected" | "Completed" => "forbundet",
-        "Disconnected" => "afbrudt",
-        "Failed" => "fejlet",
-        "Closed" => "lukket",
-        _ => "ukendt",
+        "New" => tr!("ny", "new"),
+        "Checking" => tr!("tjekker", "checking"),
+        "Connected" | "Completed" => tr!("forbundet", "connected"),
+        "Disconnected" => tr!("afbrudt", "disconnected"),
+        "Failed" => tr!("fejlet", "failed"),
+        "Closed" => tr!("lukket", "closed"),
+        _ => tr!("ukendt", "unknown"),
     }
     .to_string()
 }
@@ -1440,7 +1440,7 @@ fn media_thread(
             Some(p)
         }
         Err(e) => {
-            let _ = ev_tx.try_send(EngineEvent::Error(format!("højttaler: {e}")));
+            let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!("højttaler: {e}", "speaker: {e}")));
             None
         }
     };
@@ -1452,8 +1452,8 @@ fn media_thread(
 
     let mut audio_tx_state: HashMap<u32, (u64, u32)> = HashMap::new();
     let mut video_tx_state: HashMap<u32, (u64, u32)> = HashMap::new();
-    let mut producer_acc = TransportAccum::new("Producent-transport");
-    let mut consumer_acc = TransportAccum::new("Forbruger-transport");
+    let mut producer_acc = TransportAccum::new(tr!("Producent-transport", "Producer transport"));
+    let mut consumer_acc = TransportAccum::new(tr!("Forbruger-transport", "Consumer transport"));
     let mut stats_dirty = false;
     let mut last_stats_emit: Option<Instant> = None;
     let mut stop = false;
@@ -1464,7 +1464,7 @@ fn media_thread(
     while !stop {
         if let Some(p) = &player {
             if let Some(err) = p.take_error() {
-                let _ = ev_tx.try_send(EngineEvent::Error(format!("højttaler: {err}")));
+                let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!("højttaler: {err}", "speaker: {err}")));
             }
         }
         let mut first = match media_rx.recv_timeout(Duration::from_millis(8)) {
@@ -1600,7 +1600,7 @@ fn media_thread(
         if let Err(e) = pump(&mut producer, now, &mut events) {
             if !producer_pump_failed {
                 producer_pump_failed = true;
-                let _ = ev_tx.try_send(EngineEvent::Error(format!("producent-transport: {e}")));
+                let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!("producent-transport: {e}", "producer transport: {e}")));
             }
         } else {
             producer_pump_failed = false;
@@ -1619,13 +1619,13 @@ fn media_thread(
                     producer_acc.stats.ice = ice_label(st);
                 }
                 Event::Connected => {
-                    producer_acc.stats.state = "forbundet".to_string();
-                    producer_acc.stats.ice = "forbundet".to_string();
-                    producer_acc.stats.dtls = "forbundet".to_string();
+                    producer_acc.stats.state = tr!("forbundet", "connected").to_string();
+                    producer_acc.stats.ice = tr!("forbundet", "connected").to_string();
+                    producer_acc.stats.dtls = tr!("forbundet", "connected").to_string();
                 }
                 Event::Closed => {
-                    producer_acc.stats.state = "lukket".to_string();
-                    producer_acc.stats.dtls = "lukket".to_string();
+                    producer_acc.stats.state = tr!("lukket", "closed").to_string();
+                    producer_acc.stats.dtls = tr!("lukket", "closed").to_string();
                 }
                 Event::KeyframeRequest(req) => {
                     // A viewer asked for a fresh keyframe (RTCP PLI/FIR).
@@ -1641,7 +1641,7 @@ fn media_thread(
         if let Err(e) = pump(&mut consumer, now, &mut events) {
             if !consumer_pump_failed {
                 consumer_pump_failed = true;
-                let _ = ev_tx.try_send(EngineEvent::Error(format!("forbruger-transport: {e}")));
+                let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!("forbruger-transport: {e}", "consumer transport: {e}")));
             }
         } else {
             consumer_pump_failed = false;
@@ -1706,13 +1706,13 @@ fn media_thread(
                     consumer_acc.stats.ice = ice_label(st);
                 }
                 Event::Connected => {
-                    consumer_acc.stats.state = "forbundet".to_string();
-                    consumer_acc.stats.ice = "forbundet".to_string();
-                    consumer_acc.stats.dtls = "forbundet".to_string();
+                    consumer_acc.stats.state = tr!("forbundet", "connected").to_string();
+                    consumer_acc.stats.ice = tr!("forbundet", "connected").to_string();
+                    consumer_acc.stats.dtls = tr!("forbundet", "connected").to_string();
                 }
                 Event::Closed => {
-                    consumer_acc.stats.state = "lukket".to_string();
-                    consumer_acc.stats.dtls = "lukket".to_string();
+                    consumer_acc.stats.state = tr!("lukket", "closed").to_string();
+                    consumer_acc.stats.dtls = tr!("lukket", "closed").to_string();
                 }
                 _ => {}
             }
@@ -1785,8 +1785,8 @@ fn decode_thread(
                     retry_at.insert(key.clone(), Instant::now() + Duration::from_secs(3));
                     if !err_reported {
                         err_reported = true;
-                        let _ = ev_tx.try_send(EngineEvent::Error(format!(
-                            "video-afkoder ({}): {e}",
+                        let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!(
+                            "video-afkoder ({}): {e}", "video decoder ({}): {e}",
                             codec.label()
                         )));
                     }
@@ -1815,8 +1815,8 @@ fn decode_thread(
                 Err(e) => {
                     if !err_reported {
                         err_reported = true;
-                        let _ = ev_tx.try_send(EngineEvent::Error(format!(
-                            "video-afkodning ({}): {e}",
+                        let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!(
+                            "video-afkodning ({}): {e}", "video decoding ({}): {e}",
                             codec.label()
                         )));
                     }
@@ -1845,7 +1845,7 @@ fn capture_thread(
     let mut grabber = match video_codec::CaptureGrabber::new_for_target(target) {
         Ok(g) => g,
         Err(e) => {
-            let _ = ev_tx.try_send(EngineEvent::Error(format!("skærmoptagelse: {e}")));
+            let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!("skærmoptagelse: {e}", "screen capture: {e}")));
             failed.store(true, Ordering::Relaxed);
             return;
         }
@@ -1902,7 +1902,7 @@ fn capture_thread(
                         Ok(e) => encoder = Some(e),
                         Err(e) => {
                             let _ = ev_tx
-                                .try_send(EngineEvent::Error(format!("video-koder: {e}")));
+                                .try_send(EngineEvent::Error(tr_fmt!("video-koder: {e}", "video encoder: {e}")));
                             failed.store(true, Ordering::Relaxed);
                             return;
                         }
@@ -1914,7 +1914,7 @@ fn capture_thread(
             Err(e) => {
                 if !err_reported {
                     err_reported = true;
-                    let _ = ev_tx.try_send(EngineEvent::Error(format!("skærmoptagelse: {e}")));
+                    let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!("skærmoptagelse: {e}", "screen capture: {e}")));
                 }
                 thread::sleep(Duration::from_millis(200));
                 // DXGI loses access when the screen locks, UAC opens, the
@@ -1959,8 +1959,8 @@ fn capture_thread(
                         Err(e) => {
                             if !err_reported {
                                 err_reported = true;
-                                let _ = ev_tx.try_send(EngineEvent::Error(format!(
-                                    "video-kodning: {e}"
+                                let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!(
+                                    "video-kodning: {e}", "video encoding: {e}"
                                 )));
                             }
                         }
@@ -1998,7 +1998,7 @@ fn camera_thread(
     let mut camera = match video_codec::CameraCapture::new_with_index(device_index, width, height, fps) {
         Ok(c) => c,
         Err(e) => {
-            let _ = ev_tx.try_send(EngineEvent::Error(format!("kamera: {e}")));
+            let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!("kamera: {e}", "camera: {e}")));
             failed.store(true, Ordering::Relaxed);
             return;
         }
@@ -2014,7 +2014,7 @@ fn camera_thread(
     ) {
         Ok(e) => e,
         Err(e) => {
-            let _ = ev_tx.try_send(EngineEvent::Error(format!("video-koder: {e}")));
+            let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!("video-koder: {e}", "video encoder: {e}")));
             failed.store(true, Ordering::Relaxed);
             return;
         }
@@ -2054,8 +2054,8 @@ fn camera_thread(
                     Err(e) => {
                         if !err_reported {
                             err_reported = true;
-                            let _ = ev_tx.try_send(EngineEvent::Error(format!(
-                                "kamera-kodning: {e}"
+                            let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!(
+                                "kamera-kodning: {e}", "camera encoding: {e}"
                             )));
                         }
                     }
@@ -2068,7 +2068,7 @@ fn camera_thread(
             }
             Err(e) => {
                 if !err_reported {
-                    let _ = ev_tx.try_send(EngineEvent::Error(format!("kamera: {e}")));
+                    let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!("kamera: {e}", "camera: {e}")));
                 }
                 failed.store(true, Ordering::Relaxed);
                 return;
@@ -2242,7 +2242,7 @@ async fn run(
     frames: Option<SharedFrames>,
 ) -> Result<(), String> {
     str0m::crypto::from_feature_flags().install_process_default();
-    let _ = ev_tx.try_send(EngineEvent::Status("Forbinder stemme...".to_string()));
+    let _ = ev_tx.try_send(EngineEvent::Status(tr!("Forbinder stemme...", "Connecting voice...").to_string()));
 
     if cancel.load(Ordering::SeqCst) {
         return Ok(());
@@ -2250,14 +2250,14 @@ async fn run(
     let pparams = trpc
         .mutate("voice.createProducerTransport", None)
         .await
-        .map_err(|e| format!("producent-transport: {e}"))?;
+        .map_err(|e| tr_fmt!("producent-transport: {e}", "producer transport: {e}"))?;
     if cancel.load(Ordering::SeqCst) {
         return Ok(());
     }
     let cparams = trpc
         .mutate("voice.createConsumerTransport", None)
         .await
-        .map_err(|e| format!("forbruger-transport: {e}"))?;
+        .map_err(|e| tr_fmt!("forbruger-transport: {e}", "consumer transport: {e}"))?;
     if cancel.load(Ordering::SeqCst) {
         return Ok(());
     }
@@ -2305,7 +2305,7 @@ async fn run(
         Some(json!({ "dtlsParameters": dtls_p })),
     )
     .await
-    .map_err(|e| format!("forbind producent-transport: {e}"))?;
+    .map_err(|e| tr_fmt!("forbind producent-transport: {e}", "connect producer transport: {e}"))?;
     if cancel.load(Ordering::SeqCst) {
         return Ok(());
     }
@@ -2314,7 +2314,7 @@ async fn run(
         Some(json!({ "dtlsParameters": dtls_c })),
     )
     .await
-    .map_err(|e| format!("forbind forbruger-transport: {e}"))?;
+    .map_err(|e| tr_fmt!("forbind forbruger-transport: {e}", "connect consumer transport: {e}"))?;
     if cancel.load(Ordering::SeqCst) {
         return Ok(());
     }
@@ -2323,7 +2323,7 @@ async fn run(
     if cancel.load(Ordering::SeqCst) {
         return Ok(());
     }
-    let _ = ev_tx.try_send(EngineEvent::Status("Stemme forbundet".to_string()));
+    let _ = ev_tx.try_send(EngineEvent::Status(tr!("Stemme forbundet", "Voice connected").to_string()));
 
     // Always publish the microphone stream.
     match trpc
@@ -2339,8 +2339,8 @@ async fn run(
     {
         Ok(_) => {}
         Err(e) => {
-            let _ = ev_tx.try_send(EngineEvent::Error(format!(
-                "kunne ikke sende mikrofon: {e}"
+            let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!(
+                "kunne ikke sende mikrofon: {e}", "could not send microphone: {e}"
             )));
         }
     }
@@ -2384,7 +2384,7 @@ async fn run(
         match audio_engine::start_mic(mic_tx, mic_device, mic_filters, initial_mic_muted) {
         Ok(h) => Some(h),
         Err(e) => {
-            let _ = ev_tx.try_send(EngineEvent::Error(format!("mikrofon: {e}")));
+            let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!("mikrofon: {e}", "microphone: {e}")));
             None
         }
     };
@@ -2506,15 +2506,15 @@ async fn run(
                                                         Some(json!({ "kind": "screen_audio" })),
                                                     )
                                                     .await;
-                                                let _ = ev_tx.try_send(EngineEvent::Error(format!(
-                                                    "skærmlyd: {e}"
+                                                let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!(
+                                                    "skærmlyd: {e}", "screen audio: {e}"
                                                 )));
                                             }
                                         }
                                     }
                                     Err(e) => {
-                                        let _ = ev_tx.try_send(EngineEvent::Error(format!(
-                                            "kunne ikke dele skærmlyd: {e}"
+                                        let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!(
+                                            "kunne ikke dele skærmlyd: {e}", "could not share screen audio: {e}"
                                         )));
                                     }
                                 }
@@ -2523,11 +2523,11 @@ async fn run(
                                     sharing_screen: true,
                                     webcam,
                                 });
-                                let _ = ev_tx.try_send(EngineEvent::Status("Deler skærm".to_string()));
+                                let _ = ev_tx.try_send(EngineEvent::Status(tr!("Deler skærm", "Sharing screen").to_string()));
                             }
                             Err(e) => {
-                                let _ = ev_tx.try_send(EngineEvent::Error(format!(
-                                    "kunne ikke starte skærmdeling: {e}"
+                                let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!(
+                                    "kunne ikke starte skærmdeling: {e}", "could not start screen share: {e}"
                                 )));
                             }
                         }
@@ -2556,7 +2556,7 @@ async fn run(
                             sharing_screen: false,
                             webcam,
                         });
-                        let _ = ev_tx.try_send(EngineEvent::Status("Stemme forbundet".to_string()));
+                        let _ = ev_tx.try_send(EngineEvent::Status(tr!("Stemme forbundet", "Voice connected").to_string()));
                     }
                     EngineCommand::StartCamera {
                         device_index,
@@ -2609,11 +2609,11 @@ async fn run(
                                     sharing_screen,
                                     webcam: true,
                                 });
-                                let _ = ev_tx.try_send(EngineEvent::Status("Kamera tændt".to_string()));
+                                let _ = ev_tx.try_send(EngineEvent::Status(tr!("Kamera tændt", "Camera on").to_string()));
                             }
                             Err(e) => {
-                                let _ = ev_tx.try_send(EngineEvent::Error(format!(
-                                    "kunne ikke starte kamera: {e}"
+                                let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!(
+                                    "kunne ikke starte kamera: {e}", "could not start camera: {e}"
                                 )));
                             }
                         }
@@ -2636,7 +2636,7 @@ async fn run(
                             sharing_screen,
                             webcam: false,
                         });
-                        let _ = ev_tx.try_send(EngineEvent::Status("Stemme forbundet".to_string()));
+                        let _ = ev_tx.try_send(EngineEvent::Status(tr!("Stemme forbundet", "Voice connected").to_string()));
                     }
                     EngineCommand::SetMicMuted(muted) => {
                         if let Some(h) = &mic_handle {
@@ -2667,7 +2667,7 @@ async fn run(
             _ = tick.tick() => {
                 if let Some(h) = &mic_handle {
                     if let Some(err) = h.take_error() {
-                        let _ = ev_tx.try_send(EngineEvent::Error(format!("mikrofon: {err}")));
+                        let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!("mikrofon: {err}", "microphone: {err}")));
                     }
                 }
                 match trpc.query("voice.getProducers", None).await {
@@ -2722,8 +2722,8 @@ async fn run(
                                         .as_u64()
                                         .unwrap_or(0) as u32;
                                     if ssrc == 0 {
-                                        let _ = ev_tx.try_send(EngineEvent::Error(format!(
-                                            "kunne ikke modtage {kind} fra bruger {remote_id}: mangler ssrc"
+                                        let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!(
+                                            "kunne ikke modtage {kind} fra bruger {remote_id}: mangler ssrc", "could not receive {kind} from user {remote_id}: missing ssrc"
                                         )));
                                         consumed.insert(
                                             key,
@@ -2744,8 +2744,8 @@ async fn run(
                                             .as_str()
                                             .unwrap_or("video/H264");
                                         let Some(vcodec) = VideoCodec::from_mime(mime) else {
-                                            let _ = ev_tx.try_send(EngineEvent::Error(format!(
-                                                "kan ikke modtage {kind} fra bruger {remote_id}: ukendt videoformat {mime}"
+                                            let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!(
+                                                "kan ikke modtage {kind} fra bruger {remote_id}: ukendt videoformat {mime}", "cannot receive {kind} from user {remote_id}: unknown video format {mime}"
                                             )));
                                             consumed.insert(
                                                 key,
@@ -2784,8 +2784,8 @@ async fn run(
                                         },
                                     );
                                     if first {
-                                        let _ = ev_tx.try_send(EngineEvent::Error(format!(
-                                            "kunne ikke modtage {kind} fra bruger {remote_id}: {e}"
+                                        let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!(
+                                            "kunne ikke modtage {kind} fra bruger {remote_id}: {e}", "could not receive {kind} from user {remote_id}: {e}"
                                         )));
                                     }
                                 }

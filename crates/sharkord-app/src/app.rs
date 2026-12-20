@@ -663,12 +663,14 @@ fn parse_search_results(value: &Value) -> SearchResults {
 /// displayed message and the saved-token handling always agree.
 fn friendly_connect_error(raw: &str) -> String {
     let lower = raw.to_lowercase();
-    if lower.contains("ugyldigt svar fra serveren") {
-        return "Serveren svarede med noget uventet. Tjek serveradressen, eller prøv igen senere."
+    if lower.contains("ugyldigt svar fra serveren")
+        || lower.contains("invalid response from the server")
+    {
+        return tr!("Serveren svarede med noget uventet. Tjek serveradressen, eller prøv igen senere.", "The server gave an unexpected response. Check the server address or try again later.")
             .to_string();
     }
     if lower.contains("timede ud") {
-        return "Serveren svarede ikke i tide. Tjek serveradressen, eller prøv igen senere."
+        return tr!("Serveren svarede ikke i tide. Tjek serveradressen, eller prøv igen senere.", "The server did not answer in time. Check the server address or try again later.")
             .to_string();
     }
     let network = lower.contains("connection refused")
@@ -684,17 +686,17 @@ fn friendly_connect_error(raw: &str) -> String {
         || lower.contains("error sending request")
         || lower.contains("connect error");
     if network {
-        return "Kan ikke få forbindelse til serveren. Tjek internettet og serveradressen."
+        return tr!("Kan ikke få forbindelse til serveren. Tjek internettet og serveradressen.", "Cannot connect to the server. Check the internet connection and the server address.")
             .to_string();
     }
     if crate::worker::is_auth_error(raw) {
         if lower.contains("forbidden") {
-            return "Du har ikke adgang til denne server.".to_string();
+            return tr!("Du har ikke adgang til denne server.", "You do not have access to this server.").to_string();
         }
-        return "Forkert brugernavn eller adgangskode, eller login er udløbet.".to_string();
+        return tr!("Forkert brugernavn eller adgangskode, eller login er udløbet.", "Wrong username or password, or the login has expired.").to_string();
     }
-    if lower.contains("adgangsnøgle") {
-        return "Den gemte adgang hører til en anden server. Log ind igen.".to_string();
+    if lower.contains("adgangsnøgle") || lower.contains("access key") || lower.contains("another server") {
+        return tr!("Den gemte adgang hører til en anden server. Log ind igen.", "The saved login belongs to a different server. Log in again.").to_string();
     }
     raw.to_string()
 }
@@ -761,14 +763,14 @@ impl SharkordApp {
         let repaint_ctx = cc.egui_ctx.clone();
         let wake: crate::voice_engine::FrameWake = Arc::new(move || repaint_ctx.request_repaint());
         let pending_frames = crate::voice_engine::new_shared_frames(Some(wake));
+        let config = config::load();
+        crate::lang::set(&config.prefs.language);
         crate::worker::spawn_worker(
             cmd_rx,
             ev_tx,
             pending_frames.clone(),
             cc.egui_ctx.clone(),
         );
-
-        let config = config::load();
         let base_url = if config.base_url.is_empty() {
             "http://localhost:4991".to_string()
         } else {
@@ -866,7 +868,7 @@ impl SharkordApp {
         let identity = self.identity.trim().to_string();
         let password = self.password.clone();
         if identity.is_empty() || password.is_empty() {
-            self.connect_error = Some("Skriv både brugernavn og adgangskode.".to_string());
+            self.connect_error = Some(tr!("Skriv både brugernavn og adgangskode.", "Enter both username and password.").to_string());
             return;
         }
         self.loading = true;
@@ -1083,21 +1085,21 @@ impl SharkordApp {
                 self.user_settings.reset();
                 self.add_category_open = false;
                 self.loading = false;
-                if reason != "afbrudt" {
+                if reason != "afbrudt" && reason != "disconnected" {
                     let lower = reason.to_lowercase();
                     if lower.contains("password") {
                         self.connect_error =
-                            Some("Adgangskoden blev ændret – log ind igen.".to_string());
+                            Some(tr!("Adgangskoden blev ændret – log ind igen.", "The password was changed – log in again.").to_string());
                         self.reconnect_at = None;
                     } else if lower.contains("deleted") {
                         self.config.token = None;
                         self.config.token_base_url.clear();
                         config::save(&self.config);
-                        self.connect_error = Some("Kontoen blev slettet.".to_string());
+                        self.connect_error = Some(tr!("Kontoen blev slettet.", "The account was deleted.").to_string());
                         self.reconnect_at = None;
                     } else {
                         self.connect_error =
-                            Some("Forbindelsen blev afbrudt. Prøver at genforbinde...".to_string());
+                            Some(tr!("Forbindelsen blev afbrudt. Prøver at genforbinde...", "The connection was lost. Trying to reconnect...").to_string());
                         if self.config.token.is_some() {
                             self.reconnect_attempts = 0;
                             self.reconnect_at =
@@ -1206,7 +1208,7 @@ impl SharkordApp {
                     self.config.token_base_url.clear();
                     config::save(&self.config);
                     self.connect_error =
-                        Some("Adgangskoden er opdateret – log ind igen.".to_string());
+                        Some(tr!("Adgangskoden er opdateret – log ind igen.", "The password was updated – log in again.").to_string());
                     self.user_settings.reset();
                     self.state = None;
                     let _ = self.cmd_tx.send(UiCommand::Disconnect);
@@ -1214,7 +1216,7 @@ impl SharkordApp {
                     self.config.token = None;
                     self.config.token_base_url.clear();
                     config::save(&self.config);
-                    self.connect_error = Some("Din konto er slettet.".to_string());
+                    self.connect_error = Some(tr!("Din konto er slettet.", "Your account was deleted.").to_string());
                     self.user_settings.reset();
                     self.state = None;
                     let _ = self.cmd_tx.send(UiCommand::Disconnect);
@@ -1239,7 +1241,7 @@ impl SharkordApp {
                 if key.starts_with("parent:") {
                     if let Some(state) = self.state.as_mut() {
                         state.thread_parent_loading = false;
-                        state.error = Some(format!("kunne ikke hente beskeden: {error}"));
+                        state.error = Some(tr_fmt!("kunne ikke hente beskeden: {error}", "could not load the message: {error}"));
                     }
                     return;
                 }
@@ -1247,7 +1249,7 @@ impl SharkordApp {
                     if let Some(state) = self.state.as_mut() {
                         state.threads_loading = false;
                         state.threads_loaded = true;
-                        state.error = Some(format!("kunne ikke hente tråde: {error}"));
+                        state.error = Some(tr_fmt!("kunne ikke hente tråde: {error}", "could not load threads: {error}"));
                     }
                     return;
                 }
@@ -1492,9 +1494,9 @@ impl SharkordApp {
                         );
                         ui.label(
                             egui::RichText::new(if self.server_prompt.is_some() {
-                                "Serveren kræver en adgangskode."
+                                tr!("Serveren kræver en adgangskode.", "The server requires a password.")
                             } else {
-                                "Velkommen tilbage! Log ind for at fortsætte."
+                                tr!("Velkommen tilbage! Log ind for at fortsætte.", "Welcome back! Log in to continue.")
                             })
                             .color(MUTED)
                             .size(13.0),
@@ -1503,7 +1505,7 @@ impl SharkordApp {
                     ui.add_space(16.0);
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                         if self.server_prompt.is_some() {
-                            field_label(ui, "Serveradgangskode");
+                            field_label(ui, tr!("Serveradgangskode", "Server password"));
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.server_password)
                                     .password(!self.show_password)
@@ -1511,7 +1513,7 @@ impl SharkordApp {
                             );
                             ui.checkbox(
                                 &mut self.show_password,
-                                egui::RichText::new("Vis adgangskode").size(12.0).color(MUTED),
+                                egui::RichText::new(tr!("Vis adgangskode", "Show password")).size(12.0).color(MUTED),
                             );
                             if resp.lost_focus()
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -1523,7 +1525,7 @@ impl SharkordApp {
                                 .add_enabled(
                                     !self.loading && !self.server_password.is_empty(),
                                     egui::Button::new(
-                                        egui::RichText::new("Fortsæt").color(WHITE).strong(),
+                                        egui::RichText::new(tr!("Fortsæt", "Continue")).color(WHITE).strong(),
                                     )
                                     .fill(BLURPLE)
                                     .min_size(egui::vec2(ui.available_width(), 38.0)),
@@ -1533,30 +1535,30 @@ impl SharkordApp {
                                 submit = true;
                             }
                         } else {
-                            field_label(ui, "Serveradresse");
+                            field_label(ui, tr!("Serveradresse", "Server address"));
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.base_url)
                                     .desired_width(f32::INFINITY)
-                                    .hint_text("fx https://chat.eksempel.dk"),
+                                    .hint_text(tr!("fx https://chat.eksempel.dk", "e.g. https://chat.example.com")),
                             );
                             if sharkord_core::url::is_insecure_remote(&self.base_url) {
                                 ui.add_space(4.0);
                                 ui.label(
                                     egui::RichText::new(
-                                        "Advarsel: Forbindelsen er ikke krypteret (http). Brug https, så adgangskode og nøgle ikke sendes i klartekst.",
+                                        tr!("Advarsel: Forbindelsen er ikke krypteret (http). Brug https, så adgangskode og nøgle ikke sendes i klartekst.", "Warning: The connection is not encrypted (http). Use https so passwords and keys are not sent in clear text."),
                                     )
                                     .color(egui::Color32::from_rgb(230, 160, 60))
                                     .size(11.5),
                                 );
                             }
                             ui.add_space(10.0);
-                            field_label(ui, "Brugernavn");
+                            field_label(ui, tr!("Brugernavn", "Username"));
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.identity)
                                     .desired_width(f32::INFINITY),
                             );
                             ui.add_space(10.0);
-                            field_label(ui, "Adgangskode");
+                            field_label(ui, tr!("Adgangskode", "Password"));
                             let pw = ui.add(
                                 egui::TextEdit::singleline(&mut self.password)
                                     .password(!self.show_password)
@@ -1564,7 +1566,7 @@ impl SharkordApp {
                             );
                             ui.checkbox(
                                 &mut self.show_password,
-                                egui::RichText::new("Vis adgangskode").size(12.0).color(MUTED),
+                                egui::RichText::new(tr!("Vis adgangskode", "Show password")).size(12.0).color(MUTED),
                             );
                             if pw.lost_focus()
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -1572,7 +1574,7 @@ impl SharkordApp {
                                 submit = true;
                             }
                             ui.add_space(10.0);
-                            field_label(ui, "Invitation (valgfri)");
+                            field_label(ui, tr!("Invitation (valgfri)", "Invite (optional)"));
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.invite)
                                     .desired_width(f32::INFINITY),
@@ -1584,7 +1586,7 @@ impl SharkordApp {
                                         && !self.identity.trim().is_empty()
                                         && !self.password.is_empty(),
                                     egui::Button::new(
-                                        egui::RichText::new("Log ind").color(WHITE).strong(),
+                                        egui::RichText::new(tr!("Log ind", "Log in")).color(WHITE).strong(),
                                     )
                                     .fill(BLURPLE)
                                     .min_size(egui::vec2(ui.available_width(), 38.0)),
@@ -1598,7 +1600,7 @@ impl SharkordApp {
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            egui::RichText::new("Genforbind med gemt login")
+                                            egui::RichText::new(tr!("Genforbind med gemt login", "Reconnect with saved login"))
                                                 .color(TEXT),
                                         )
                                         .min_size(egui::vec2(ui.available_width(), 32.0)),
@@ -1614,7 +1616,7 @@ impl SharkordApp {
                         ui.add_space(12.0);
                         ui.vertical_centered(|ui| {
                             ui.spinner();
-                            ui.label(egui::RichText::new("Forbinder...").color(MUTED).size(12.0));
+                            ui.label(egui::RichText::new(tr!("Forbinder...", "Connecting...")).color(MUTED).size(12.0));
                         });
                     }
                     if let Some(err) = self.connect_error.clone() {
@@ -1627,15 +1629,15 @@ impl SharkordApp {
                                 ui.set_width(ui.available_width());
                                 ui.colored_label(
                                     egui::Color32::from_rgb(248, 160, 160),
-                                    format!("Fejl: {err}"),
+                                    tr_fmt!("Fejl: {err}", "Error: {err}"),
                                 );
                             });
                     }
                     ui.add_space(12.0);
                     ui.vertical_centered(|ui| {
                         ui.label(
-                            egui::RichText::new(format!(
-                                "Version {} · ikke tilknyttet Sharkord",
+                            egui::RichText::new(tr_fmt!(
+                                "Version {} · ikke tilknyttet Sharkord", "Version {} · not affiliated with Sharkord",
                                 env!("CARGO_PKG_VERSION")
                             ))
                             .color(MUTED)
@@ -1701,7 +1703,7 @@ impl SharkordApp {
                         ui.add_space(10.0);
                         ui.label(egui::RichText::new("🧵").size(15.0));
                         ui.label(
-                            egui::RichText::new("Tråd")
+                            egui::RichText::new(tr!("Tråd", "Thread"))
                                 .strong()
                                 .size(15.0)
                                 .color(TEXT),
@@ -1710,7 +1712,7 @@ impl SharkordApp {
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
                                 ui.add_space(8.0);
-                                if ui.small_button("Luk").clicked() {
+                                if ui.small_button(tr!("Luk", "Close")).clicked() {
                                     close = true;
                                 }
                             },
@@ -1723,7 +1725,7 @@ impl SharkordApp {
                             ui.add_space(12.0);
                             ui.spinner();
                             ui.label(
-                                egui::RichText::new("Henter besked...")
+                                egui::RichText::new(tr!("Henter besked...", "Loading message..."))
                                     .color(MUTED)
                                     .size(12.5),
                             );
@@ -1731,7 +1733,7 @@ impl SharkordApp {
                     } else {
                         ui.vertical_centered(|ui| {
                             ui.label(
-                                egui::RichText::new("Kunne ikke hente beskeden.")
+                                egui::RichText::new(tr!("Kunne ikke hente beskeden.", "Could not load the message."))
                                     .color(MUTED)
                                     .size(12.5),
                             );
@@ -1772,7 +1774,7 @@ impl SharkordApp {
                     ui.add_space(10.0);
                     ui.label(egui::RichText::new("🧵").size(15.0));
                     ui.label(
-                        egui::RichText::new("Tråd")
+                        egui::RichText::new(tr!("Tråd", "Thread"))
                             .strong()
                             .size(15.0)
                             .color(TEXT),
@@ -1784,16 +1786,16 @@ impl SharkordApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(8.0);
-                        if ui.small_button("Luk").clicked() {
+                        if ui.small_button(tr!("Luk", "Close")).clicked() {
                             close = true;
                         }
-                        let follow_label = if is_followed { "Følger" } else { "Følg" };
+                        let follow_label = if is_followed { tr!("Følger", "Following") } else { tr!("Følg", "Follow") };
                         if ui
                             .small_button(follow_label)
                             .on_hover_text(if is_followed {
-                                "Slå følge fra"
+                                tr!("Slå følge fra", "Unfollow")
                             } else {
-                                "Følg tråden og få nye svar vist i sidebaren"
+                                tr!("Følg tråden og få nye svar vist i sidebaren", "Follow the thread and see new replies in the sidebar")
                             })
                             .clicked()
                         {
@@ -1816,9 +1818,9 @@ impl SharkordApp {
                                     .map(|id| state.user_name(id))
                                     .unwrap_or_else(|| {
                                         if parent.plugin_id.is_some() {
-                                            "Plugin".to_string()
+                                            tr!("Udvidelse", "Extension").to_string()
                                         } else {
-                                            "Ukendt".to_string()
+                                            tr!("Ukendt", "Unknown").to_string()
                                         }
                                     });
                                 let user = parent.user_id.and_then(|id| users_by_id.get(&id));
@@ -1859,19 +1861,19 @@ impl SharkordApp {
                             ui.horizontal(|ui| {
                                 ui.add_space(10.0);
                                 ui.spinner();
-                                ui.label(egui::RichText::new("Henter svar...").color(MUTED));
+                                ui.label(egui::RichText::new(tr!("Henter svar...", "Loading replies...")).color(MUTED));
                             });
                         } else if replies.is_empty() {
                             ui.add_space(18.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(egui::RichText::new("💬").size(24.0).color(MUTED));
                                 ui.label(
-                                    egui::RichText::new("Ingen svar endnu.")
+                                    egui::RichText::new(tr!("Ingen svar endnu.", "No replies yet."))
                                         .color(TEXT_SOFT)
                                         .size(13.0),
                                 );
                                 ui.label(
-                                    egui::RichText::new("Vær den første til at svare.")
+                                    egui::RichText::new(tr!("Vær den første til at svare.", "Be the first to reply."))
                                         .color(MUTED)
                                         .size(11.5),
                                 );
@@ -1898,7 +1900,7 @@ impl SharkordApp {
                             let width = (ui.available_width() - 64.0).max(80.0);
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut state.thread_input)
-                                    .hint_text("Svar i tråden...")
+                                    .hint_text(tr!("Svar i tråden...", "Reply in thread..."))
                                     .desired_width(width)
                                     .text_color(TEXT),
                             );
@@ -2005,7 +2007,7 @@ impl SharkordApp {
         let mut do_search = false;
         let mut jump: Option<(i64, Option<i64>, Option<i64>)> = None;
         let mut close = false;
-        egui::Window::new("Søg i beskeder")
+        egui::Window::new(tr!("Søg i beskeder", "Search messages"))
             .title_bar(false)
             .collapsible(false)
             .resizable(true)
@@ -2016,7 +2018,7 @@ impl SharkordApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("Søg i beskeder")
+                        egui::RichText::new(tr!("Søg i beskeder", "Search messages"))
                             .strong()
                             .color(TEXT)
                             .size(15.0),
@@ -2031,14 +2033,14 @@ impl SharkordApp {
                     );
                 });
                 ui.label(
-                    egui::RichText::new("Søg i beskeder og filer (2-24 tegn). Ctrl+K åbner denne dialog.")
+                    egui::RichText::new(tr!("Søg i beskeder og filer (2-24 tegn). Ctrl+K åbner denne dialog.", "Search messages and files (2-24 characters). Ctrl+K opens this dialog."))
                         .color(MUTED)
                         .size(12.0),
                 );
                 ui.horizontal(|ui| {
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.search_query)
-                            .hint_text("Søg efter indhold...")
+                            .hint_text(tr!("Søg efter indhold...", "Search for content..."))
                             .desired_width(400.0)
                             .text_color(TEXT),
                     );
@@ -2051,7 +2053,7 @@ impl SharkordApp {
                     if ui
                         .add_enabled(
                             !self.search_loading,
-                            egui::Button::new(egui::RichText::new("Søg").color(WHITE).strong())
+                            egui::Button::new(egui::RichText::new(tr!("Søg", "Search")).color(WHITE).strong())
                                 .fill(BLURPLE),
                         )
                         .clicked()
@@ -2077,7 +2079,7 @@ impl SharkordApp {
                     .show(ui, |ui| {
                         let Some(results) = self.search_results.as_ref() else {
                             ui.label(
-                                egui::RichText::new("Skriv mindst 2 tegn og tryk Enter for at søge.")
+                                egui::RichText::new(tr!("Skriv mindst 2 tegn og tryk Enter for at søge.", "Type at least 2 characters and press Enter to search."))
                                     .color(MUTED)
                                     .size(12.0),
                             );
@@ -2087,12 +2089,12 @@ impl SharkordApp {
                         let files = &results.files;
                         if messages.is_empty() && files.is_empty() {
                             ui.label(
-                                egui::RichText::new("Ingen resultater.").color(MUTED),
+                                egui::RichText::new(tr!("Ingen resultater.", "No results.")).color(MUTED),
                             );
                         }
                         if !messages.is_empty() {
                             ui.label(
-                                egui::RichText::new(format!("BESKEDER ({})", messages.len()))
+                                egui::RichText::new(tr_fmt!("BESKEDER ({})", "MESSAGES ({})", messages.len()))
                                     .color(MUTED)
                                     .size(11.0)
                                     .strong(),
@@ -2103,7 +2105,7 @@ impl SharkordApp {
                                 .user_id
                                 .and_then(|id| users.get(&id))
                                 .map(String::as_str)
-                                .unwrap_or("Ukendt");
+                                .unwrap_or(tr!("Ukendt", "Unknown"));
                             let time = m
                                 .created_at
                                 .and_then(|ms| Local.timestamp_millis_opt(ms).single())
@@ -2131,14 +2133,14 @@ impl SharkordApp {
                                     .color(TEXT_SOFT)
                                     .size(13.0),
                             );
-                            if ui.small_button("Gå til besked").clicked() {
+                            if ui.small_button(tr!("Gå til besked", "Go to message")).clicked() {
                                 jump = Some((m.channel_id, m.id, m.parent_id));
                             }
                             ui.separator();
                         }
                         if !files.is_empty() {
                             ui.label(
-                                egui::RichText::new(format!("FILER ({})", files.len()))
+                                egui::RichText::new(tr_fmt!("FILER ({})", "FILES ({})", files.len()))
                                     .color(MUTED)
                                     .size(11.0)
                                     .strong(),
@@ -2165,7 +2167,7 @@ impl SharkordApp {
                                         .size(12.0),
                                 );
                             }
-                            if ui.small_button("Gå til fil").clicked() {
+                            if ui.small_button(tr!("Gå til fil", "Go to file")).clicked() {
                                 jump = Some((f.channel_id, f.message_id, None));
                             }
                             ui.separator();
@@ -2173,14 +2175,14 @@ impl SharkordApp {
                         if results.truncated {
                             ui.label(
                                 egui::RichText::new(
-                                    "Resultatet er afkortet – skriv en mere præcis søgning.",
+                                    tr!("Resultatet er afkortet – skriv en mere præcis søgning.", "The result is truncated – write a more specific search."),
                                 )
                                 .color(MUTED)
                                 .size(11.5),
                             );
                         }
                     });
-                if ui.button("Luk").clicked() {
+                if ui.button(tr!("Luk", "Close")).clicked() {
                     close = true;
                 }
             });
@@ -2188,7 +2190,7 @@ impl SharkordApp {
             let query = self.search_query.trim().to_lowercase();
             if query.chars().count() < 2 || query.chars().count() > 24 {
                 self.search_error =
-                    Some("Søgningen skal være på 2 til 24 tegn.".to_string());
+                    Some(tr!("Søgningen skal være på 2 til 24 tegn.", "The search must be 2 to 24 characters.").to_string());
             } else {
                 self.search_loading = true;
                 self.search_error = None;
@@ -2274,7 +2276,7 @@ impl SharkordApp {
                             .stroke(egui::Stroke::NONE);
                             let resp = ui.add(server_btn);
                             let resp = if can_admin {
-                                resp.on_hover_text("Serverindstillinger")
+                                resp.on_hover_text(tr!("Serverindstillinger", "Server settings"))
                             } else {
                                 resp
                             };
@@ -2308,7 +2310,7 @@ impl SharkordApp {
                                             if ui
                                                 .add_enabled(
                                                     can_add_category,
-                                                    egui::Button::new("Tilføj kategori"),
+                                                    egui::Button::new(tr!("Tilføj kategori", "Add category")),
                                                 )
                                                 .clicked()
                                             {
@@ -2317,7 +2319,7 @@ impl SharkordApp {
                                                 ui.close_menu();
                                             }
                                             if can_open_admin(&state.permissions)
-                                                && ui.button("Serverindstillinger").clicked()
+                                                && ui.button(tr!("Serverindstillinger", "Server settings")).clicked()
                                             {
                                                 self.user_settings.close();
                                                 self.admin.open_and_load(&cmd_tx);
@@ -2334,7 +2336,7 @@ impl SharkordApp {
                                                 "MANAGE_CHANNEL_PERMISSIONS",
                                             );
                                             if can_manage_channels
-                                                && ui.button("Kanaler & kategorier").clicked()
+                                                && ui.button(tr!("Kanaler & kategorier", "Channels & categories")).clicked()
                                             {
                                                 self.user_settings.close();
                                                 self.admin.open_channels();
@@ -2343,13 +2345,13 @@ impl SharkordApp {
                                             ui.separator();
                                             if ui
                                                 .button(
-                                                    egui::RichText::new("Log ud / skift server")
+                                                    egui::RichText::new(tr!("Log ud / skift server", "Log out / switch server"))
                                                         .color(egui::Color32::from_rgb(
                                                             230, 90, 90,
                                                         )),
                                                 )
                                                 .on_hover_text(
-                                                    "Log ud til login-skærmen, hvor du kan skrive en anden Server-URL",
+                                                    tr!("Log ud til login-skærmen, hvor du kan skrive en anden serveradresse", "Log out to the login screen, where you can enter another server address"),
                                                 )
                                                 .clicked()
                                             {
@@ -2401,13 +2403,13 @@ impl SharkordApp {
                                 selected,
                                 false,
                                 "💬",
-                                "Direct Messages",
+                                tr!("Direkte beskeder", "Direct messages"),
                                 Some(dm_unread),
                             )
                             .on_hover_text(if selected {
-                                "Luk Direct Messages"
+                                tr!("Luk direkte beskeder", "Close direct messages")
                             } else {
-                                "Åbn Direct Messages"
+                                tr!("Åbn direkte beskeder", "Open direct messages")
                             })
                             .clicked()
                             {
@@ -2431,13 +2433,13 @@ impl SharkordApp {
                             selected,
                             false,
                             "🧵",
-                            "Threads",
+                            tr!("Tråde", "Threads"),
                             Some(threads_unread),
                         )
                         .on_hover_text(if selected {
-                            "Luk Threads"
+                            tr!("Luk tråde", "Close threads")
                         } else {
-                            "Åbn Threads"
+                            tr!("Åbn tråde", "Open threads")
                         })
                         .clicked()
                         {
@@ -2465,7 +2467,7 @@ impl SharkordApp {
                                 .iter()
                                 .find(|c| c.id == vc)
                                 .map(|c| c.name.clone())
-                                .unwrap_or_else(|| format!("Kanal {vc}"));
+                                .unwrap_or_else(|| tr_fmt!("Kanal {vc}", "Channel {vc}"));
                             let own_voice = state
                                 .voice_users
                                 .get(&vc)
@@ -2501,14 +2503,14 @@ impl SharkordApp {
                                     ui.painter().text(
                                         egui::pos2(row_rect.left() + 23.0, row_rect.center().y),
                                         egui::Align2::LEFT_CENTER,
-                                        "Stemme forbundet",
+                                        tr!("Stemme forbundet", "Voice connected"),
                                         egui::FontId::proportional(12.0),
                                         VOICE_ON,
                                     );
                                     let stats_hint = if state.voice_stats_open {
-                                        format!("Skjul transport-statistik for {name}")
+                                        tr_fmt!("Skjul transport-statistik for {name}", "Hide transport statistics for {name}")
                                     } else {
-                                        format!("Vis transport-statistik for {name}")
+                                        tr_fmt!("Vis transport-statistik for {name}", "Show transport statistics for {name}")
                                     };
                                     if row_resp.on_hover_text(stats_hint).clicked() {
                                         state.voice_stats_open = !state.voice_stats_open;
@@ -2519,7 +2521,7 @@ impl SharkordApp {
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
                                                 ui.spacing_mut().item_spacing.x = 4.0;
-                                                if voice_disconnect_button(ui, "Afbryd") {
+                                                if voice_disconnect_button(ui, tr!("Afbryd", "Disconnect")) {
                                                     leave_clicked = true;
                                                 }
                                                 ui.with_layout(
@@ -2537,9 +2539,9 @@ impl SharkordApp {
                                                             own_voice.sharing_screen,
                                                             WEB_ACTIVE_BLUE_SOFT,
                                                             if own_voice.sharing_screen {
-                                                                "Stop skærmdelingen"
+                                                                tr!("Stop skærmdelingen", "Stop screen sharing")
                                                             } else {
-                                                                "Del din skærm"
+                                                                tr!("Del din skærm", "Share your screen")
                                                             },
                                                         ) {
                                                             screen_clicked = true;
@@ -2554,9 +2556,9 @@ impl SharkordApp {
                                                             own_voice.webcam_enabled,
                                                             WEB_ACTIVE_GREEN_SOFT,
                                                             if own_voice.webcam_enabled {
-                                                                "Slå kameraet fra"
+                                                                tr!("Slå kameraet fra", "Turn camera off")
                                                             } else {
-                                                                "Slå kameraet til"
+                                                                tr!("Slå kameraet til", "Turn camera on")
                                                             },
                                                         ) {
                                                             cam_clicked = true;
@@ -2606,7 +2608,7 @@ impl SharkordApp {
                             .find(|u| u.id == state.own_user_id)
                             .and_then(|u| u.status.as_deref())
                             .map(|s| match s {
-                                "idle" => "Fraværende",
+                                "idle" => tr!("Fraværende", "Away"),
                                 "offline" => "Offline",
                                 _ => "Online",
                             })
@@ -2625,7 +2627,7 @@ impl SharkordApp {
                                         .and_then(|u| images::user_avatar_url(&state.base_url, u))
                                         .and_then(|url| images.texture(ui.ctx(), &cmd_tx, &url));
                                     let avatar_resp = avatar_tex(ui, &own_name, None, 14.0, true, own_tex)
-                                        .on_hover_text("Vis profil");
+                                        .on_hover_text(tr!("Vis profil", "View profile"));
                                     if avatar_resp.hovered() {
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                     }
@@ -2655,7 +2657,7 @@ impl SharkordApp {
                                                 .fill(egui::Color32::TRANSPARENT)
                                                 .stroke(egui::Stroke::NONE),
                                             )
-                                            .on_hover_text("Vis profil");
+                                            .on_hover_text(tr!("Vis profil", "View profile"));
                                         if name_resp.clicked() {
                                             let pos = egui::pos2(
                                                 name_resp.rect.right() + 8.0,
@@ -2674,7 +2676,7 @@ impl SharkordApp {
                                                 .size(11.0),
                                         )
                                         .on_hover_text(
-                                            "Sharkord viser status automatisk (online/offline). Der findes ikke en statusmenu i Sharkord.",
+                                            tr!("Sharkord viser status automatisk (online/offline). Der findes ikke en statusmenu i Sharkord.", "Sharkord shows status automatically (online/offline). Sharkord has no status menu."),
                                         );
                                     });
                                     ui.with_layout(
@@ -2686,7 +2688,7 @@ impl SharkordApp {
                                                 UiIcon::Gear,
                                                 true,
                                                 false,
-                                                "Brugerindstillinger",
+                                                tr!("Brugerindstillinger", "User settings"),
                                             )
                                             .clicked()
                                             {
@@ -2699,9 +2701,9 @@ impl SharkordApp {
                                                 true,
                                                 display_sound_muted,
                                                 if display_sound_muted {
-                                                    "Slå lyd til"
+                                                    tr!("Slå lyd til", "Unmute sound")
                                                 } else {
-                                                    "Slå lyd fra"
+                                                    tr!("Slå lyd fra", "Mute sound")
                                                 },
                                             )
                                             .clicked()
@@ -2722,9 +2724,9 @@ impl SharkordApp {
                                                 true,
                                                 display_mic_muted,
                                                 if display_mic_muted {
-                                                    "Slå mikrofonen til"
+                                                    tr!("Slå mikrofonen til", "Unmute microphone")
                                                 } else {
-                                                    "Slå mikrofonen fra"
+                                                    tr!("Slå mikrofonen fra", "Mute microphone")
                                                 },
                                             )
                                             .clicked()
@@ -2810,7 +2812,7 @@ impl SharkordApp {
                                                             .fill(egui::Color32::TRANSPARENT)
                                                             .stroke(egui::Stroke::NONE),
                                                         )
-                                                        .on_hover_text("Tilføj kanal")
+                                                        .on_hover_text(tr!("Tilføj kanal", "Add channel"))
                                                         .clicked()
                                                     {
                                                         self.user_settings.close();
@@ -2835,7 +2837,7 @@ impl SharkordApp {
                                     ui.horizontal(|ui| {
                                         chevron_down(ui, MUTED);
                                         ui.label(
-                                            egui::RichText::new("ANDRE")
+                                            egui::RichText::new(tr!("ANDRE", "OTHERS"))
                                                 .color(MUTED)
                                                 .size(11.0)
                                                 .strong(),
@@ -2849,7 +2851,7 @@ impl SharkordApp {
 
                                 if channels.is_empty() && categories.is_empty() {
                                     ui.label(
-                                        egui::RichText::new("Ingen kanaler")
+                                        egui::RichText::new(tr!("Ingen kanaler", "No channels"))
                                             .color(MUTED)
                                             .size(12.0),
                                     );
@@ -2860,7 +2862,7 @@ impl SharkordApp {
                                         ui.add_space(8.0);
                                         ui.horizontal(|ui| {
                                             ui.label(
-                                                egui::RichText::new("DIRECT MESSAGES")
+                                                egui::RichText::new(tr!("DIREKTE BESKEDER", "DIRECT MESSAGES"))
                                                     .color(MUTED)
                                                     .size(11.0)
                                                     .strong(),
@@ -2880,9 +2882,9 @@ impl SharkordApp {
                                                             .stroke(egui::Stroke::NONE),
                                                         )
                                                         .on_hover_text(if state.dm_search_open {
-                                                            "Luk søgning"
+                                                            tr!("Luk søgning", "Close search")
                                                         } else {
-                                                            "Start ny samtale"
+                                                            tr!("Start ny samtale", "Start new conversation")
                                                         })
                                                         .clicked()
                                                     {
@@ -2895,7 +2897,7 @@ impl SharkordApp {
                                         if state.dm_search_open {
                                             ui.add(
                                                 egui::TextEdit::singleline(&mut state.dm_search_query)
-                                                    .hint_text("Søg bruger...")
+                                                    .hint_text(tr!("Søg bruger...", "Search user..."))
                                                     .desired_width(f32::INFINITY)
                                                     .text_color(TEXT),
                                             );
@@ -2924,7 +2926,7 @@ impl SharkordApp {
                                                 .collect();
                                             if candidates.is_empty() {
                                                 ui.label(
-                                                    egui::RichText::new("Ingen brugere tilgængelige")
+                                                    egui::RichText::new(tr!("Ingen brugere tilgængelige", "No users available"))
                                                         .color(MUTED)
                                                         .size(11.5),
                                                 );
@@ -2991,7 +2993,7 @@ impl SharkordApp {
                                         if dms.is_empty() {
                                             ui.add_space(4.0);
                                             ui.label(
-                                                egui::RichText::new("Ingen direkte beskeder endnu")
+                                                egui::RichText::new(tr!("Ingen direkte beskeder endnu", "No direct messages yet"))
                                                     .color(MUTED)
                                                     .size(12.0),
                                             );
@@ -3082,7 +3084,7 @@ impl SharkordApp {
                                         ui.add_space(8.0);
                                         ui.horizontal(|ui| {
                                             ui.label(
-                                                egui::RichText::new("THREADS")
+                                                egui::RichText::new(tr!("TRÅDE", "THREADS"))
                                                     .color(MUTED)
                                                     .size(11.0)
                                                     .strong(),
@@ -3100,7 +3102,7 @@ impl SharkordApp {
                                                             .fill(egui::Color32::TRANSPARENT)
                                                             .stroke(egui::Stroke::NONE),
                                                         )
-                                                        .on_hover_text("Opdatér tråde")
+                                                        .on_hover_text(tr!("Opdatér tråde", "Refresh threads"))
                                                         .clicked()
                                                     {
                                                         state.threads_loaded = false;
@@ -3114,7 +3116,7 @@ impl SharkordApp {
                                             ui.horizontal(|ui| {
                                                 ui.spinner();
                                                 ui.label(
-                                                    egui::RichText::new("Henter tråde...")
+                                                    egui::RichText::new(tr!("Henter tråde...", "Loading threads..."))
                                                         .color(MUTED)
                                                         .size(12.0),
                                                 );
@@ -3123,7 +3125,7 @@ impl SharkordApp {
                                             ui.add_space(4.0);
                                             ui.label(
                                                 egui::RichText::new(
-                                                    "Tråde, du følger, vises her",
+                                                    tr!("Tråde, du følger, vises her", "Threads you follow appear here"),
                                                 )
                                                 .color(MUTED)
                                                 .size(12.0),
@@ -3158,7 +3160,7 @@ impl SharkordApp {
                                                 if ui
                                                     .add(
                                                         egui::Button::new(
-                                                            egui::RichText::new("Hent flere")
+                                                            egui::RichText::new(tr!("Hent flere", "Load more"))
                                                                 .color(TEXT_SOFT)
                                                                 .size(12.0),
                                                         )
@@ -3267,7 +3269,7 @@ impl SharkordApp {
                                             SIDEBAR,
                                         );
                                         let suffix = if user.id == state.own_user_id {
-                                            " (dig)"
+                                            tr!(" (dig)", " (you)")
                                         } else {
                                             ""
                                         };
@@ -3281,7 +3283,7 @@ impl SharkordApp {
                                             egui::FontId::proportional(14.0),
                                             if user.is_online() { color } else { MUTED },
                                         );
-                                        let resp = resp.on_hover_text("Vis profil");
+                                        let resp = resp.on_hover_text(tr!("Vis profil", "View profile"));
                                         if resp.hovered() {
                                             ui.ctx().set_cursor_icon(
                                                 egui::CursorIcon::PointingHand,
@@ -3360,9 +3362,9 @@ impl SharkordApp {
                                                 CallIcon::PanelRight,
                                                 state.show_members,
                                                 if state.show_members {
-                                                    "Skjul medlemslisten"
+                                                    tr!("Skjul medlemslisten", "Hide member list")
                                                 } else {
-                                                    "Vis medlemslisten"
+                                                    tr!("Vis medlemslisten", "Show member list")
                                                 },
                                             );
                                             if members_resp.clicked() {
@@ -3374,9 +3376,9 @@ impl SharkordApp {
                                                 CallIcon::Activity,
                                                 state.voice_stats_open,
                                                 if state.voice_stats_open {
-                                                    "Skjul transport-statistik"
+                                                    tr!("Skjul transport-statistik", "Hide transport statistics")
                                                 } else {
-                                                    "Vis transport-statistik"
+                                                    tr!("Vis transport-statistik", "Show transport statistics")
                                                 },
                                             );
                                             if stats_resp.clicked() {
@@ -3388,7 +3390,7 @@ impl SharkordApp {
                                                 ui,
                                                 CallIcon::Search,
                                                 false,
-                                                "Søg i beskeder og filer (Ctrl+K)",
+                                                tr!("Søg i beskeder og filer (Ctrl+K)", "Search messages and files (Ctrl+K)"),
                                             );
                                             if search_resp.clicked() {
                                                 open_search = true;
@@ -3398,7 +3400,7 @@ impl SharkordApp {
                                                 ui,
                                                 CallIcon::Monitor,
                                                 false,
-                                                "Åbn stemme-chat",
+                                                tr!("Åbn stemme-chat", "Open voice chat"),
                                             );
                                             if chat_resp.clicked() {
                                                 state.voice_view = None;
@@ -3425,7 +3427,7 @@ impl SharkordApp {
                                                 ui,
                                                 CallIcon::Speaker,
                                                 state.audio_controls_open,
-                                                "Lydstyrke pr. deltager",
+                                                tr!("Lydstyrke pr. deltager", "Volume per participant"),
                                             );
                                             if volume_resp.clicked() {
                                                 state.audio_controls_open =
@@ -3439,7 +3441,7 @@ impl SharkordApp {
                                                 ui,
                                                 CallIcon::Gear,
                                                 state.voice_options_open,
-                                                "Stemmeindstillinger",
+                                                tr!("Stemmeindstillinger", "Voice settings"),
                                             );
                                             if options_resp.clicked() {
                                                 state.voice_options_open =
@@ -3466,7 +3468,7 @@ impl SharkordApp {
                 let Some(selected_id) = state.selected_channel else {
                     ui.centered_and_justified(|ui| {
                         ui.label(
-                            egui::RichText::new("Vælg en kanal eller samtale til venstre")
+                            egui::RichText::new(tr!("Vælg en kanal eller samtale til venstre", "Choose a channel or conversation on the left"))
                                 .color(MUTED),
                         );
                     });
@@ -3544,9 +3546,9 @@ impl SharkordApp {
                                         CallIcon::PanelRight,
                                         state.show_members,
                                         if state.show_members {
-                                            "Skjul medlemslisten"
+                                            tr!("Skjul medlemslisten", "Hide member list")
                                         } else {
-                                            "Vis medlemslisten"
+                                            tr!("Vis medlemslisten", "Show member list")
                                         },
                                     )
                                     .clicked()
@@ -3561,7 +3563,7 @@ impl SharkordApp {
                                             .fill(egui::Color32::TRANSPARENT)
                                             .stroke(egui::Stroke::NONE),
                                         )
-                                        .on_hover_text("Vis pinnede beskeder")
+                                        .on_hover_text(tr!("Vis pinnede beskeder", "Show pinned messages"))
                                         .clicked()
                                     {
                                         let _ = cmd_tx.send(UiCommand::GetPinned {
@@ -3569,9 +3571,9 @@ impl SharkordApp {
                                         });
                                     }
                                     let (search_label, search_w) = if wide_header {
-                                        ("🔍  Søg   Ctrl+K", 182.0)
+                                        (tr!("🔍  Søg   Ctrl+K", "🔍  Search   Ctrl+K"), 182.0)
                                     } else {
-                                        ("🔍  Søg", 104.0)
+                                        (tr!("🔍  Søg", "🔍  Search"), 104.0)
                                     };
                                     if ui
                                         .add_sized(
@@ -3584,7 +3586,7 @@ impl SharkordApp {
                                             .fill(CARD_DARK)
                                             .stroke(egui::Stroke::new(1.0, BORDER)),
                                         )
-                                        .on_hover_text("Søg i beskeder og filer (Ctrl+K)")
+                                        .on_hover_text(tr!("Søg i beskeder og filer (Ctrl+K)", "Search messages and files (Ctrl+K)"))
                                         .clicked()
                                     {
                                         open_search = true;
@@ -3595,14 +3597,14 @@ impl SharkordApp {
                                         if ui
                                             .add(
                                                 egui::Button::new(
-                                                    egui::RichText::new("Tilbage til opkaldet")
+                                                    egui::RichText::new(tr!("Tilbage til opkaldet", "Back to the call"))
                                                         .size(12.0)
                                                         .color(WEB_TEXT),
                                                 )
                                                 .fill(WEB_CARD)
                                                 .stroke(egui::Stroke::new(1.0, WEB_BORDER)),
                                             )
-                                            .on_hover_text("Vis opkaldet igen")
+                                            .on_hover_text(tr!("Vis opkaldet igen", "Show the call again"))
                                             .clicked()
                                         {
                                             state.voice_view = Some(selected_id);
@@ -3622,19 +3624,19 @@ impl SharkordApp {
                 if let Some(message_id) = state.confirm_delete_message {
                     let mut confirmed = false;
                     let mut cancelled = false;
-                    egui::Window::new("Slet besked")
+                    egui::Window::new(tr!("Slet besked", "Delete message"))
                         .collapsible(false)
                         .resizable(false)
                         .pivot(egui::Align2::CENTER_CENTER)
                         .default_pos(ui.ctx().screen_rect().center())
                         .show(ui.ctx(), |ui| {
-                            ui.label("Er du sikker på, at du vil slette denne besked?");
+                            ui.label(tr!("Er du sikker på, at du vil slette denne besked?", "Are you sure you want to delete this message?"));
                             ui.add_space(8.0);
                             ui.horizontal(|ui| {
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            egui::RichText::new("Ja, slet").color(WHITE),
+                                            egui::RichText::new(tr!("Ja, slet", "Yes, delete")).color(WHITE),
                                         )
                                         .fill(RED),
                                     )
@@ -3642,7 +3644,7 @@ impl SharkordApp {
                                 {
                                     confirmed = true;
                                 }
-                                if ui.button("Annuller").clicked() {
+                                if ui.button(tr!("Annuller", "Cancel")).clicked() {
                                     cancelled = true;
                                 }
                             });
@@ -3680,11 +3682,11 @@ impl SharkordApp {
 
                         // Message input bar at the bottom.
                         let hint = if is_dm {
-                            format!("Send en besked til @{display_name}")
+                            tr_fmt!("Send en besked til @{display_name}", "Send a message to @{display_name}")
                         } else if is_voice_channel {
-                            format!("Send en besked til {display_name}")
+                            tr_fmt!("Send en besked til {display_name}", "Send a message to {display_name}")
                         } else {
-                            format!("Send en besked til #{display_name}")
+                            tr_fmt!("Send en besked til #{display_name}", "Send a message to #{display_name}")
                         };
                         egui::TopBottomPanel::bottom("chat_input")
                             .resizable(false)
@@ -3710,13 +3712,13 @@ impl SharkordApp {
                                                 .unwrap_or_else(|| "besked".to_string());
                                             ui.horizontal(|ui| {
                                                 ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "↪ Svar til {target_name}"
+                                                    egui::RichText::new(tr_fmt!(
+                                                        "↪ Svar til {target_name}", "↪ Reply to {target_name}"
                                                     ))
                                                     .color(MUTED)
                                                     .size(11.5),
                                                 );
-                                                if ui.small_button("Annuller").clicked() {
+                                                if ui.small_button(tr!("Annuller", "Cancel")).clicked() {
                                                     state.reply_target = None;
                                                 }
                                             });
@@ -3764,7 +3766,7 @@ impl SharkordApp {
                                                 },
                                             );
                                             if emoji_resp
-                                                .on_hover_text("Vælg emoji")
+                                                .on_hover_text(tr!("Vælg emoji", "Choose emoji"))
                                                 .clicked()
                                             {
                                                 let opening = !state.composer_emoji_open;
@@ -3823,13 +3825,13 @@ impl SharkordApp {
                                 ui.add_space(8.0);
                                 if state.messages_loading {
                                     ui.label(
-                                        egui::RichText::new("Henter beskeder...")
+                                        egui::RichText::new(tr!("Henter beskeder...", "Loading messages..."))
                                             .color(MUTED),
                                     );
                                 } else if messages.is_empty() {
                                     ui.label(
                                         egui::RichText::new(
-                                            "Ingen beskeder endnu. Skriv den første besked herunder.",
+                                            tr!("Ingen beskeder endnu. Skriv den første besked herunder.", "No messages yet. Write the first message below."),
                                         )
                                         .color(MUTED),
                                     );
@@ -3863,6 +3865,7 @@ impl SharkordApp {
         };
         if let Some(prefs) = share_prefs {
             self.config.prefs = prefs;
+            crate::lang::set(&self.config.prefs.language);
             config::save(&self.config);
         }
 
@@ -3872,7 +3875,7 @@ impl SharkordApp {
                 let mut keep_open = true;
                 let mut close_clicked = false;
                 let mut unpin: Option<i64> = None;
-                egui::Window::new(format!("Pinnede beskeder ({})", pinned.len()))
+                egui::Window::new(tr_fmt!("Pinnede beskeder ({})", "Pinned messages ({})", pinned.len()))
                     .title_bar(false)
                     .default_width(420.0)
                     .collapsible(false)
@@ -3881,8 +3884,8 @@ impl SharkordApp {
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "Pinnede beskeder ({})",
+                                egui::RichText::new(tr_fmt!(
+                                    "Pinnede beskeder ({})", "Pinned messages ({})",
                                     pinned.len()
                                 ))
                                 .strong()
@@ -3900,7 +3903,7 @@ impl SharkordApp {
                         });
                         ui.separator();
                         if pinned.is_empty() {
-                            ui.weak("Ingen pinnede beskeder i denne kanal.");
+                            ui.weak(tr!("Ingen pinnede beskeder i denne kanal.", "No pinned messages in this channel."));
                         }
                         let can_pin = has_permission(&state.permissions, "PIN_MESSAGES");
                         for m in &pinned {
@@ -3910,17 +3913,17 @@ impl SharkordApp {
                                 ui.strong(author);
                                 ui.label(":");
                                 if text.is_empty() && !m.files.is_empty() {
-                                    ui.label(egui::RichText::new("(vedhæftet fil)").italics());
+                                    ui.label(egui::RichText::new(tr!("(vedhæftet fil)", "(attachment)")).italics());
                                 } else {
                                     ui.label(text);
                                 }
                             });
-                            if can_pin && ui.small_button("Fjern pin").clicked() {
+                            if can_pin && ui.small_button(tr!("Fjern pin", "Unpin")).clicked() {
                                 unpin = Some(m.id);
                             }
                             ui.separator();
                         }
-                        if ui.button("Luk").clicked() {
+                        if ui.button(tr!("Luk", "Close")).clicked() {
                             close_clicked = true;
                         }
                     });
@@ -3936,7 +3939,7 @@ impl SharkordApp {
         // Add category dialog.
         if self.add_category_open {
             let mut keep_open = true;
-            egui::Window::new("Tilføj kategori")
+            egui::Window::new(tr!("Tilføj kategori", "Add category"))
                 .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
@@ -3945,7 +3948,7 @@ impl SharkordApp {
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new("Tilføj kategori")
+                            egui::RichText::new(tr!("Tilføj kategori", "Add category"))
                                 .strong()
                                 .color(TEXT)
                                 .size(15.0),
@@ -3960,7 +3963,7 @@ impl SharkordApp {
                         );
                     });
                     ui.separator();
-                    ui.label("Navn på kategori");
+                    ui.label(tr!("Navn på kategori", "Category name"));
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.add_category_name)
                             .desired_width(240.0)
@@ -3972,7 +3975,7 @@ impl SharkordApp {
                     let clicked = ui
                         .add_enabled(
                             !self.add_category_name.trim().is_empty(),
-                            egui::Button::new("Opret"),
+                            egui::Button::new(tr!("Opret", "Create")),
                         )
                         .clicked();
                     if clicked || enter {
@@ -4014,6 +4017,8 @@ impl SharkordApp {
         }
         if let Some(prefs) = saved_prefs {
             self.config.prefs = prefs.clone();
+            crate::lang::set(&prefs.language);
+            ctx.request_repaint();
             config::save(&self.config);
             // Apply microphone filter changes to an active voice call at once.
             let _ = self.cmd_tx.send(UiCommand::SetMicFilters(mic_filters_from_prefs(&prefs)));
@@ -4028,6 +4033,8 @@ impl SharkordApp {
             if self.config.prefs != state.prefs {
                 let prefs = state.prefs.clone();
                 self.config.prefs = prefs.clone();
+                crate::lang::set(&prefs.language);
+                ctx.request_repaint();
                 config::save(&self.config);
                 let _ = self.cmd_tx.send(UiCommand::SetMicFilters(mic_filters_from_prefs(&prefs)));
                 if let Some(state) = self.state.as_mut() {
@@ -4160,7 +4167,7 @@ fn user_popover_ui(
     let status_raw = user.status.as_deref().unwrap_or("offline");
     let (status_text, status_color) = match status_raw {
         "online" => ("Online", GREEN),
-        "idle" => ("Fraværende", egui::Color32::from_rgb(240, 180, 60)),
+        "idle" => (tr!("Fraværende", "Away"), egui::Color32::from_rgb(240, 180, 60)),
         _ => ("Offline", MUTED),
     };
     let member_since = Local
@@ -4217,9 +4224,9 @@ fn user_popover_ui(
                         painter.rect_filled(rect, top_round, profile_color);
                     }
                     let badge = if user.banned {
-                        Some(("Bannet", RED))
+                        Some((tr!("Bannet", "Banned"), RED))
                     } else if is_deleted {
-                        Some(("Slettet", MUTED))
+                        Some((tr!("Slettet", "Deleted"), MUTED))
                     } else {
                         None
                     };
@@ -4331,7 +4338,7 @@ fn user_popover_ui(
                     ui.horizontal(|ui| {
                         ui.add_space(16.0);
                         ui.label(
-                            egui::RichText::new(format!("Medlem siden {member_since}"))
+                            egui::RichText::new(tr_fmt!("Medlem siden {member_since}", "Member since {member_since}"))
                                 .color(MUTED)
                                 .size(11.0),
                         );
@@ -4343,7 +4350,7 @@ fn user_popover_ui(
                                     && popover_icon_button(
                                         ui,
                                         crate::icons::LineIcon::UserCog,
-                                        "Moderér",
+                                        tr!("Moderér", "Moderate"),
                                     )
                                 {
                                     moderate_clicked = true;
@@ -4352,7 +4359,7 @@ fn user_popover_ui(
                                     && popover_icon_button(
                                         ui,
                                         crate::icons::LineIcon::MessageSquare,
-                                        "Send DM",
+                                        tr!("Send privat besked", "Send direct message"),
                                     )
                                 {
                                     dm_clicked = true;
@@ -4419,6 +4426,47 @@ fn format_opt_pct(pct: Option<f32>) -> String {
     }
 }
 
+/// Translate the engine's Danish transport state labels when English is active.
+fn transport_state_label(value: &str) -> String {
+    if !crate::lang::is_en() {
+        return value.to_string();
+    }
+    let en = match value {
+        "ny" => "new",
+        "tjekker" => "checking",
+        "forbundet" => "connected",
+        "afbrudt" => "disconnected",
+        "fejlet" => "failed",
+        "lukket" => "closed",
+        "ukendt" => "unknown",
+        _ => return value.to_string(),
+    };
+    en.to_string()
+}
+
+/// Translate the engine's Danish media stream labels when English is active.
+fn stream_label(label: &str) -> String {
+    if !crate::lang::is_en() {
+        return label.to_string();
+    }
+    let en = match label {
+        "Mikrofon" => "Microphone".to_string(),
+        "Skærmdeling" => "Screen share".to_string(),
+        "Kamera" => "Camera".to_string(),
+        "Skærmlyd" => "Screen audio".to_string(),
+        "Modtaget lyd" => "Received audio".to_string(),
+        "Modtaget video" => "Received video".to_string(),
+        other if other.starts_with("Medie ") => {
+            format!("Media {}", &other["Medie ".len()..])
+        }
+        other if other.starts_with("Modtaget medie ") => {
+            format!("Received media {}", &other["Modtaget medie ".len()..])
+        }
+        _ => return label.to_string(),
+    };
+    en
+}
+
 fn transport_tone(value: &str) -> egui::Color32 {
     match value {
         "forbundet" => GREEN,
@@ -4464,38 +4512,38 @@ fn stream_stats_row(ui: &mut egui::Ui, stream: &VoiceStreamStats) {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    egui::RichText::new(&stream.label)
+                    egui::RichText::new(stream_label(&stream.label))
                         .color(TEXT)
                         .size(11.5)
                         .strong(),
                 );
                 stat_pill(
                     ui,
-                    "Rate",
+                    tr!("Hastighed", "Rate"),
                     &format_bitrate_bps(stream.bitrate_bps),
-                    "Hvor meget data denne strøm sender eller modtager lige nu.",
+                    tr!("Hvor meget data denne strøm sender eller modtager lige nu.", "How much data this stream sends or receives right now."),
                     TEXT,
                 );
                 stat_pill(
                     ui,
                     "Data",
                     &format_data_bytes(stream.bytes),
-                    "Samlet datamængde for denne strøm.",
+                    tr!("Samlet datamængde for denne strøm.", "Total amount of data for this stream."),
                     TEXT,
                 );
                 stat_pill(
                     ui,
-                    "Pakker",
+                    tr!("Pakker", "Packets"),
                     &stream.packets.to_string(),
-                    "Samlet antal RTP-pakker for denne strøm.",
+                    tr!("Samlet antal RTP-pakker for denne strøm.", "Total number of RTP packets for this stream."),
                     TEXT,
                 );
                 if let Some(loss) = stream.loss_pct {
                     stat_pill(
                         ui,
-                        "Tab",
+                        tr!("Tab", "Loss"),
                         &format_opt_pct(Some(loss)),
-                        "Hvor stor en del af pakkerne i denne strøm der er tabt.",
+                        tr!("Hvor stor en del af pakkerne i denne strøm der er tabt.", "How much of the packets in this stream are lost."),
                         loss_tone(Some(loss)),
                     );
                 }
@@ -4504,7 +4552,7 @@ fn stream_stats_row(ui: &mut egui::Ui, stream: &VoiceStreamStats) {
                         ui,
                         "RTT",
                         &format_opt_ms(Some(rtt)),
-                        "Tid for en pakke frem og tilbage på denne strøm.",
+                        tr!("Tid for en pakke frem og tilbage på denne strøm.", "Round-trip time for a packet on this stream."),
                         TEXT,
                     );
                 }
@@ -4513,7 +4561,7 @@ fn stream_stats_row(ui: &mut egui::Ui, stream: &VoiceStreamStats) {
                         ui,
                         "NACK",
                         &stream.nacks.to_string(),
-                        "Antal anmodninger om at sende tabte pakker igen.",
+                        tr!("Antal anmodninger om at sende tabte pakker igen.", "Number of requests to resend lost packets."),
                         MUTED,
                     );
                 }
@@ -4522,7 +4570,7 @@ fn stream_stats_row(ui: &mut egui::Ui, stream: &VoiceStreamStats) {
                         ui,
                         "PLI",
                         &stream.plis.to_string(),
-                        "Antal anmodninger om et nyt nøglebillede i videoen.",
+                        tr!("Antal anmodninger om et nyt nøglebillede i videoen.", "Number of requests for a new video keyframe."),
                         MUTED,
                     );
                 }
@@ -4531,7 +4579,7 @@ fn stream_stats_row(ui: &mut egui::Ui, stream: &VoiceStreamStats) {
                         ui,
                         "FIR",
                         &stream.firs.to_string(),
-                        "Antal anmodninger om at genstarte videobilledet.",
+                        tr!("Antal anmodninger om at genstarte videobilledet.", "Number of requests to restart the video picture."),
                         MUTED,
                     );
                 }
@@ -4557,22 +4605,22 @@ fn transport_stats_section(ui: &mut egui::Ui, stats: &VoiceTransportStats) {
                 stat_pill(
                     ui,
                     "Status",
-                    &stats.state,
-                    "Om forbindelsen til denne transport er sat op.",
+                    &transport_state_label(&stats.state),
+                    tr!("Om forbindelsen til denne transport er sat op.", "Whether the connection for this transport is established."),
                     transport_tone(&stats.state),
                 );
                 stat_pill(
                     ui,
                     "ICE",
-                    &stats.ice,
-                    "ICE finder den netværksrute, som lyd og video skal bruge.",
+                    &transport_state_label(&stats.ice),
+                    tr!("ICE finder den netværksrute, som lyd og video skal bruge.", "ICE finds the network route that audio and video use."),
                     transport_tone(&stats.ice),
                 );
                 stat_pill(
                     ui,
                     "DTLS",
-                    &stats.dtls,
-                    "DTLS krypterer forbindelsen mellem dig og serveren.",
+                    &transport_state_label(&stats.dtls),
+                    tr!("DTLS krypterer forbindelsen mellem dig og serveren.", "DTLS encrypts the connection between you and the server."),
                     transport_tone(&stats.dtls),
                 );
             });
@@ -4580,31 +4628,31 @@ fn transport_stats_section(ui: &mut egui::Ui, stats: &VoiceTransportStats) {
             ui.horizontal_wrapped(|ui| {
                 stat_pill(
                     ui,
-                    "Sendt nu",
+                    tr!("Sendt nu", "Sent now"),
                     &format_bitrate_bps(stats.bitrate_sent_bps),
-                    "Hvor meget data du sender lige nu over denne transport.",
+                    tr!("Hvor meget data du sender lige nu over denne transport.", "How much data you are sending over this transport right now."),
                     TEXT,
                 );
                 stat_pill(
                     ui,
-                    "Modtaget nu",
+                    tr!("Modtaget nu", "Received now"),
                     &format_bitrate_bps(stats.bitrate_received_bps),
-                    "Hvor meget data du modtager lige nu over denne transport.",
+                    tr!("Hvor meget data du modtager lige nu over denne transport.", "How much data you are receiving over this transport right now."),
                     TEXT,
                 );
                 stat_pill(
                     ui,
                     "RTT",
                     &format_opt_ms(stats.rtt_ms),
-                    "Hvor lang tid en pakke tager frem og tilbage (rundtur-tid).",
+                    tr!("Hvor lang tid en pakke tager frem og tilbage (rundtur-tid).", "How long a packet takes to go there and back (round-trip time)."),
                     TEXT,
                 );
                 if let Some(bps) = stats.available_out_bps {
                     stat_pill(
                         ui,
-                        "Ledig ud",
+                        tr!("Ledig ud", "Available out"),
                         &format_bitrate_bps(bps),
-                        "Skøn over hvor meget båndbredde du kan sende med.",
+                        tr!("Skøn over hvor meget båndbredde du kan sende med.", "Estimate of how much bandwidth you can send with."),
                         TEXT,
                     );
                 }
@@ -4613,30 +4661,30 @@ fn transport_stats_section(ui: &mut egui::Ui, stats: &VoiceTransportStats) {
             ui.horizontal_wrapped(|ui| {
                 stat_pill(
                     ui,
-                    "Sendt",
+                    tr!("Sendt", "Sent"),
                     &format_data_bytes(stats.bytes_sent),
-                    "Samlet datamængde sendt over denne transport.",
+                    tr!("Samlet datamængde sendt over denne transport.", "Total amount of data sent over this transport."),
                     TEXT,
                 );
                 stat_pill(
                     ui,
-                    "Modtaget",
+                    tr!("Modtaget", "Received"),
                     &format_data_bytes(stats.bytes_received),
-                    "Samlet datamængde modtaget over denne transport.",
+                    tr!("Samlet datamængde modtaget over denne transport.", "Total amount of data received over this transport."),
                     TEXT,
                 );
                 stat_pill(
                     ui,
-                    "Tab sendt",
+                    tr!("Tab sendt", "Loss sent"),
                     &format_opt_pct(stats.loss_sent_pct),
-                    "Hvor stor en del af de sendte pakker der er tabt.",
+                    tr!("Hvor stor en del af de sendte pakker der er tabt.", "How much of the sent packets are lost."),
                     loss_tone(stats.loss_sent_pct),
                 );
                 stat_pill(
                     ui,
-                    "Tab modtaget",
+                    tr!("Tab modtaget", "Loss received"),
                     &format_opt_pct(stats.loss_received_pct),
-                    "Hvor stor en del af de modtagne pakker der er tabt.",
+                    tr!("Hvor stor en del af de modtagne pakker der er tabt.", "How much of the received packets are lost."),
                     loss_tone(stats.loss_received_pct),
                 );
             });
@@ -4650,7 +4698,7 @@ fn transport_stats_section(ui: &mut egui::Ui, stats: &VoiceTransportStats) {
                         .map(|p| format!(" ({p})"))
                         .unwrap_or_default()
                 ),
-                _ => "Ingen valgt netværksrute endnu (ICE er ikke færdig).".to_string(),
+                _ => tr!("Ingen valgt netværksrute endnu (ICE er ikke færdig).", "No network route selected yet (ICE is not done).").to_string(),
             };
             ui.add(
                 egui::Label::new(
@@ -4660,11 +4708,11 @@ fn transport_stats_section(ui: &mut egui::Ui, stats: &VoiceTransportStats) {
                         .color(MUTED),
                 ),
             )
-            .on_hover_text("Den valgte netværksrute: din adresse → serverens adresse.");
+            .on_hover_text(tr!("Den valgte netværksrute: din adresse → serverens adresse.", "The selected network route: your address → the server address."));
             if stats.streams.is_empty() {
                 ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new("Ingen mediestrømme rapporteret endnu.")
+                    egui::RichText::new(tr!("Ingen mediestrømme rapporteret endnu.", "No media streams reported yet."))
                         .color(MUTED)
                         .size(11.0),
                 );
@@ -4689,7 +4737,7 @@ fn voice_stats_window(ctx: &egui::Context, state: &mut SessionState) {
     }
     let mut open = true;
     let mut close_clicked = false;
-    egui::Window::new("Transport-statistik")
+    egui::Window::new(tr!("Transport-statistik", "Transport statistics"))
         .id(egui::Id::new("voice_transport_stats"))
         .open(&mut open)
         .collapsible(false)
@@ -4700,7 +4748,7 @@ fn voice_stats_window(ctx: &egui::Context, state: &mut SessionState) {
             ui.set_width(460.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("Transport-statistik")
+                    egui::RichText::new(tr!("Transport-statistik", "Transport statistics"))
                         .color(TEXT)
                         .size(16.0)
                         .strong(),
@@ -4712,7 +4760,7 @@ fn voice_stats_window(ctx: &egui::Context, state: &mut SessionState) {
                 });
             });
             ui.label(
-                egui::RichText::new("Live tal fra lyd- og videoforbindelsen. Opdateres ca. hvert sekund.")
+                egui::RichText::new(tr!("Live tal fra lyd- og videoforbindelsen. Opdateres ca. hvert sekund.", "Live numbers from the audio and video connection. Updated about once per second."))
                     .color(MUTED)
                     .size(11.0),
             );
@@ -4723,7 +4771,7 @@ fn voice_stats_window(ctx: &egui::Context, state: &mut SessionState) {
                 transport_stats_section(ui, &stats.consumer);
             } else {
                 ui.label(
-                    egui::RichText::new("Venter på første måling fra motoren ...")
+                    egui::RichText::new(tr!("Venter på første måling fra motoren ...", "Waiting for the first measurement from the engine ..."))
                         .color(MUTED)
                         .size(12.0),
                 );
@@ -4748,7 +4796,7 @@ fn screen_quality_from_prefs(prefs: &Prefs) -> ScreenQuality {
 fn screen_quality_controls(ui: &mut egui::Ui, prefs: &mut Prefs, id_prefix: &str) -> bool {
     let mut changed = false;
     ui.horizontal_wrapped(|ui| {
-        ui.label(egui::RichText::new("Opløsning").color(MUTED).size(12.0));
+        ui.label(egui::RichText::new(tr!("Opløsning", "Resolution")).color(MUTED).size(12.0));
         let res_label = format!("{}x{}", prefs.screen_width, prefs.screen_height);
         egui::ComboBox::from_id_salt((id_prefix, "res"))
             .selected_text(res_label)
@@ -4774,7 +4822,7 @@ fn screen_quality_controls(ui: &mut egui::Ui, prefs: &mut Prefs, id_prefix: &str
             })
             .response
             .on_hover_text(
-                "Hvor skarpt skærmbilledet er. Vælg 2560x1440 (1440p) for 1440p.",
+                tr!("Hvor skarpt skærmbilledet er. Vælg 2560x1440 (1440p) for 1440p.", "How sharp the picture is. Choose 2560x1440 (1440p) for 1440p."),
             );
         ui.label(egui::RichText::new("FPS").color(MUTED).size(12.0));
         egui::ComboBox::from_id_salt((id_prefix, "fps"))
@@ -4794,8 +4842,8 @@ fn screen_quality_controls(ui: &mut egui::Ui, prefs: &mut Prefs, id_prefix: &str
                 }
             })
             .response
-            .on_hover_text("Hvor mange billeder i sekundet. 60 giver mere flydende video.");
-        ui.label(egui::RichText::new("Internetbrug").color(MUTED).size(12.0));
+            .on_hover_text(tr!("Hvor mange billeder i sekundet. 60 giver mere flydende video.", "How many frames per second. 60 gives smoother video."));
+        ui.label(egui::RichText::new(tr!("Internetbrug", "Internet usage")).color(MUTED).size(12.0));
         let bitrate = ui
             .add(
                 egui::DragValue::new(&mut prefs.screen_bitrate_kbps)
@@ -4803,7 +4851,7 @@ fn screen_quality_controls(ui: &mut egui::Ui, prefs: &mut Prefs, id_prefix: &str
                     .speed(250.0)
                     .suffix(" kbit/s"),
             )
-            .on_hover_text("Højere tal giver skarpere video, men bruger mere internet.");
+            .on_hover_text(tr!("Højere tal giver skarpere video, men bruger mere internet.", "Higher numbers give sharper video but use more internet."));
         if bitrate.changed() {
             changed = true;
         }
@@ -4882,7 +4930,7 @@ fn channel_title(state: &SessionState, channel_id: i64) -> String {
             .iter()
             .find(|c| c.id == channel_id)
             .map(|c| format!("# {}", c.name))
-            .unwrap_or_else(|| "# Kanal".to_string())
+            .unwrap_or_else(|| tr!("# Kanal", "# Channel").to_string())
     }
 }
 
@@ -5087,7 +5135,7 @@ fn dm_row(
                 ui.id().with(("dm_close", channel_id)),
                 egui::Sense::click(),
             )
-            .on_hover_text("Luk samtale");
+            .on_hover_text(tr!("Luk samtale", "Close conversation"));
         let close_hovered = close_resp.hovered();
         closed = close_resp.clicked();
         if selected || resp.hovered() || close_hovered {
@@ -5128,7 +5176,7 @@ fn dm_row(
             WHITE,
         );
     }
-    let resp = resp.on_hover_text(format!("Direkte besked med {name}"));
+    let resp = resp.on_hover_text(tr_fmt!("Direkte besked med {name}", "Direct message with {name}"));
     (resp, closed)
 }
 
@@ -5136,11 +5184,11 @@ fn relative_time(ms: i64) -> String {
     let now = Local::now().timestamp_millis();
     let secs = ((now - ms).max(0) / 1000) as i64;
     if secs < 60 {
-        "nu".to_string()
+        tr!("nu", "now").to_string()
     } else if secs < 3600 {
         format!("{} min", secs / 60)
     } else if secs < 86_400 {
-        format!("{} t", secs / 3600)
+        tr_fmt!("{} t", "{} h", secs / 3600)
     } else {
         format!("{} d", secs / 86_400)
     }
@@ -5173,9 +5221,9 @@ fn thread_row(
         .map(|id| state.user_name(id))
         .unwrap_or_else(|| {
             if thread.plugin_id.is_some() {
-                "Plugin".to_string()
+                tr!("Udvidelse", "Extension").to_string()
             } else {
-                "Ukendt".to_string()
+                tr!("Ukendt", "Unknown").to_string()
             }
         });
     let user = thread.user_id.and_then(|id| state.users.iter().find(|u| u.id == id));
@@ -5208,7 +5256,7 @@ fn thread_row(
         .as_deref()
         .map(sharkord_core::html::html_to_text)
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "Ingen tekst".to_string());
+        .unwrap_or_else(|| tr!("Ingen tekst", "No text").to_string());
     painter.text(
         egui::pos2(rect.left() + 46.0, rect.top() + 35.0),
         egui::Align2::LEFT_CENTER,
@@ -5244,7 +5292,7 @@ fn thread_row(
     painter.text(
         egui::pos2(x + 2.0, rect.top() + 58.0),
         egui::Align2::LEFT_CENTER,
-        format!("{} svar", thread.reply_count),
+        tr_fmt!("{} svar", "{} replies", thread.reply_count),
         egui::FontId::proportional(11.0),
         MUTED,
     );
@@ -5631,7 +5679,7 @@ fn voice_disconnect_button(ui: &mut egui::Ui, label: &str) -> bool {
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp.on_hover_text("Afbryd opkaldet").clicked()
+    resp.on_hover_text(tr!("Afbryd opkaldet", "Disconnect call")).clicked()
 }
 
 fn paint_voice_badge(
@@ -5778,9 +5826,9 @@ fn channel_row(
             elapsed.as_deref(),
         )
         .on_hover_text(if joined {
-            "Du er i denne stemmekanal"
+            tr!("Du er i denne stemmekanal", "You are in this voice channel")
         } else {
-            "Klik for at deltage"
+            tr!("Klik for at deltage", "Click to join")
         });
         if resp.clicked() {
             state.voice_view = Some(channel.id);
@@ -5867,23 +5915,23 @@ fn channel_row(
             }
             let mut tip = Vec::new();
             tip.push(if mic_muted {
-                "Mikrofon slået fra"
+                tr!("Mikrofon slået fra", "Microphone muted")
             } else {
-                "Mikrofonen er slået til"
+                tr!("Mikrofonen er slået til", "Microphone unmuted")
             });
             tip.push(if sound_muted {
-                "Lyd slået fra"
+                tr!("Lyd slået fra", "Sound muted")
             } else {
-                "Lyd slået til"
+                tr!("Lyd slået til", "Sound unmuted")
             });
             if sharing_screen {
-                tip.push("Deler skærm");
+                tip.push(tr!("Deler skærm", "Sharing screen"));
             }
             if webcam_enabled {
-                tip.push("Kamera slået til");
+                tip.push(tr!("Kamera slået til", "Camera on"));
             }
             if clickable {
-                tip.push("Vis profil");
+                tip.push(tr!("Vis profil", "View profile"));
             }
             let tip = tip.join(" · ");
             let row_resp = row_resp.on_hover_text(tip);
@@ -5955,7 +6003,7 @@ fn render_share_picker(
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("Del din skærm")
+                    egui::RichText::new(tr!("Del din skærm", "Share your screen"))
                         .strong()
                         .size(18.0)
                         .color(TEXT),
@@ -5968,13 +6016,13 @@ fn render_share_picker(
             });
             ui.add_space(4.0);
             ui.label(
-                egui::RichText::new("Vælg hvilken skærm eller hvilket program du vil dele.")
+                egui::RichText::new(tr!("Vælg hvilken skærm eller hvilket program du vil dele.", "Choose which screen or application to share."))
                     .color(MUTED)
                     .size(12.5),
             );
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                for (i, label) in ["Hele skærmen", "Programmer"].iter().enumerate() {
+                for (i, label) in [tr!("Hele skærmen", "Entire screen"), tr!("Programmer", "Applications")].iter().enumerate() {
                     let selected = tab == i;
                     let btn = egui::Button::new(
                         egui::RichText::new(*label)
@@ -6011,9 +6059,9 @@ fn render_share_picker(
                         ui.vertical_centered(|ui| {
                             ui.label(
                                 egui::RichText::new(if tab == 1 {
-                                    "Ingen åbne programmer fundet. Åbn det program, du vil dele, og prøv igen."
+                                    tr!("Ingen åbne programmer fundet. Åbn det program, du vil dele, og prøv igen.", "No open applications found. Open the application you want to share and try again.")
                                 } else {
-                                    "Ingen skærme fundet."
+                                    tr!("Ingen skærme fundet.", "No screens found.")
                                 })
                                 .color(MUTED),
                             );
@@ -6140,10 +6188,10 @@ fn render_share_picker(
                 });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Skærmlyd:").color(MUTED).size(12.0));
+                ui.label(egui::RichText::new(tr!("Skærmlyd:", "Screen audio:")).color(MUTED).size(12.0));
                 if !state.prefs.share_system_audio {
                     ui.label(
-                        egui::RichText::new("slået fra i Enheder")
+                        egui::RichText::new(tr!("slået fra i Enheder", "off in Devices"))
                             .color(MUTED)
                             .size(12.0),
                     );
@@ -6157,7 +6205,7 @@ fn render_share_picker(
                                 .find(|a| a.pid == pid)
                                 .map(|a| a.name.clone())
                         })
-                        .unwrap_or_else(|| "Hele systemet".to_string());
+                        .unwrap_or_else(|| tr!("Hele systemet", "Entire system").to_string());
                     let apps: Vec<(u32, String)> = state
                         .share_audio_apps
                         .iter()
@@ -6167,14 +6215,14 @@ fn render_share_picker(
                         .selected_text(selected)
                         .width(210.0)
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut state.share_audio_pid, None, "Hele systemet");
+                            ui.selectable_value(&mut state.share_audio_pid, None, tr!("Hele systemet", "Entire system"));
                             for (pid, name) in apps {
                                 ui.selectable_value(&mut state.share_audio_pid, Some(pid), name);
                             }
                         })
                         .response
                         .on_hover_text(
-                            "Al systemlyd undtagen Sharkord. Vælg et spil eller en app for kun at dele dens lyd.",
+                            tr!("Al systemlyd undtagen Sharkord. Vælg et spil eller en app for kun at dele dens lyd.", "All system audio except Sharkord. Choose a game or app to share only its audio."),
                         );
                 }
             });
@@ -6190,8 +6238,8 @@ fn render_share_picker(
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let chosen_label = match chosen {
-                    Some(t) => format!(
-                        "Valgt: {}",
+                    Some(t) => tr_fmt!(
+                        "Valgt: {}", "Selected: {}",
                         state
                             .share_targets
                             .iter()
@@ -6199,7 +6247,7 @@ fn render_share_picker(
                             .map(|i| i.title.clone())
                             .unwrap_or_default()
                     ),
-                    None => "Vælg en skærm eller et program".to_string(),
+                    None => tr!("Vælg en skærm eller et program", "Choose a screen or application").to_string(),
                 };
                 ui.label(
                     egui::RichText::new(chosen_label)
@@ -6211,7 +6259,7 @@ fn render_share_picker(
                         .add_enabled(
                             chosen.is_some(),
                             egui::Button::new(
-                                egui::RichText::new("Del").color(WHITE).strong(),
+                                egui::RichText::new(tr!("Del", "Share")).color(WHITE).strong(),
                             )
                             .fill(BLURPLE)
                             .min_size(egui::vec2(88.0, 34.0)),
@@ -6222,7 +6270,7 @@ fn render_share_picker(
                     }
                     if ui
                         .add(
-                            egui::Button::new(egui::RichText::new("Annuller").color(TEXT))
+                            egui::Button::new(egui::RichText::new(tr!("Annuller", "Cancel")).color(TEXT))
                                 .fill(CARD)
                                 .min_size(egui::vec2(88.0, 34.0)),
                         )
@@ -6347,13 +6395,13 @@ fn render_voice_view(
         .iter()
         .map(|k| {
             let label = if k == "own-screen" {
-                "Din skærm".to_string()
+                tr!("Din skærm", "Your screen").to_string()
             } else if k == "own-camera" {
-                "Dit kamera".to_string()
+                tr!("Dit kamera", "Your camera").to_string()
             } else if let Some(rest) = k.strip_prefix("screen:") {
-                format!("Skærm: {}", state.user_name(rest.parse().unwrap_or(0)))
+                tr_fmt!("Skærm: {}", "Screen: {}", state.user_name(rest.parse().unwrap_or(0)))
             } else if let Some(rest) = k.strip_prefix("video:") {
-                format!("Kamera: {}", state.user_name(rest.parse().unwrap_or(0)))
+                tr_fmt!("Kamera: {}", "Camera: {}", state.user_name(rest.parse().unwrap_or(0)))
             } else {
                 k.clone()
             };
@@ -6436,9 +6484,9 @@ fn render_voice_view(
                         None
                     },
                     if own_state.mic_muted {
-                        "Slå mikrofonen til"
+                        tr!("Slå mikrofonen til", "Unmute microphone")
                     } else {
-                        "Slå mikrofonen fra"
+                        tr!("Slå mikrofonen fra", "Mute microphone")
                     },
                 ) {
                     update = Some((!own_state.mic_muted, own_state.sound_muted));
@@ -6463,9 +6511,9 @@ fn render_voice_view(
                         None
                     },
                     if own_state.sound_muted {
-                        "Slå lyden til"
+                        tr!("Slå lyden til", "Unmute sound")
                     } else {
-                        "Slå lyden fra"
+                        tr!("Slå lyden fra", "Mute sound")
                     },
                 ) {
                     update = Some((own_state.mic_muted, !own_state.sound_muted));
@@ -6498,9 +6546,9 @@ fn render_voice_view(
                         None
                     },
                     if own_state.webcam_enabled {
-                        "Slå kameraet fra"
+                        tr!("Slå kameraet fra", "Turn camera off")
                     } else {
-                        "Slå kameraet til"
+                        tr!("Slå kameraet til", "Turn camera on")
                     },
                 ) {
                     toggle_cam = true;
@@ -6525,9 +6573,9 @@ fn render_voice_view(
                         None
                     },
                     if own_state.sharing_screen {
-                        "Stop skærmdelingen"
+                        tr!("Stop skærmdelingen", "Stop screen sharing")
                     } else {
-                        "Vælg skærm eller program at dele"
+                        tr!("Vælg skærm eller program at dele", "Choose screen or application to share")
                     },
                 ) {
                     toggle_my_screen_share(state, cmd_tx, own_state.sharing_screen);
@@ -6544,7 +6592,7 @@ fn render_voice_view(
                         ui.id().with("voice_call_btn_hangup"),
                         egui::Sense::click(),
                     )
-                    .on_hover_text("Afbryd opkaldet");
+                    .on_hover_text(tr!("Afbryd opkaldet", "Disconnect call"));
                 let hang_fill = if hang_resp.hovered() {
                     WEB_RED_HOVER
                 } else {
@@ -6640,9 +6688,9 @@ fn render_voice_view(
                 }
             } else if members.is_empty() {
                 let empty_text = if total_members == 0 {
-                    "Ingen i stemmekanalen endnu."
+                    tr!("Ingen i stemmekanalen endnu.", "Nobody is in the voice channel yet.")
                 } else {
-                    "Ingen deltagere deler video."
+                    tr!("Ingen deltagere deler video.", "No participants are sharing video.")
                 };
                 egui::Frame::none()
                     .fill(WEB_CARD)
@@ -6757,13 +6805,13 @@ fn render_voice_view(
                                 });
                             let mut tip = vec![name.clone()];
                             if *id == own_user_id {
-                                tip.push("dig".to_string());
+                                tip.push(tr!("dig", "you").to_string());
                             }
                             if *mic_muted {
-                                tip.push("mikrofon fra".to_string());
+                                tip.push(tr!("mikrofon fra", "mic off").to_string());
                             }
                             if *sound_muted {
-                                tip.push("lyd fra".to_string());
+                                tip.push(tr!("lyd fra", "sound off").to_string());
                             }
                             let tip = tip.join(" · ");
                             if !state.is_deleted_user(*id) {
@@ -6804,17 +6852,17 @@ fn render_voice_view(
         ui.add_space(6.0);
         ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
             ui.label(
-                egui::RichText::new("Forbinder til stemmekanalen...").color(WEB_MUTED),
+                egui::RichText::new(tr!("Forbinder til stemmekanalen...", "Connecting to the voice channel...")).color(WEB_MUTED),
             );
             ui.add_space(4.0);
             if ui
                 .add(
                     egui::Button::new(
-                        egui::RichText::new("Deltag i stemmekanalen").color(WHITE),
+                        egui::RichText::new(tr!("Deltag i stemmekanalen", "Join voice channel")).color(WHITE),
                     )
                     .fill(BLURPLE),
                 )
-                .on_hover_text("Prøv at deltage igen")
+                .on_hover_text(tr!("Prøv at deltage igen", "Try joining again"))
                 .clicked()
             {
                 state.error = None;
@@ -6830,13 +6878,13 @@ fn render_voice_view(
                 if ui
                     .add(
                         egui::Button::new(if pending_mic {
-                            "Mikrofon fra"
+                            tr!("Mikrofon fra", "Microphone off")
                         } else {
-                            "Mikrofon til"
+                            tr!("Mikrofon til", "Microphone on")
                         })
                         .fill(if pending_mic { RED_BG } else { CARD }),
                     )
-                    .on_hover_text("Vælg om din mikrofon skal være slået fra, når du deltager")
+                    .on_hover_text(tr!("Vælg om din mikrofon skal være slået fra, når du deltager", "Choose whether your microphone is muted when you join"))
                     .clicked()
                 {
                     pending_mic = !pending_mic;
@@ -6844,13 +6892,13 @@ fn render_voice_view(
                 if ui
                     .add(
                         egui::Button::new(if pending_sound {
-                            "Lyd fra"
+                            tr!("Lyd fra", "Sound off")
                         } else {
-                            "Lyd til"
+                            tr!("Lyd til", "Sound on")
                         })
                         .fill(if pending_sound { RED_BG } else { CARD }),
                     )
-                    .on_hover_text("Vælg om du vil høre lyd, når du deltager")
+                    .on_hover_text(tr!("Vælg om du vil høre lyd, når du deltager", "Choose whether you hear sound when you join"))
                     .clicked()
                 {
                     pending_sound = !pending_sound;
@@ -6939,7 +6987,7 @@ fn render_voice_popups(
             let prefs = &mut state.prefs;
             voice_popover_area(ctx, "voice_options_popover", anchor, 320.0, |ui| {
                     ui.label(
-                        egui::RichText::new("Stemmeindstillinger")
+                        egui::RichText::new(tr!("Stemmeindstillinger", "Voice settings"))
                             .strong()
                             .size(14.5)
                             .color(WEB_TEXT),
@@ -6948,23 +6996,23 @@ fn render_voice_popups(
                     let options: [(&mut bool, &str, &str); 4] = [
                         (
                             &mut prefs.hide_non_video_participants,
-                            "Skjul deltagere uden video",
-                            "Vis kun deltagere, der deler kamera eller skærm.",
+                            tr!("Skjul deltagere uden video", "Hide participants without video"),
+                            tr!("Vis kun deltagere, der deler kamera eller skærm.", "Show only participants sharing camera or screen."),
                         ),
                         (
                             &mut prefs.display_user_banners,
-                            "Vis brugerbannere",
-                            "Vis deltagernes banner som baggrund i opkaldsflisen.",
+                            tr!("Vis brugerbannere", "Show user banners"),
+                            tr!("Vis deltagernes banner som baggrund i opkaldsflisen.", "Show the participants' banner as the background of the call tile."),
                         ),
                         (
                             &mut prefs.always_show_voice_controls,
-                            "Vis altid opkaldsknapper",
-                            "Slå fra for at skjule knapperne, når musen ikke rører sig.",
+                            tr!("Vis altid opkaldsknapper", "Always show call buttons"),
+                            tr!("Slå fra for at skjule knapperne, når musen ikke rører sig.", "Turn off to hide the buttons when the mouse is not moving."),
                         ),
                         (
                             &mut prefs.hide_own_screen_share,
-                            "Skjul egen skærmdeling",
-                            "Vis ikke din egen skærmdeling i opkaldet.",
+                            tr!("Skjul egen skærmdeling", "Hide own screen share"),
+                            tr!("Vis ikke din egen skærmdeling i opkaldet.", "Do not show your own screen share in the call."),
                         ),
                     ];
                     for (value, label, hint) in options {
@@ -6991,14 +7039,14 @@ fn render_voice_popups(
             let prefs = &mut state.prefs;
             voice_popover_area(ctx, "audio_controls_popover", anchor, 320.0, |ui| {
                     ui.label(
-                        egui::RichText::new("Lydstyrke")
+                        egui::RichText::new(tr!("Lydstyrke", "Volume"))
                             .strong()
                             .size(14.5)
                             .color(WEB_TEXT),
                     );
                     ui.add_space(2.0);
                     ui.label(
-                        egui::RichText::new(format!("{} deltagere", remote.len()))
+                        egui::RichText::new(tr_fmt!("{} deltagere", "{} participants", remote.len()))
                             .size(12.0)
                             .color(WEB_MUTED),
                     );
@@ -7006,7 +7054,7 @@ fn render_voice_popups(
                     ui.spacing_mut().slider_width = 100.0;
                     if remote.is_empty() {
                         ui.label(
-                            egui::RichText::new("Ingen andre deltagere i kanalen.")
+                            egui::RichText::new(tr!("Ingen andre deltagere i kanalen.", "No other participants in the channel."))
                                 .size(13.0)
                                 .color(WEB_MUTED),
                         );
@@ -7202,7 +7250,7 @@ pub(crate) fn close_x_button(ui: &mut egui::Ui) -> bool {
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp.on_hover_text("Luk").clicked()
+    resp.on_hover_text(tr!("Luk", "Close")).clicked()
 }
 
 /// Icon-only button used in the user popover, styled like Sharkord's ghost buttons.
@@ -7586,7 +7634,7 @@ fn emoji_picker_ui(
                                             .id(search_id)
                                             .frame(false)
                                             .hint_text(
-                                                egui::RichText::new("Søg alle emojis...")
+                                                egui::RichText::new(tr!("Søg alle emojis...", "Search all emojis..."))
                                                     .color(WEB_MUTED),
                                             )
                                             .desired_width(f32::INFINITY)
@@ -7625,7 +7673,7 @@ fn emoji_picker_ui(
                                 });
                             }
                         }
-                        grid_label = Some(format!("Søgeresultat ({})", items.len()));
+                        grid_label = Some(tr_fmt!("Søgeresultat ({})", "Search results ({})", items.len()));
                         scroll_h = PICKER_H - 60.0 - 30.0 - 8.0;
                     } else {
                         // Emoji / Server-emojis tabs, like the web picker.
@@ -7637,7 +7685,7 @@ fn emoji_picker_ui(
                                 ui.spacing_mut().item_spacing.x = 2.0;
                                 let w = (ui.available_width() - 2.0) / 2.0;
                                 for (label, is_custom_tab) in
-                                    [("Emoji", false), ("Server-emojis", true)]
+                                    [("Emoji", false), (tr!("Server-emojis", "Server emojis"), true)]
                                 {
                                     let active = is_custom_tab
                                         == (category == crate::emojis::CUSTOM_CATEGORY);
@@ -7696,7 +7744,7 @@ fn emoji_picker_ui(
                             if items.is_empty() {
                                 custom_empty = true;
                             } else {
-                                grid_label = Some(format!("Serverens emojis ({})", items.len()));
+                                grid_label = Some(tr_fmt!("Serverens emojis ({})", "Server emojis ({})", items.len()));
                                 scroll_h = PICKER_H - 60.0 - 37.0 - 30.0 - 8.0;
                             }
                         } else {
@@ -7754,7 +7802,7 @@ fn emoji_picker_ui(
                                         if hovered {
                                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                         }
-                                        if resp.on_hover_text(cat.label).clicked() {
+                                        if resp.on_hover_text(cat.label()).clicked() {
                                             picked_category = Some(i);
                                         }
                                     }
@@ -7768,7 +7816,7 @@ fn emoji_picker_ui(
                                 egui::Sense::hover(),
                             );
                             ui.painter().rect_filled(line, 0.0, WEB_BORDER);
-                            let title = crate::emojis::CATEGORIES[category.min(8)].label;
+                            let title = crate::emojis::CATEGORIES[category.min(8)].label();
                             let (label_rect, _) = ui.allocate_exact_size(
                                 egui::vec2(ui.available_width(), 30.0),
                                 egui::Sense::hover(),
@@ -7793,14 +7841,14 @@ fn emoji_picker_ui(
                                 ui.label(egui::RichText::new(":(").color(WEB_MUTED).size(28.0));
                                 ui.add_space(8.0);
                                 ui.label(
-                                    egui::RichText::new("Ingen server-emojis endnu.")
+                                    egui::RichText::new(tr!("Ingen server-emojis endnu.", "No server emojis yet."))
                                         .color(WEB_MUTED)
                                         .size(13.0),
                                 );
                                 ui.add_space(2.0);
                                 ui.label(
                                     egui::RichText::new(
-                                        "En serveradministrator kan uploade emojis.",
+                                        tr!("En serveradministrator kan uploade emojis.", "A server administrator can upload emojis."),
                                     )
                                     .color(WEB_MUTED)
                                     .size(11.5),
@@ -7828,7 +7876,7 @@ fn emoji_picker_ui(
                                 |ui| {
                                     ui.add_space(48.0);
                                     ui.label(
-                                        egui::RichText::new("Ingen emojis fundet.")
+                                        egui::RichText::new(tr!("Ingen emojis fundet.", "No emojis found."))
                                             .color(WEB_MUTED)
                                             .size(12.5),
                                     );
@@ -7929,7 +7977,7 @@ fn render_link_preview(ui: &mut egui::Ui, message: &Message) {
                     ui.id().with(("link_preview", message.id, idx)),
                     egui::Sense::click(),
                 )
-                .on_hover_text(format!("Åbn i browseren: {url}"));
+                .on_hover_text(tr_fmt!("Åbn i browseren: {url}", "Open in browser: {url}"));
             if card.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -8003,15 +8051,15 @@ fn render_message_ex(
     }
     let user = message.user_id.and_then(|id| users.get(&id));
     let author = match user {
-        Some(u) if u.is_deleted() => "Slettet bruger".to_string(),
+        Some(u) if u.is_deleted() => tr!("Slettet bruger", "Deleted user").to_string(),
         Some(u) => u.name.clone(),
         None => {
             if message.plugin_id.is_some() {
-                "Plugin".to_string()
+                tr!("Udvidelse", "Extension").to_string()
             } else if let Some(id) = message.user_id {
                 state.user_name(id)
             } else {
-                "Ukendt".to_string()
+                tr!("Ukendt", "Unknown").to_string()
             }
         }
     };
@@ -8058,7 +8106,7 @@ fn render_message_ex(
     let msg_resp = ui.horizontal_top(|ui| {
         let avatar_resp = avatar_tex(ui, &author, Some(color), 18.0, online, author_tex);
         if let Some(uid) = dm_user {
-            let avatar_resp = avatar_resp.on_hover_text("Send direkte besked");
+            let avatar_resp = avatar_resp.on_hover_text(tr!("Send direkte besked", "Send direct message"));
             if avatar_resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -8072,7 +8120,7 @@ fn render_message_ex(
                 ui.horizontal_wrapped(|ui| {
                     let mut name = author.clone();
                     if own {
-                        name.push_str(" (dig)");
+                        name.push_str(tr!(" (dig)", " (you)"));
                     }
                     ui.label(egui::RichText::new(name).strong().size(14.5).color(TEXT));
                     ui.label(egui::RichText::new(&time).color(MUTED).size(11.0));
@@ -8080,14 +8128,14 @@ fn render_message_ex(
                         let resp = ui.add(
                             egui::TextEdit::singleline(text)
                                 .desired_width(340.0)
-                                .hint_text("Rediger besked..."),
+                                .hint_text(tr!("Rediger besked...", "Edit message...")),
                         );
                         let enter = resp.lost_focus()
                             && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         if ui
                             .add(
                                 egui::Button::new(
-                                    egui::RichText::new("Gem").color(WHITE).strong(),
+                                    egui::RichText::new(tr!("Gem", "Save")).color(WHITE).strong(),
                                 )
                                 .fill(BLURPLE),
                             )
@@ -8096,7 +8144,7 @@ fn render_message_ex(
                         {
                             save_text = Some(text.clone());
                         }
-                        if ui.button("Annuller").clicked() {
+                        if ui.button(tr!("Annuller", "Cancel")).clicked() {
                             cancel_edit = true;
                         }
                     }
@@ -8114,13 +8162,13 @@ fn render_message_ex(
                             .map(|u| u.name.clone())
                             .unwrap_or_else(|| state.user_name(id))
                     })
-                    .unwrap_or_else(|| "Ukendt".to_string());
+                    .unwrap_or_else(|| tr!("Ukendt", "Unknown").to_string());
                 let snippet = sharkord_core::html::html_to_text(
                     reply.get("content").and_then(Value::as_str).unwrap_or(""),
                 );
                 ui.label(
-                    egui::RichText::new(format!(
-                        "↪ Svar til {reply_author}: {}",
+                    egui::RichText::new(tr_fmt!(
+                        "↪ Svar til {reply_author}: {}", "↪ Reply to {reply_author}: {}",
                         truncate_chars(&snippet, 90)
                     ))
                     .color(MUTED)
@@ -8130,7 +8178,7 @@ fn render_message_ex(
             ui.horizontal_wrapped(|ui| {
                 let mut name = author.clone();
                 if own {
-                    name.push_str(" (dig)");
+                    name.push_str(tr!(" (dig)", " (you)"));
                 }
                 if let Some(uid) = dm_user {
                     let resp = ui
@@ -8143,7 +8191,7 @@ fn render_message_ex(
                             )
                             .sense(egui::Sense::click()),
                         )
-                        .on_hover_text("Send direkte besked");
+                        .on_hover_text(tr!("Send direkte besked", "Send direct message"));
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
@@ -8163,7 +8211,7 @@ fn render_message_ex(
                     ui.label("📌");
                 }
                 if message.edited_at.is_some() {
-                    ui.label(egui::RichText::new("(redigeret)").color(MUTED).size(11.0));
+                    ui.label(egui::RichText::new(tr!("(redigeret)", "(edited)")).color(MUTED).size(11.0));
                 }
             });
 
@@ -8250,20 +8298,20 @@ fn render_message_ex(
                     if ui
                         .add(
                             egui::Button::new(
-                                egui::RichText::new(format!("{} svar", count))
+                                egui::RichText::new(tr_fmt!("{} svar", "{} replies", count))
                                     .color(BLURPLE)
                                     .size(12.0),
                             )
                             .fill(egui::Color32::TRANSPARENT),
                         )
-                        .on_hover_text("Åbn tråd")
+                        .on_hover_text(tr!("Åbn tråd", "Open thread"))
                         .clicked()
                     {
                         thread_clicked = true;
                     }
                     if followed_unread > 0 {
                         ui.label(
-                            egui::RichText::new(format!("{} nye", followed_unread.min(99)))
+                            egui::RichText::new(tr_fmt!("{} nye", "{} new", followed_unread.min(99)))
                                 .color(WHITE)
                                 .size(11.0),
                         );
@@ -8327,29 +8375,29 @@ fn render_message_ex(
                                     .on_hover_text(label)
                                     .clicked()
                                 };
-                                if can_react && action(ui, "Reager") {
+                                if can_react && action(ui, tr!("Reager", "React")) {
                                     start_react_pick = true;
                                 }
                                 if can_send
                                     && !in_thread
                                     && message.parent_message_id.is_none()
-                                    && action(ui, "Svar")
+                                    && action(ui, tr!("Svar", "Reply"))
                                 {
                                     start_reply = true;
                                 }
                                 if can_send
                                     && !in_thread
                                     && message.parent_message_id.is_none()
-                                    && action(ui, "Tråd")
+                                    && action(ui, tr!("Tråd", "Thread"))
                                 {
                                     open_thread = true;
                                 }
-                                if can_edit && action(ui, "Rediger") {
+                                if can_edit && action(ui, tr!("Rediger", "Edit")) {
                                     start_edit = true;
                                 }
                                 if can_pin {
                                     let label = if message.pinned == Some(true) {
-                                        "Fjern pin"
+                                        tr!("Fjern pin", "Unpin")
                                     } else {
                                         "Pin"
                                     };
@@ -8357,7 +8405,7 @@ fn render_message_ex(
                                         toggle_pin = true;
                                     }
                                 }
-                                if can_manage && action(ui, "Slet") {
+                                if can_manage && action(ui, tr!("Slet", "Delete")) {
                                     ask_delete = true;
                                 }
                             });
@@ -8403,7 +8451,7 @@ fn render_message_ex(
     if let Some(text) = save_text {
         let trimmed = text.trim().to_string();
         if trimmed.is_empty() {
-            state.error = Some("Beskeden kan ikke være tom.".to_string());
+            state.error = Some(tr!("Beskeden kan ikke være tom.", "The message cannot be empty.").to_string());
         } else if let Some((id, _)) = state.editing.take() {
             state.error = None;
             let _ = cmd_tx.send(UiCommand::EditMessage {
@@ -8557,7 +8605,7 @@ fn render_text_with_links(ui: &mut egui::Ui, text: &str) {
             };
             if ui
                 .link(egui::RichText::new(url).size(14.5).color(BLURPLE))
-                .on_hover_text(format!("Åbn i browseren: {target}"))
+                .on_hover_text(tr_fmt!("Åbn i browseren: {target}", "Open in browser: {target}"))
                 .clicked()
             {
                 crate::admin::open_url(&target);
@@ -8707,7 +8755,7 @@ fn render_message_content(
                     };
                     if ui
                         .link(egui::RichText::new(label).size(14.5).color(BLURPLE))
-                        .on_hover_text(format!("Åbn i browseren: {url}"))
+                        .on_hover_text(tr_fmt!("Åbn i browseren: {url}", "Open in browser: {url}"))
                         .clicked()
                     {
                         crate::admin::open_url(&url);

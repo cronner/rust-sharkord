@@ -166,7 +166,7 @@ unsafe extern "system" fn handler_activate_completed(
     // Keep the object alive until this callback is done, even if the waiter
     // drops its reference right after receiving the result.
     handler.refs.fetch_add(1, Ordering::SeqCst);
-    let mut result: ActivateResult = Err("lyd: ActivateCompleted uden operation".to_string());
+    let mut result: ActivateResult = Err(tr!("lyd: ActivateCompleted uden operation", "audio: ActivateCompleted without an operation").to_string());
     if !operation.is_null() {
         let op_ptr = operation;
         if let Some(op) = IActivateAudioInterfaceAsyncOperation::from_raw_borrowed(&op_ptr) {
@@ -180,12 +180,12 @@ unsafe extern "system" fn handler_activate_completed(
                             Err(e) => result = Err(format!("IAudioClient: {e}")),
                         }
                     } else {
-                        result = Err("lyd: tom lydklient".to_string());
+                        result = Err(tr!("lyd: tom lydklient", "audio: empty audio client").to_string());
                     }
                 }
                 Ok(()) => {
-                    result = Err(format!(
-                        "process-loopback fejlede (HRESULT 0x{:08X})",
+                    result = Err(tr_fmt!(
+                        "process-loopback fejlede (HRESULT 0x{:08X})", "process loopback failed (HRESULT 0x{:08X})",
                         hr.0
                     ))
                 }
@@ -248,7 +248,7 @@ unsafe fn activate_process_loopback(pid: u32, include: bool) -> Result<IAudioCli
             drop(op);
             match received {
                 Ok(v) => v,
-                Err(_) => Err("lydoptagelsen svarede ikke inden 5 s".to_string()),
+                Err(_) => Err(tr!("lydoptagelsen svarede ikke inden 5 s", "the audio capture did not respond within 5 s").to_string()),
             }
         }
         Err(e) => rx
@@ -276,7 +276,7 @@ struct FormatInfo {
 
 unsafe fn read_format(fmt: *const WAVEFORMATEX) -> Result<FormatInfo, String> {
     if fmt.is_null() {
-        return Err("lyd: intet lydformat".to_string());
+        return Err(tr!("lyd: intet lydformat", "audio: no audio format").to_string());
     }
     let w_tag = std::ptr::read_volatile(std::ptr::addr_of!((*fmt).wFormatTag));
     let channels = std::ptr::read_volatile(std::ptr::addr_of!((*fmt).nChannels)) as usize;
@@ -284,7 +284,7 @@ unsafe fn read_format(fmt: *const WAVEFORMATEX) -> Result<FormatInfo, String> {
     let block_align = std::ptr::read_volatile(std::ptr::addr_of!((*fmt).nBlockAlign)) as usize;
     let bits = std::ptr::read_volatile(std::ptr::addr_of!((*fmt).wBitsPerSample)) as usize;
     if channels == 0 || rate == 0 || block_align == 0 {
-        return Err("lyd: ugyldigt lydformat".to_string());
+        return Err(tr!("lyd: ugyldigt lydformat", "audio: invalid audio format").to_string());
     }
     let tag = if w_tag == FORMAT_TAG_EXTENSIBLE {
         let ext = fmt as *const WAVEFORMATEXTENSIBLE;
@@ -293,8 +293,8 @@ unsafe fn read_format(fmt: *const WAVEFORMATEX) -> Result<FormatInfo, String> {
             1 => FORMAT_TAG_PCM,
             3 => FORMAT_TAG_IEEE_FLOAT,
             other => {
-                return Err(format!(
-                    "lyd: underformat {other} understøttes ikke (kun PCM og float)"
+                return Err(tr_fmt!(
+                    "lyd: underformat {other} understøttes ikke (kun PCM og float)", "audio: subformat {other} is not supported (PCM and float only)"
                 ))
             }
         }
@@ -305,13 +305,13 @@ unsafe fn read_format(fmt: *const WAVEFORMATEX) -> Result<FormatInfo, String> {
         FORMAT_TAG_IEEE_FLOAT if bits == 32 => {}
         FORMAT_TAG_PCM if bits == 16 => {}
         FORMAT_TAG_IEEE_FLOAT | FORMAT_TAG_PCM => {
-            return Err(format!(
-                "lyd: {bits}-bit lydformat understøttes ikke"
+            return Err(tr_fmt!(
+                "lyd: {bits}-bit lydformat understøttes ikke", "audio: {bits}-bit audio format is not supported"
             ))
         }
         other => {
-            return Err(format!(
-                "lyd: lydformat med tag {other} understøttes ikke"
+            return Err(tr_fmt!(
+                "lyd: lydformat med tag {other} understøttes ikke", "audio: audio format with tag {other} is not supported"
             ))
         }
     }
@@ -344,7 +344,7 @@ unsafe fn open_client(pid: Option<u32>) -> Result<(IAudioClient, bool), String> 
             .map_err(|e| format!("MMDeviceEnumerator: {e}"))?;
             let device = enumerator
                 .GetDefaultAudioEndpoint(eRender, eConsole)
-                .map_err(|e| format!("standard lydenhed: {e}"))?;
+                .map_err(|e| tr_fmt!("standard lydenhed: {e}", "default audio device: {e}"))?;
             device
                 .Activate::<IAudioClient>(CLSCTX_ALL, None)
                 .map(|c| (c, false))
@@ -409,7 +409,7 @@ impl FrameEncoder {
             opus::Channels::Mono,
             opus::Application::Audio,
         )
-        .map_err(|e| format!("opus-koder: {e}"))?;
+        .map_err(|e| tr_fmt!("opus-koder: {e}", "Opus encoder: {e}"))?;
         let _ = encoder.set_bitrate(opus::Bitrate::Bits(64_000));
         let _ = encoder.set_inband_fec(false);
         let _ = encoder.set_dtx(false);
@@ -486,11 +486,11 @@ fn capture_thread(
                         }
                         Err(e) => last_err = format!("IAudioCaptureClient: {e}"),
                     },
-                    Err(e) => last_err = format!("Initialize lydoptagelse: {e}"),
+                    Err(e) => last_err = tr_fmt!("Initialize lydoptagelse: {e}", "Initialize audio capture: {e}"),
                 }
             }
             let Some(capture) = capture else {
-                let _ = ready.send(Err(format!("lyd: {last_err}")));
+                let _ = ready.send(Err(tr_fmt!("lyd: {last_err}", "audio: {last_err}")));
                 return;
             };
             (
@@ -505,7 +505,7 @@ fn capture_thread(
             let fmt_ptr = match client.GetMixFormat() {
                 Ok(p) => p,
                 Err(e) => {
-                    let _ = ready.send(Err(format!("lyd: GetMixFormat fejlede: {e}")));
+                    let _ = ready.send(Err(tr_fmt!("lyd: GetMixFormat fejlede: {e}", "audio: GetMixFormat failed: {e}")));
                     return;
                 }
             };
@@ -527,20 +527,20 @@ fn capture_thread(
             );
             CoTaskMemFree(Some(fmt_ptr as *const c_void));
             if let Err(e) = init {
-                let _ = ready.send(Err(format!("lyd: Initialize fejlede: {e}")));
+                let _ = ready.send(Err(tr_fmt!("lyd: Initialize fejlede: {e}", "audio: Initialize failed: {e}")));
                 return;
             }
             let capture: IAudioCaptureClient = match client.GetService() {
                 Ok(c) => c,
                 Err(e) => {
-                    let _ = ready.send(Err(format!("lyd: IAudioCaptureClient fejlede: {e}")));
+                    let _ = ready.send(Err(tr_fmt!("lyd: IAudioCaptureClient fejlede: {e}", "audio: IAudioCaptureClient failed: {e}")));
                     return;
                 }
             };
             (info, capture)
         };
         if let Err(e) = client.Start() {
-            let _ = ready.send(Err(format!("lyd: kunne ikke starte optagelsen: {e}")));
+            let _ = ready.send(Err(tr_fmt!("lyd: kunne ikke starte optagelsen: {e}", "audio: could not start the capture: {e}")));
             return;
         }
         if ready.send(Ok(())).is_err() {
@@ -647,7 +647,7 @@ pub fn start_screen_audio(
     let join = thread::Builder::new()
         .name("sharkord-screen-audio".to_string())
         .spawn(move || capture_thread(pid, stop_thread, tx, ready_tx))
-        .map_err(|e| format!("kunne ikke starte lydoptagelsestråd: {e}"))?;
+        .map_err(|e| tr_fmt!("kunne ikke starte lydoptagelsestråd: {e}", "could not start audio capture thread: {e}"))?;
 
     match ready_rx.recv_timeout(Duration::from_secs(8)) {
         Ok(Ok(())) => Ok(ScreenAudioHandle {
@@ -661,7 +661,7 @@ pub fn start_screen_audio(
         Err(_) => {
             stop.store(true, Ordering::Relaxed);
             // Do not block forever on a stuck activation; the thread exits on its own timeout.
-            Err("lydoptagelsen svarede ikke".to_string())
+            Err(tr!("lydoptagelsen svarede ikke", "the audio capture did not respond").to_string())
         }
     }
 }

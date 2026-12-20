@@ -273,7 +273,7 @@ pub fn spawn_worker(
                 Ok(rt) => rt,
                 Err(e) => {
                     let _ = ev_tx.send(UiEvent::ConnectError {
-                        message: format!("kunne ikke starte netværkstråd: {e}"),
+                        message: tr_fmt!("kunne ikke starte netværkstråd: {e}", "could not start the network thread: {e}"),
                         auth_failed: false,
                     });
                     return;
@@ -309,8 +309,11 @@ async fn do_connect(
                 && sharkord_core::url::normalize_base_url(&cfg.token_base_url) != base
             {
                 let _ = ev.send(UiEvent::ConnectError {
-                    message: "den gemte adgangsnøgle hører til en anden server – log ind igen."
-                        .to_string(),
+                    message: tr!(
+                        "den gemte adgangsnøgle hører til en anden server – log ind igen.",
+                        "The saved token belongs to another server – log in again."
+                    )
+                    .to_string(),
                     auth_failed: true,
                 });
                 return None;
@@ -430,7 +433,7 @@ async fn admin_mutate(
     ok_message: &str,
 ) {
     let Some(session) = session else {
-        let _ = ev.send(UiEvent::AdminError("ikke forbundet".to_string()));
+        let _ = ev.send(UiEvent::AdminError(tr!("ikke forbundet", "not connected").to_string()));
         return;
     };
     match session.trpc().mutate(path, Some(input)).await {
@@ -517,8 +520,9 @@ async fn worker_main(
                                     let _ = ev_tx.send(UiEvent::Messages { channel_id, messages });
                                 }
                                 Err(e) => {
-                                    let _ = ev_tx.send(UiEvent::ActionError(format!(
-                                        "kunne ikke hente beskeder: {e}"
+                                    let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!(
+                                        "kunne ikke hente beskeder: {e}",
+                                        "could not load messages: {e}"
                                     )));
                                 }
                             }
@@ -533,8 +537,9 @@ async fn worker_main(
                                 .send_message_full(channel_id, &content, reply_to, parent_message_id)
                                 .await
                             {
-                                let _ = ev_tx.send(UiEvent::ActionError(format!(
-                                    "kunne ikke sende besked: {e}"
+                                let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!(
+                                    "kunne ikke sende besked: {e}",
+                                    "could not send the message: {e}"
                                 )));
                             }
                         }
@@ -606,8 +611,9 @@ async fn worker_main(
                                     ) {
                                         Ok(eng) => engine = Some(eng),
                                         Err(e) => {
-                                            let _ = ev_tx.send(UiEvent::ActionError(format!(
-                                                "stemme forbundet uden medie-motor: {e}"
+                                            let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!(
+                                                "stemme forbundet uden medie-motor: {e}",
+                                                "voice connected without a media engine: {e}"
                                             )));
                                         }
                                     }
@@ -628,8 +634,9 @@ async fn worker_main(
                                 }
                                 Err(e) => {
                                     joined_channel = None;
-                                    let _ = ev_tx.send(UiEvent::ActionError(format!(
-                                        "kunne ikke deltage i stemmekanalen: {e}"
+                                    let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!(
+                                        "kunne ikke deltage i stemmekanalen: {e}",
+                                        "could not join the voice channel: {e}"
                                     )));
                                 }
                             }
@@ -680,8 +687,9 @@ async fn worker_main(
                                     ));
                                 }
                                 Err(e) => {
-                                    let _ = ev_tx.send(UiEvent::ActionError(format!(
-                                        "kunne ikke ændre stemmetilstand: {e}"
+                                    let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!(
+                                        "kunne ikke ændre stemmetilstand: {e}",
+                                        "could not change the voice state: {e}"
                                     )));
                                 }
                             }
@@ -703,7 +711,7 @@ async fn worker_main(
                         }
                         None => {
                             let _ = ev_tx.send(UiEvent::ActionError(
-                                "du er ikke forbundet til stemme".to_string(),
+                                tr!("du er ikke forbundet til stemme", "you are not connected to voice").to_string(),
                             ));
                         }
                     },
@@ -727,7 +735,7 @@ async fn worker_main(
                         }
                         None => {
                             let _ = ev_tx.send(UiEvent::ActionError(
-                                "du er ikke forbundet til stemme".to_string(),
+                                tr!("du er ikke forbundet til stemme", "you are not connected to voice").to_string(),
                             ));
                         }
                     },
@@ -754,8 +762,9 @@ async fn worker_main(
                                     let _ = ev_tx.send(UiEvent::VoiceLeft);
                                 }
                                 Err(e) => {
-                                    let _ = ev_tx.send(UiEvent::ActionError(format!(
-                                        "kunne ikke forlade stemmekanalen: {e}"
+                                    let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!(
+                                        "kunne ikke forlade stemmekanalen: {e}",
+                                        "could not leave the voice channel: {e}"
                                     )));
                                 }
                             }
@@ -784,7 +793,7 @@ async fn worker_main(
                         session = None;
                         events = None;
                         closed = None;
-                        let _ = ev_tx.send(UiEvent::Disconnected("afbrudt".to_string()));
+                        let _ = ev_tx.send(UiEvent::Disconnected(tr!("afbrudt", "disconnected").to_string()));
                     }
                     UiCommand::FetchUrl { key, url } => {
                         let ev = ev_tx.clone();
@@ -807,7 +816,7 @@ async fn worker_main(
                         let Some(s) = session.as_ref() else {
                             let _ = ev_tx.send(UiEvent::RpcError {
                                 key,
-                                error: "ikke forbundet".to_string(),
+                                error: tr!("ikke forbundet", "not connected").to_string(),
                             });
                             continue;
                         };
@@ -823,7 +832,10 @@ async fn worker_main(
                                 let version = v.get("version").and_then(Value::as_str).unwrap_or("");
                                 let _ = ev_tx.send(UiEvent::RpcDone {
                                     key,
-                                    message: format!("Pluginet {name} {version} er uploadet."),
+                                    message: tr_fmt!(
+                                        "Udvidelsen {name} {version} er uploadet.",
+                                        "The extension {name} {version} was uploaded."
+                                    ),
                                 });
                             }
                             Err(e) => {
@@ -850,7 +862,7 @@ async fn worker_main(
                         } else {
                             let _ = ev_tx.send(UiEvent::RpcError {
                                 key,
-                                error: "ikke forbundet".to_string(),
+                                error: tr!("ikke forbundet", "not connected").to_string(),
                             });
                         }
                     }
@@ -873,7 +885,7 @@ async fn worker_main(
                         } else {
                             let _ = ev_tx.send(UiEvent::PluginCommandResult {
                                 plugin_id,
-                                result: Err("ikke forbundet".to_string()),
+                                result: Err(tr!("ikke forbundet", "not connected").to_string()),
                             });
                         }
                     }
@@ -893,14 +905,14 @@ async fn worker_main(
                         } else {
                             let _ = ev_tx.send(UiEvent::RpcError {
                                 key,
-                                error: "ikke forbundet".to_string(),
+                                error: tr!("ikke forbundet", "not connected").to_string(),
                             });
                         }
                     }
                     UiCommand::UploadProfileImage { kind, file_path } => {
                         let key = "user.profile_image".to_string();
                         let Some(s) = session.as_ref() else {
-                            let _ = ev_tx.send(UiEvent::RpcError { key, error: "ikke forbundet".to_string() });
+                            let _ = ev_tx.send(UiEvent::RpcError { key, error: tr!("ikke forbundet", "not connected").to_string() });
                             continue;
                         };
                         let mut input = json!({});
@@ -911,7 +923,7 @@ async fn worker_main(
                                     match id {
                                         Some(id) => input = json!({ "fileId": id }),
                                         None => {
-                                            let _ = ev_tx.send(UiEvent::RpcError { key, error: "upload gav intet fil-id".to_string() });
+                                            let _ = ev_tx.send(UiEvent::RpcError { key, error: tr!("upload gav intet fil-id", "the upload returned no file id").to_string() });
                                             continue;
                                         }
                                     }
@@ -925,7 +937,7 @@ async fn worker_main(
                         let path = if kind == "banner" { "users.changeBanner" } else { "users.changeAvatar" };
                         match s.trpc().mutate(path, Some(input)).await {
                             Ok(_) => {
-                                let _ = ev_tx.send(UiEvent::RpcDone { key, message: if kind == "banner" { "Banneret er opdateret.".to_string() } else { "Avataren er opdateret.".to_string() } });
+                                let _ = ev_tx.send(UiEvent::RpcDone { key, message: if kind == "banner" { tr!("Banneret er opdateret.", "The banner was updated.").to_string() } else { tr!("Avataren er opdateret.", "The avatar was updated.").to_string() } });
                             }
                             Err(e) => {
                                 let _ = ev_tx.send(UiEvent::RpcError { key, error: e.to_string() });
@@ -935,7 +947,7 @@ async fn worker_main(
                     UiCommand::UploadServerLogo { file_path } => {
                         let key = "admin.logo".to_string();
                         let Some(s) = session.as_ref() else {
-                            let _ = ev_tx.send(UiEvent::RpcError { key, error: "ikke forbundet".to_string() });
+                            let _ = ev_tx.send(UiEvent::RpcError { key, error: tr!("ikke forbundet", "not connected").to_string() });
                             continue;
                         };
                         let mut input = json!({});
@@ -946,7 +958,7 @@ async fn worker_main(
                                     match id {
                                         Some(id) => input = json!({ "fileId": id }),
                                         None => {
-                                            let _ = ev_tx.send(UiEvent::RpcError { key, error: "upload gav intet fil-id".to_string() });
+                                            let _ = ev_tx.send(UiEvent::RpcError { key, error: tr!("upload gav intet fil-id", "the upload returned no file id").to_string() });
                                             continue;
                                         }
                                     }
@@ -959,7 +971,7 @@ async fn worker_main(
                         }
                         match s.trpc().mutate("others.changeLogo", Some(input)).await {
                             Ok(_) => {
-                                let _ = ev_tx.send(UiEvent::RpcDone { key, message: "Serverlogoet er opdateret.".to_string() });
+                                let _ = ev_tx.send(UiEvent::RpcDone { key, message: tr!("Serverlogoet er opdateret.", "The server logo was updated.").to_string() });
                             }
                             Err(e) => {
                                 let _ = ev_tx.send(UiEvent::RpcError { key, error: e.to_string() });
@@ -969,7 +981,7 @@ async fn worker_main(
                     UiCommand::AddEmoji { name, file_path } => {
                         let key = "admin.emojis.add".to_string();
                         let Some(s) = session.as_ref() else {
-                            let _ = ev_tx.send(UiEvent::RpcError { key, error: "ikke forbundet".to_string() });
+                            let _ = ev_tx.send(UiEvent::RpcError { key, error: tr!("ikke forbundet", "not connected").to_string() });
                             continue;
                         };
                         match http::upload_file(&s.base_url, &s.token, std::path::Path::new(&file_path), "message").await {
@@ -979,7 +991,7 @@ async fn worker_main(
                                     Some(id) => {
                                         match s.trpc().mutate("emojis.add", Some(json!([{ "fileId": id, "name": name }]))).await {
                                             Ok(_) => {
-                                                let _ = ev_tx.send(UiEvent::RpcDone { key, message: "Emojien er tilføjet.".to_string() });
+                                                let _ = ev_tx.send(UiEvent::RpcDone { key, message: tr!("Emojien er tilføjet.", "The emoji was added.").to_string() });
                                             }
                                             Err(e) => {
                                                 let _ = ev_tx.send(UiEvent::RpcError { key, error: e.to_string() });
@@ -987,7 +999,7 @@ async fn worker_main(
                                         }
                                     }
                                     None => {
-                                        let _ = ev_tx.send(UiEvent::RpcError { key, error: "upload gav intet fil-id".to_string() });
+                                        let _ = ev_tx.send(UiEvent::RpcError { key, error: tr!("upload gav intet fil-id", "the upload returned no file id").to_string() });
                                     }
                                 }
                             }
@@ -1003,60 +1015,61 @@ async fn worker_main(
                                     let _ = ev_tx.send(UiEvent::ServerSettings(v));
                                 }
                                 Err(e) => {
-                                    let _ = ev_tx.send(UiEvent::AdminError(format!(
-                                        "kunne ikke hente serverindstillinger: {e}"
+                                    let _ = ev_tx.send(UiEvent::AdminError(tr_fmt!(
+                                        "kunne ikke hente serverindstillinger: {e}",
+                                        "could not load the server settings: {e}"
                                     )));
                                 }
                             }
                         }
                     }
                     UiCommand::UpdateServerSettings { settings } => {
-                        admin_mutate(ev_tx, session.as_ref(), "others.updateSettings", settings, "Indstillingerne er gemt.").await;
+                        admin_mutate(ev_tx, session.as_ref(), "others.updateSettings", settings, tr!("Indstillingerne er gemt.", "Settings saved.")).await;
                     }
                     UiCommand::AddCategory { name } => {
-                        admin_mutate(ev_tx, session.as_ref(), "categories.add", json!({ "name": name }), "Kategorien er oprettet.").await;
+                        admin_mutate(ev_tx, session.as_ref(), "categories.add", json!({ "name": name }), tr!("Kategorien er oprettet.", "The category was created.")).await;
                     }
                     UiCommand::UpdateCategory { id, name } => {
-                        admin_mutate(ev_tx, session.as_ref(), "categories.update", json!({ "categoryId": id, "name": name }), "Kategorien er opdateret.").await;
+                        admin_mutate(ev_tx, session.as_ref(), "categories.update", json!({ "categoryId": id, "name": name }), tr!("Kategorien er opdateret.", "The category was updated.")).await;
                     }
                     UiCommand::DeleteCategory { id } => {
-                        admin_mutate(ev_tx, session.as_ref(), "categories.delete", json!({ "categoryId": id }), "Kategorien er slettet.").await;
+                        admin_mutate(ev_tx, session.as_ref(), "categories.delete", json!({ "categoryId": id }), tr!("Kategorien er slettet.", "The category was deleted.")).await;
                     }
                     UiCommand::AddChannel { name, kind, category_id } => {
-                        admin_mutate(ev_tx, session.as_ref(), "channels.add", json!({ "name": name, "type": kind, "categoryId": category_id }), "Kanalen er oprettet.").await;
+                        admin_mutate(ev_tx, session.as_ref(), "channels.add", json!({ "name": name, "type": kind, "categoryId": category_id }), tr!("Kanalen er oprettet.", "The channel was created.")).await;
                     }
                     UiCommand::UpdateChannel { id, name } => {
-                        admin_mutate(ev_tx, session.as_ref(), "channels.update", json!({ "channelId": id, "name": name }), "Kanalen er opdateret.").await;
+                        admin_mutate(ev_tx, session.as_ref(), "channels.update", json!({ "channelId": id, "name": name }), tr!("Kanalen er opdateret.", "The channel was updated.")).await;
                     }
                     UiCommand::DeleteChannel { id } => {
-                        admin_mutate(ev_tx, session.as_ref(), "channels.delete", json!({ "channelId": id }), "Kanalen er slettet.").await;
+                        admin_mutate(ev_tx, session.as_ref(), "channels.delete", json!({ "channelId": id }), tr!("Kanalen er slettet.", "The channel was deleted.")).await;
                     }
                     UiCommand::EditMessage { message_id, text } => {
                         if let Some(s) = session.as_ref() {
                             let input = sharkord_core::protocol::edit_message_input(message_id, &text);
                             if let Err(e) = s.trpc().mutate("messages.edit", Some(input)).await {
-                                let _ = ev_tx.send(UiEvent::ActionError(format!("kunne ikke redigere beskeden: {e}")));
+                                let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!("kunne ikke redigere beskeden: {e}", "could not edit the message: {e}")));
                             }
                         }
                     }
                     UiCommand::DeleteMessage { message_id } => {
                         if let Some(s) = session.as_ref() {
                             if let Err(e) = s.trpc().mutate("messages.delete", Some(json!({ "messageId": message_id }))).await {
-                                let _ = ev_tx.send(UiEvent::ActionError(format!("kunne ikke slette beskeden: {e}")));
+                                let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!("kunne ikke slette beskeden: {e}", "could not delete the message: {e}")));
                             }
                         }
                     }
                     UiCommand::TogglePin { message_id } => {
                         if let Some(s) = session.as_ref() {
                             if let Err(e) = s.trpc().mutate("messages.togglePin", Some(json!({ "messageId": message_id }))).await {
-                                let _ = ev_tx.send(UiEvent::ActionError(format!("kunne ikke ændre pin: {e}")));
+                                let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!("kunne ikke ændre pin: {e}", "could not change the pin: {e}")));
                             }
                         }
                     }
                     UiCommand::ToggleReaction { message_id, emoji } => {
                         if let Some(s) = session.as_ref() {
                             if let Err(e) = s.trpc().mutate("messages.toggleReaction", Some(json!({ "messageId": message_id, "emoji": emoji }))).await {
-                                let _ = ev_tx.send(UiEvent::ActionError(format!("kunne ikke reagere: {e}")));
+                                let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!("kunne ikke reagere: {e}", "could not add the reaction: {e}")));
                             }
                         }
                     }
@@ -1069,7 +1082,7 @@ async fn worker_main(
                                     }
                                 }
                                 Err(e) => {
-                                    let _ = ev_tx.send(UiEvent::ActionError(format!("kunne ikke åbne direkte besked: {e}")));
+                                    let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!("kunne ikke åbne direkte besked: {e}", "could not open the direct message: {e}")));
                                 }
                             }
                         }
@@ -1082,11 +1095,11 @@ async fn worker_main(
                                         let _ = ev_tx.send(UiEvent::PinnedMessages { channel_id, messages });
                                     }
                                     Err(e) => {
-                                        let _ = ev_tx.send(UiEvent::ActionError(format!("kunne ikke læse pinnede beskeder: {e}")));
+                                        let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!("kunne ikke læse pinnede beskeder: {e}", "could not read the pinned messages: {e}")));
                                     }
                                 },
                                 Err(e) => {
-                                    let _ = ev_tx.send(UiEvent::ActionError(format!("kunne ikke hente pinnede beskeder: {e}")));
+                                    let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!("kunne ikke hente pinnede beskeder: {e}", "could not load the pinned messages: {e}")));
                                 }
                             }
                         }
@@ -1161,7 +1174,7 @@ async fn worker_main(
                     }));
                     if !engine_reported_error {
                         let _ = ev_tx.send(UiEvent::ActionError(
-                            "stemme-forbindelsen blev afbrudt".to_string(),
+                            tr!("stemme-forbindelsen blev afbrudt", "the voice connection was interrupted").to_string(),
                         ));
                     }
                 }
