@@ -3,6 +3,7 @@
 mod admin;
 mod app;
 mod branding;
+mod color_emoji;
 mod config;
 mod audio_engine;
 mod emojis;

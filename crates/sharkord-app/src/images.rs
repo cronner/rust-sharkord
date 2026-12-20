@@ -30,6 +30,10 @@ pub struct ImageCache {
     /// Last-used tick per key, used for eviction.
     stamps: HashMap<String, u64>,
     tick: u64,
+    /// Rendered colour emoji textures, keyed by the Unicode glyph.
+    emoji_textures: HashMap<String, egui::TextureHandle>,
+    /// Glyphs Direct2D could not draw; the picker falls back to text glyphs.
+    emoji_failed: std::collections::HashSet<String>,
 }
 
 impl ImageCache {
@@ -96,6 +100,41 @@ impl ImageCache {
         }
     }
 
+    /// Coloured texture for a native emoji glyph. Rendered once on the UI
+    /// thread with Direct2D (Segoe UI Emoji) and kept for later frames.
+    pub fn color_emoji_texture(
+        &mut self,
+        ctx: &egui::Context,
+        glyph: &str,
+    ) -> Option<egui::TextureId> {
+        if let Some(tex) = self.emoji_textures.get(glyph) {
+            return Some(tex.id());
+        }
+        if self.emoji_failed.contains(glyph) {
+            return None;
+        }
+        let size = crate::color_emoji::TEXTURE_SIZE;
+        let Some(pixels) = crate::color_emoji::render_rgba(glyph, size) else {
+            self.emoji_failed.insert(glyph.to_string());
+            return None;
+        };
+        let image = egui::ColorImage::from_rgba_premultiplied(
+            [size as usize, size as usize],
+            &pixels,
+        );
+        let tex = ctx.load_texture(
+            format!("shark-emoji-{}", short_hash(glyph)),
+            image,
+            egui::TextureOptions::LINEAR,
+        );
+        let id = tex.id();
+        if self.emoji_textures.len() >= 2048 {
+            self.emoji_textures.clear();
+        }
+        self.emoji_textures.insert(glyph.to_string(), tex);
+        Some(id)
+    }
+
     /// Handle `UiEvent::UrlData` for an image key. Returns true when the key was an image.
     pub fn on_data(&mut self, ctx: &egui::Context, key: &str, bytes: &[u8]) -> bool {
         let Some(url) = key.strip_prefix("img:") else {
@@ -127,6 +166,8 @@ impl ImageCache {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.stamps.clear();
+        self.emoji_textures.clear();
+        self.emoji_failed.clear();
     }
 }
 

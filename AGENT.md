@@ -92,7 +92,7 @@ sharkord-core  (no I/O, native + wasm)
 | `admin.rs` | Server admin views (channels, roles, settings, plugins, catalog), `is_safe_external_url`/`open_url` (`ShellExecuteW`) and `layout_tests`. |
 | `user_settings.rs` | User settings (profile, devices, hotkeys, password, sessions, notifications, others, delete account) and `layout_tests`. |
 | `media.rs` | Attachment classification, image/video loading and playback (reuses video textures via `tex.set`), `decode_test`. |
-| `images.rs`, `emojis.rs`, `emojis_data.rs`, `icons.rs`, `branding.rs`, `gpu.rs` | Async image/texture cache, emoji data, drawn icons, app icon, graphics adapter list. |
+| `images.rs`, `emojis.rs`, `emojis_data.rs`, `color_emoji.rs`, `icons.rs`, `branding.rs`, `gpu.rs` | Async image/texture cache, emoji data, Direct2D/DirectWrite colour emoji textures, drawn icons, app icon, graphics adapter list. |
 | `voice_selftest.rs` | End-to-end voice test used by `--voice-test` (two local clients, loopback only). |
 
 ## Build and checks

@@ -47,11 +47,30 @@ const WEB_TEXT: egui::Color32 = egui::Color32::from_rgb(250, 250, 250);
 const WEB_MUTED: egui::Color32 = egui::Color32::from_rgb(163, 163, 163);
 const WEB_GREEN: egui::Color32 = egui::Color32::from_rgb(34, 197, 94); // #22c55e
 const WEB_RED: egui::Color32 = egui::Color32::from_rgb(236, 66, 69); // #ec4245
+const WEB_RED_HOVER: egui::Color32 = egui::Color32::from_rgb(218, 55, 60); // #da373c
 const WEB_LINE: egui::Color32 = egui::Color32::from_rgb(46, 46, 46);
+// Active control tints from the web call bar (red-500, green-500, blue-500)
+// and the softer icon colours used in the web sidebar.
+const WEB_ACTIVE_RED: egui::Color32 = egui::Color32::from_rgb(239, 68, 68);
+const WEB_ACTIVE_BLUE: egui::Color32 = egui::Color32::from_rgb(59, 130, 246);
+const WEB_ACTIVE_GREEN_SOFT: egui::Color32 = egui::Color32::from_rgb(74, 222, 128);
+const WEB_ACTIVE_BLUE_SOFT: egui::Color32 = egui::Color32::from_rgb(96, 165, 250);
+const WEB_SECONDARY: egui::Color32 = egui::Color32::from_rgb(38, 38, 38); // #262626
 // White at ~10 % (premultiplied), for borders on the dark cards.
 const WEB_BORDER: egui::Color32 = egui::Color32::from_rgba_premultiplied(26, 26, 26, 26);
 // White at ~8 %, for hover backgrounds.
 const WEB_HOVER: egui::Color32 = egui::Color32::from_rgba_premultiplied(22, 22, 22, 22);
+
+/// Premultiplied tint of `color` at byte alpha, for overlays on dark cards.
+fn tint(color: egui::Color32, alpha: u8) -> egui::Color32 {
+    let f = |c: u8| ((c as u16 * alpha as u16) / 255) as u8;
+    egui::Color32::from_rgba_premultiplied(f(color.r()), f(color.g()), f(color.b()), alpha)
+}
+
+/// Premultiplied white overlay at byte alpha (10 = ~4 %, 26 = ~10 %).
+fn white_alpha(alpha: u8) -> egui::Color32 {
+    egui::Color32::from_rgba_premultiplied(alpha, alpha, alpha, alpha)
+}
 
 struct ServerPrompt {
     base_url: String,
@@ -2516,6 +2535,7 @@ impl SharkordApp {
                                                                 CallIcon::MonitorOff
                                                             },
                                                             own_voice.sharing_screen,
+                                                            WEB_ACTIVE_BLUE_SOFT,
                                                             if own_voice.sharing_screen {
                                                                 "Stop skærmdelingen"
                                                             } else {
@@ -2532,6 +2552,7 @@ impl SharkordApp {
                                                                 CallIcon::VideoOff
                                                             },
                                                             own_voice.webcam_enabled,
+                                                            WEB_ACTIVE_GREEN_SOFT,
                                                             if own_voice.webcam_enabled {
                                                                 "Slå kameraet fra"
                                                             } else {
@@ -5507,12 +5528,15 @@ fn voice_header_button(
     resp.on_hover_text(tooltip)
 }
 
-/// 32x32 icon button in the floating call bar (web client style).
+/// 32x32 icon button in the floating call bar (web client style). When
+/// `active` is set the button gets the web client's tinted active look
+/// (red for muted audio, green for camera, blue for screen sharing).
 fn call_bar_button(
     ui: &mut egui::Ui,
     rect: egui::Rect,
     id: &str,
     icon: CallIcon,
+    active: Option<egui::Color32>,
     tooltip: &str,
 ) -> bool {
     let resp = ui
@@ -5522,21 +5546,52 @@ fn call_bar_button(
             egui::Sense::click(),
         )
         .on_hover_text(tooltip);
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, 6.0, WEB_HOVER);
+    let hovered = resp.hovered();
+    let (fill, icon_color) = match active {
+        Some(color) => {
+            (tint(color, if hovered { 77 } else { 51 }), color)
+        }
+        None => (
+            if hovered { WEB_HOVER } else { egui::Color32::TRANSPARENT },
+            WEB_TEXT,
+        ),
+    };
+    if fill != egui::Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, 5.0, fill);
+    }
+    paint_call_icon(ui.painter(), rect.center(), 16.0, icon, icon_color);
+    if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    paint_call_icon(ui.painter(), rect.center(), 16.0, icon, WEB_TEXT);
     resp.clicked()
 }
 
-/// 32x32 quick button in the sidebar voice panel (camera / screen share).
-fn voice_side_button(ui: &mut egui::Ui, icon: CallIcon, active: bool, tooltip: &str) -> bool {
+/// 32x32 quick button in the sidebar voice panel (camera / screen share),
+/// styled like the web sidebar: dark secondary fill, tinted when active.
+fn voice_side_button(
+    ui: &mut egui::Ui,
+    icon: CallIcon,
+    active: bool,
+    active_color: egui::Color32,
+    tooltip: &str,
+) -> bool {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
     let hovered = resp.hovered();
-    let bg = if hovered { SEL_BG } else { CARD };
+    let bg = if active {
+        tint(active_color, if hovered { 64 } else { 38 })
+    } else if hovered {
+        egui::Color32::from_rgb(52, 52, 52)
+    } else {
+        WEB_SECONDARY
+    };
     ui.painter().rect_filled(rect, 6.0, bg);
-    let color = if active { VOICE_ON } else { MUTED };
+    let color = if active {
+        active_color
+    } else if hovered {
+        WEB_TEXT
+    } else {
+        WEB_MUTED
+    };
     paint_call_icon(ui.painter(), rect.center(), 16.0, icon, color);
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -5546,33 +5601,32 @@ fn voice_side_button(ui: &mut egui::Ui, icon: CallIcon, active: bool, tooltip: &
 
 /// Outline "disconnect" button with a phone-off icon, like the web sidebar.
 fn voice_disconnect_button(ui: &mut egui::Ui, label: &str) -> bool {
-    let w = (42.0 + label.chars().count() as f32 * 8.0).max(96.0);
+    let w = (48.0 + label.chars().count() as f32 * 7.8).max(96.0);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 32.0), egui::Sense::click());
     let hovered = resp.hovered();
     let painter = ui.painter();
-    if hovered {
-        painter.rect_filled(rect, 6.0, HOVER);
-    }
+    let fill = if hovered { white_alpha(26) } else { white_alpha(12) };
+    painter.rect_filled(rect, 8.0, fill);
     painter.rect_stroke(
         rect,
-        6.0,
-        egui::Stroke::new(1.0, BORDER),
+        8.0,
+        egui::Stroke::new(1.0, white_alpha(38)),
         egui::StrokeKind::Inside,
     );
     let cy = rect.center().y;
     paint_call_icon(
         painter,
-        egui::pos2(rect.left() + 18.0, cy),
-        16.0,
+        egui::pos2(rect.left() + 17.0, cy),
+        14.0,
         CallIcon::PhoneOff,
-        TEXT,
+        WEB_TEXT,
     );
     painter.text(
-        egui::pos2(rect.left() + 32.0, cy),
+        egui::pos2(rect.left() + 29.0, cy),
         egui::Align2::LEFT_CENTER,
         label,
         egui::FontId::proportional(13.5),
-        TEXT,
+        WEB_TEXT,
     );
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -6338,22 +6392,17 @@ fn render_voice_view(
                     return;
                 }
                 let strip = ui.available_rect_before_wrap();
-                let bar_w = 6.0
-                    + 32.0
-                    + 8.0
-                    + 32.0
-                    + 8.0
-                    + 2.0
-                    + 8.0
-                    + 32.0
-                    + 8.0
-                    + 32.0
-                    + 8.0
-                    + 44.0;
+                // Controls card, then a separate red hang-up button to its
+                // right, like the web client's call bar.
+                let bar_w =
+                    6.0 + 32.0 + 8.0 + 32.0 + 8.0 + 2.0 + 8.0 + 32.0 + 8.0 + 32.0 + 6.0;
+                let hang_w = 44.0;
+                let gap = 8.0;
+                let total_w = bar_w + gap + hang_w;
                 let bar_h = 46.0;
                 let bar = egui::Rect::from_min_size(
                     egui::pos2(
-                        (strip.center().x - bar_w / 2.0).round(),
+                        (strip.center().x - total_w / 2.0).round(),
                         (strip.center().y - bar_h / 2.0).round(),
                     ),
                     egui::vec2(bar_w, bar_h),
@@ -6369,7 +6418,7 @@ fn render_voice_view(
                 let by = bar.top() + (bar_h - 32.0) / 2.0;
                 let mut x = bar.left() + 6.0;
 
-                // Microphone.
+                // Microphone (red when muted).
                 let mic_rect =
                     egui::Rect::from_min_size(egui::pos2(x, by), egui::vec2(32.0, 32.0));
                 if call_bar_button(
@@ -6382,6 +6431,11 @@ fn render_voice_view(
                         CallIcon::Mic
                     },
                     if own_state.mic_muted {
+                        Some(WEB_ACTIVE_RED)
+                    } else {
+                        None
+                    },
+                    if own_state.mic_muted {
                         "Slå mikrofonen til"
                     } else {
                         "Slå mikrofonen fra"
@@ -6391,7 +6445,7 @@ fn render_voice_view(
                 }
                 x += 32.0 + 8.0;
 
-                // Headphones / sound.
+                // Headphones / sound (red when deafened).
                 let sound_rect =
                     egui::Rect::from_min_size(egui::pos2(x, by), egui::vec2(32.0, 32.0));
                 if call_bar_button(
@@ -6402,6 +6456,11 @@ fn render_voice_view(
                         CallIcon::HeadphonesOff
                     } else {
                         CallIcon::Headphones
+                    },
+                    if own_state.sound_muted {
+                        Some(WEB_ACTIVE_RED)
+                    } else {
+                        None
                     },
                     if own_state.sound_muted {
                         "Slå lyden til"
@@ -6421,7 +6480,7 @@ fn render_voice_view(
                 );
                 x += 2.0 + 8.0;
 
-                // Camera.
+                // Camera (green when on).
                 let cam_rect =
                     egui::Rect::from_min_size(egui::pos2(x, by), egui::vec2(32.0, 32.0));
                 if call_bar_button(
@@ -6434,6 +6493,11 @@ fn render_voice_view(
                         CallIcon::VideoOff
                     },
                     if own_state.webcam_enabled {
+                        Some(WEB_GREEN)
+                    } else {
+                        None
+                    },
+                    if own_state.webcam_enabled {
                         "Slå kameraet fra"
                     } else {
                         "Slå kameraet til"
@@ -6443,7 +6507,7 @@ fn render_voice_view(
                 }
                 x += 32.0 + 8.0;
 
-                // Screen share.
+                // Screen share (blue while sharing).
                 let screen_rect =
                     egui::Rect::from_min_size(egui::pos2(x, by), egui::vec2(32.0, 32.0));
                 if call_bar_button(
@@ -6456,6 +6520,11 @@ fn render_voice_view(
                         CallIcon::Monitor
                     },
                     if own_state.sharing_screen {
+                        Some(WEB_ACTIVE_BLUE)
+                    } else {
+                        None
+                    },
+                    if own_state.sharing_screen {
                         "Stop skærmdelingen"
                     } else {
                         "Vælg skærm eller program at dele"
@@ -6463,11 +6532,12 @@ fn render_voice_view(
                 ) {
                     toggle_my_screen_share(state, cmd_tx, own_state.sharing_screen);
                 }
-                x += 32.0 + 8.0;
 
-                // Red hang-up button, as tall as the bar itself.
-                let hang_rect =
-                    egui::Rect::from_min_size(egui::pos2(x, bar.top()), egui::vec2(44.0, bar_h));
+                // Separate red hang-up button, as tall as the controls card.
+                let hang_rect = egui::Rect::from_min_size(
+                    egui::pos2(bar.right() + gap, bar.top()),
+                    egui::vec2(hang_w, bar_h),
+                );
                 let hang_resp = ui
                     .interact(
                         hang_rect,
@@ -6476,14 +6546,14 @@ fn render_voice_view(
                     )
                     .on_hover_text("Afbryd opkaldet");
                 let hang_fill = if hang_resp.hovered() {
-                    egui::Color32::from_rgb(244, 84, 87)
+                    WEB_RED_HOVER
                 } else {
                     WEB_RED
                 };
-                painter.rect_filled(hang_rect, 6.0, hang_fill);
+                painter.rect_filled(hang_rect, 4.0, hang_fill);
                 painter.rect_stroke(
                     hang_rect,
-                    6.0,
+                    4.0,
                     egui::Stroke::new(1.0, WEB_BORDER),
                     egui::StrokeKind::Inside,
                 );
@@ -7326,6 +7396,129 @@ enum PickerItem {
 /// Discord-style emoji picker used by both the composer and reactions:
 /// search, categories, recent emojis and the server's custom emojis.
 /// Returns (picked shortcode/name, close requested).
+/// One 32x32 emoji button in the picker grid. Returns the shortcode/name
+/// when clicked.
+fn picker_item_button(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    cmd_tx: &tokio::sync::mpsc::UnboundedSender<UiCommand>,
+    images: &mut ImageCache,
+    item: &PickerItem,
+) -> Option<String> {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 6.0, WEB_HOVER);
+    }
+    let (tex, tip) = match item {
+        PickerItem::Native { shortcode, glyph } => (
+            images.color_emoji_texture(ctx, glyph),
+            format!(":{shortcode}:"),
+        ),
+        PickerItem::Custom { name, url } => {
+            let tex = url.as_ref().and_then(|u| images.texture(ctx, cmd_tx, u));
+            (tex, format!(":{name}:"))
+        }
+    };
+    if let Some(tex) = tex {
+        let img_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(24.0, 24.0));
+        ui.painter().image(
+            tex,
+            img_rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    } else {
+        let (text, size, color) = match item {
+            PickerItem::Native { glyph, .. } => (*glyph, 20.0, TEXT),
+            PickerItem::Custom { .. } => ("?", 16.0, MUTED),
+        };
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            text,
+            egui::FontId::proportional(size),
+            color,
+        );
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.on_hover_text(tip).clicked() {
+        Some(match item {
+            PickerItem::Native { shortcode, .. } => shortcode.to_string(),
+            PickerItem::Custom { name, .. } => name.clone(),
+        })
+    } else {
+        None
+    }
+}
+
+/// Draw rows `row_range` of the 8-column emoji grid.
+fn picker_rows(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    cmd_tx: &tokio::sync::mpsc::UnboundedSender<UiCommand>,
+    images: &mut ImageCache,
+    items: &[PickerItem],
+    row_range: std::ops::Range<usize>,
+) -> Option<String> {
+    let mut picked = None;
+    for row in row_range {
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let start = row * 8;
+            let end = ((row + 1) * 8).min(items.len());
+            for item in &items[start..end] {
+                if let Some(code) = picker_item_button(ui, ctx, cmd_tx, images, item) {
+                    picked = Some(code);
+                }
+            }
+        });
+    }
+    picked
+}
+
+/// Emojis shown for a non-search picker state: recent, one category, or
+/// the server's custom emojis.
+fn picker_category_items(
+    category: usize,
+    recent: &[String],
+    custom: &[(String, Option<String>)],
+) -> Vec<PickerItem> {
+    let mut items = Vec::new();
+    if category == crate::emojis::CUSTOM_CATEGORY {
+        for (name, url) in custom {
+            items.push(PickerItem::Custom {
+                name: name.clone(),
+                url: url.clone(),
+            });
+        }
+    } else if category == 0 {
+        for code in recent {
+            if let Some(entry) = crate::emojis::entry_for_shortcode(code) {
+                items.push(PickerItem::Native {
+                    shortcode: entry.shortcode,
+                    glyph: entry.glyph,
+                });
+            } else if let Some((name, url)) = custom.iter().find(|(n, _)| n == code) {
+                items.push(PickerItem::Custom {
+                    name: name.clone(),
+                    url: url.clone(),
+                });
+            }
+        }
+    } else {
+        for entry in crate::emojis::in_category(category) {
+            items.push(PickerItem::Native {
+                shortcode: entry.shortcode,
+                glyph: entry.glyph,
+            });
+        }
+    }
+    items
+}
+
 fn emoji_picker_ui(
     ctx: &egui::Context,
     state: &mut SessionState,
@@ -7355,244 +7548,320 @@ fn emoji_picker_ui(
         })
         .collect();
 
-    let query = search.trim().to_lowercase();
-    let mut items: Vec<PickerItem> = Vec::new();
-    if !query.is_empty() {
-        for entry in crate::emojis::search(&query) {
-            items.push(PickerItem::Native {
-                shortcode: entry.shortcode,
-                glyph: entry.glyph,
-            });
-        }
-        for (name, url) in &custom {
-            if name.to_lowercase().contains(&query) {
-                items.push(PickerItem::Custom {
-                    name: name.clone(),
-                    url: url.clone(),
-                });
-            }
-        }
-    } else if category == crate::emojis::CUSTOM_CATEGORY {
-        for (name, url) in &custom {
-            items.push(PickerItem::Custom {
-                name: name.clone(),
-                url: url.clone(),
-            });
-        }
-    } else if category == 0 {
-        for code in &recent {
-            if let Some(entry) = crate::emojis::entry_for_shortcode(code) {
-                items.push(PickerItem::Native {
-                    shortcode: entry.shortcode,
-                    glyph: entry.glyph,
-                });
-            } else if let Some((name, url)) = custom.iter().find(|(n, _)| n == code) {
-                items.push(PickerItem::Custom {
-                    name: name.clone(),
-                    url: url.clone(),
-                });
-            }
-        }
-    } else {
-        for entry in crate::emojis::in_category(category) {
-            items.push(PickerItem::Native {
-                shortcode: entry.shortcode,
-                glyph: entry.glyph,
-            });
-        }
-    }
-
+    const PICKER_W: f32 = 320.0;
+    const PICKER_H: f32 = 400.0;
     let area = egui::Area::new(egui::Id::new(id_salt))
         .order(egui::Order::Foreground)
         .pivot(pivot)
         .fixed_pos(pos)
         .show(ctx, |ui| {
             egui::Frame::none()
-                .fill(SIDEBAR)
-                .stroke(egui::Stroke::new(1.0, BORDER))
-                .rounding(10.0)
-                .inner_margin(egui::Margin::same(10))
+                .fill(WEB_CARD)
+                .stroke(egui::Stroke::new(1.0, WEB_BORDER))
+                .rounding(8.0)
                 .show(ui, |ui| {
-                    ui.set_width(336.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("Emoji")
-                                .strong()
-                                .color(TEXT)
-                                .size(13.0),
-                        );
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                if close_x_button(ui) {
-                                    close = true;
-                                }
-                            },
-                        );
-                    });
-                    ui.add_space(4.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut search)
-                            .hint_text("Søg emoji...")
-                            .desired_width(316.0)
-                            .text_color(TEXT),
-                    );
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
-                        for (i, cat) in crate::emojis::CATEGORIES.iter().enumerate() {
-                            if i == 0 && recent.is_empty() {
-                                continue;
-                            }
-                            let selected = query.is_empty() && category == i;
-                            let btn = egui::Button::new(
-                                egui::RichText::new(cat.icon).size(15.0),
-                            )
-                            .fill(if selected { SEL_BG } else { CARD_DARK })
-                            .stroke(if selected {
-                                egui::Stroke::new(1.0, BORDER)
-                            } else {
-                                egui::Stroke::NONE
-                            })
-                            .min_size(egui::vec2(28.0, 26.0));
-                            if ui.add(btn).on_hover_text(cat.label).clicked() {
-                                category = i;
-                            }
-                        }
-                        if !custom.is_empty() {
-                            let selected = query.is_empty()
-                                && category == crate::emojis::CUSTOM_CATEGORY;
-                            let btn = egui::Button::new(
-                                egui::RichText::new("★").size(14.0),
-                            )
-                            .fill(if selected { SEL_BG } else { CARD_DARK })
-                            .stroke(if selected {
-                                egui::Stroke::new(1.0, BORDER)
-                            } else {
-                                egui::Stroke::NONE
-                            })
-                            .min_size(egui::vec2(28.0, 26.0));
-                            if ui
-                                .add(btn)
-                                .on_hover_text("Serverens egne emojis")
-                                .clicked()
-                            {
-                                category = crate::emojis::CUSTOM_CATEGORY;
-                            }
-                        }
-                    });
-                    ui.separator();
-                    let title = if !query.is_empty() {
-                        format!("Søgeresultat ({})", items.len())
-                    } else if category == crate::emojis::CUSTOM_CATEGORY {
-                        "Serverens emojis".to_string()
-                    } else {
-                        crate::emojis::CATEGORIES[category.min(8)].label.to_string()
-                    };
-                    ui.label(egui::RichText::new(title).color(MUTED).size(11.0));
-                    if items.is_empty() {
-                        ui.add_space(18.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                egui::RichText::new("Ingen emojis fundet.")
-                                    .color(MUTED)
-                                    .size(12.0),
-                            );
+                    ui.set_width(PICKER_W);
+                    ui.set_min_height(PICKER_H);
+                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+
+                    // Search field: web style, dark translucent fill and 8 px
+                    // radius, with 12 px padding above the divider.
+                    let search_id = egui::Id::new(("emoji_picker_search", id_salt));
+                    egui::Frame::none()
+                        .inner_margin(egui::Margin {
+                            left: 12,
+                            right: 12,
+                            top: 12,
+                            bottom: 11,
+                        })
+                        .show(ui, |ui| {
+                            egui::Frame::none()
+                                .fill(white_alpha(12))
+                                .rounding(8.0)
+                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.add_sized(
+                                        [ui.available_width(), 20.0],
+                                        egui::TextEdit::singleline(&mut search)
+                                            .id(search_id)
+                                            .frame(false)
+                                            .hint_text(
+                                                egui::RichText::new("Søg alle emojis...")
+                                                    .color(WEB_MUTED),
+                                            )
+                                            .desired_width(f32::INFINITY)
+                                            .text_color(WEB_TEXT),
+                                    );
+                                });
                         });
-                        ui.add_space(18.0);
+                    if ignore_outside {
+                        ctx.memory_mut(|m| m.request_focus(search_id));
+                    }
+                    let (line, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 1.0),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().rect_filled(line, 0.0, WEB_BORDER);
+
+                    let query = search.trim().to_lowercase();
+                    let searching = !query.is_empty();
+                    let mut items: Vec<PickerItem> = Vec::new();
+                    let mut scroll_h = 220.0_f32;
+                    let mut grid_label: Option<String> = None;
+                    let mut custom_empty = false;
+
+                    if searching {
+                        for entry in crate::emojis::search(&query) {
+                            items.push(PickerItem::Native {
+                                shortcode: entry.shortcode,
+                                glyph: entry.glyph,
+                            });
+                        }
+                        for (name, url) in &custom {
+                            if name.to_lowercase().contains(&query) {
+                                items.push(PickerItem::Custom {
+                                    name: name.clone(),
+                                    url: url.clone(),
+                                });
+                            }
+                        }
+                        grid_label = Some(format!("Søgeresultat ({})", items.len()));
+                        scroll_h = PICKER_H - 60.0 - 30.0 - 8.0;
                     } else {
-                        let row_count = (items.len() + 7) / 8;
-                        ui.spacing_mut().scroll = egui::style::ScrollStyle::thin();
-                        egui::ScrollArea::vertical()
-                            .max_height(252.0)
-                            .auto_shrink([false, false])
-                            .scroll_bar_visibility(
-                                egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                            )
-                            .show_rows(ui, 34.0, row_count, |ui, row_range| {
-                                for row in row_range {
+                        // Emoji / Server-emojis tabs, like the web picker.
+                        let mut new_category: Option<usize> = None;
+                        egui::Frame::none()
+                            .inner_margin(egui::Margin::symmetric(4, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                let w = (ui.available_width() - 2.0) / 2.0;
+                                for (label, is_custom_tab) in
+                                    [("Emoji", false), ("Server-emojis", true)]
+                                {
+                                    let active = is_custom_tab
+                                        == (category == crate::emojis::CUSTOM_CATEGORY);
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        egui::vec2(w, 28.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let hovered = resp.hovered();
+                                    if active || hovered {
+                                        ui.painter().rect_filled(rect, 5.0, WEB_HOVER);
+                                    }
+                                    if active {
+                                        ui.painter().rect_stroke(
+                                            rect,
+                                            5.0,
+                                            egui::Stroke::new(1.0, WEB_BORDER),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+                                    ui.painter().text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        label,
+                                        egui::FontId::proportional(13.5),
+                                        if active { WEB_TEXT } else { WEB_MUTED },
+                                    );
+                                    if hovered {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if resp.clicked() && !active {
+                                        new_category = Some(if is_custom_tab {
+                                            crate::emojis::CUSTOM_CATEGORY
+                                        } else if recent.is_empty() {
+                                            1
+                                        } else {
+                                            0
+                                        });
+                                    }
+                                }
+                                });
+                            });
+                        if let Some(next) = new_category {
+                            category = next;
+                        }
+                        let (line, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 1.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(line, 0.0, WEB_BORDER);
+                        if category == crate::emojis::CUSTOM_CATEGORY {
+                            items = picker_category_items(
+                                crate::emojis::CUSTOM_CATEGORY,
+                                &recent,
+                                &custom,
+                            );
+                            if items.is_empty() {
+                                custom_empty = true;
+                            } else {
+                                grid_label = Some(format!("Serverens emojis ({})", items.len()));
+                                scroll_h = PICKER_H - 60.0 - 37.0 - 30.0 - 8.0;
+                            }
+                        } else {
+                            let mut picked_category: Option<usize> = None;
+                            egui::Frame::none()
+                                .fill(white_alpha(8))
+                                .inner_margin(egui::Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing =
-                                            egui::vec2(2.0, 0.0);
-                                        let start = row * 8;
-                                        let end = ((row + 1) * 8).min(items.len());
-                                        for item in &items[start..end] {
-                                            match item {
-                                                PickerItem::Native { shortcode, glyph } => {
-                                                    let (rect, resp) = ui.allocate_exact_size(
-                                                        egui::vec2(36.0, 32.0),
-                                                        egui::Sense::click(),
-                                                    );
-                                                    if resp.hovered() {
-                                                        ui.painter().rect_filled(
-                                                            rect,
-                                                            5.0,
-                                                            HOVER,
-                                                        );
-                                                    }
-                                                    ui.painter().text(
-                                                        rect.center(),
-                                                        egui::Align2::CENTER_CENTER,
-                                                        *glyph,
-                                                        egui::FontId::proportional(20.0),
-                                                        TEXT,
-                                                    );
-                                                    let resp = resp
-                                                        .on_hover_text(format!(":{shortcode}:"));
-                                                    if resp.clicked() {
-                                                        picked = Some(shortcode.to_string());
-                                                    }
-                                                }
-                                                PickerItem::Custom { name, url } => {
-                                                    let (rect, resp) = ui.allocate_exact_size(
-                                                        egui::vec2(36.0, 32.0),
-                                                        egui::Sense::click(),
-                                                    );
-                                                    if resp.hovered() {
-                                                        ui.painter().rect_filled(
-                                                            rect,
-                                                            5.0,
-                                                            HOVER,
-                                                        );
-                                                    }
-                                                    let tex = url.as_ref().and_then(|u| {
-                                                        images.texture(ctx, cmd_tx, u)
-                                                    });
-                                                    if let Some(tex) = tex {
-                                                        let img_rect =
-                                                            egui::Rect::from_center_size(
-                                                                rect.center(),
-                                                                egui::vec2(22.0, 22.0),
-                                                            );
-                                                        ui.painter().image(
-                                                            tex,
-                                                            img_rect,
-                                                            egui::Rect::from_min_max(
-                                                                egui::pos2(0.0, 0.0),
-                                                                egui::pos2(1.0, 1.0),
-                                                            ),
-                                                            egui::Color32::WHITE,
-                                                        );
-                                                    } else {
-                                                        ui.painter().text(
-                                                            rect.center(),
-                                                            egui::Align2::CENTER_CENTER,
-                                                            "?",
-                                                            egui::FontId::proportional(16.0),
-                                                            MUTED,
-                                                        );
-                                                    }
-                                                    let resp =
-                                                        resp.on_hover_text(format!(":{name}:"));
-                                                    if resp.clicked() {
-                                                        picked = Some(name.clone());
-                                                    }
-                                                }
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for (i, cat) in crate::emojis::CATEGORIES.iter().enumerate() {
+                                        if i == 0 && recent.is_empty() {
+                                            continue;
+                                        }
+                                        let selected = category == i;
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            egui::vec2(28.0, 28.0),
+                                            egui::Sense::click(),
+                                        );
+                                        let hovered = resp.hovered();
+                                        if selected || hovered {
+                                            let bg = if selected {
+                                                WEB_HOVER
+                                            } else {
+                                                white_alpha(10)
+                                            };
+                                            ui.painter().rect_filled(rect, 5.0, bg);
+                                        }
+                                        match images.color_emoji_texture(ctx, cat.icon) {
+                                            Some(tex) => {
+                                                let img_rect = egui::Rect::from_center_size(
+                                                    rect.center(),
+                                                    egui::vec2(18.0, 18.0),
+                                                );
+                                                ui.painter().image(
+                                                    tex,
+                                                    img_rect,
+                                                    egui::Rect::from_min_max(
+                                                        egui::pos2(0.0, 0.0),
+                                                        egui::pos2(1.0, 1.0),
+                                                    ),
+                                                    egui::Color32::WHITE,
+                                                );
+                                            }
+                                            None => {
+                                                ui.painter().text(
+                                                    rect.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    cat.icon,
+                                                    egui::FontId::proportional(15.0),
+                                                    TEXT,
+                                                );
                                             }
                                         }
+                                        if hovered {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if resp.on_hover_text(cat.label).clicked() {
+                                            picked_category = Some(i);
+                                        }
+                                    }
                                     });
+                                });
+                            if let Some(next) = picked_category {
+                                category = next;
+                            }
+                            let (line, _) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 1.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(line, 0.0, WEB_BORDER);
+                            let title = crate::emojis::CATEGORIES[category.min(8)].label;
+                            let (label_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 30.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().text(
+                                egui::pos2(label_rect.left() + 12.0, label_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                title,
+                                egui::FontId::proportional(11.5),
+                                WEB_MUTED,
+                            );
+                            items = picker_category_items(category, &recent, &custom);
+                            scroll_h = PICKER_H - 60.0 - 37.0 - 45.0 - 30.0 - 8.0;
+                        }
+                    }
+                    if custom_empty {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), 303.0),
+                            egui::Layout::top_down(egui::Align::Center),
+                            |ui| {
+                                ui.add_space(92.0);
+                                ui.label(egui::RichText::new(":(").color(WEB_MUTED).size(28.0));
+                                ui.add_space(8.0);
+                                ui.label(
+                                    egui::RichText::new("Ingen server-emojis endnu.")
+                                        .color(WEB_MUTED)
+                                        .size(13.0),
+                                );
+                                ui.add_space(2.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "En serveradministrator kan uploade emojis.",
+                                    )
+                                    .color(WEB_MUTED)
+                                    .size(11.5),
+                                );
+                            },
+                        );
+                    } else {
+                        if let Some(title) = grid_label {
+                            let (label_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 30.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().text(
+                                egui::pos2(label_rect.left() + 12.0, label_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                title,
+                                egui::FontId::proportional(11.5),
+                                WEB_MUTED,
+                            );
+                        }
+                        if items.is_empty() {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(ui.available_width(), 128.0),
+                                egui::Layout::top_down(egui::Align::Center),
+                                |ui| {
+                                    ui.add_space(48.0);
+                                    ui.label(
+                                        egui::RichText::new("Ingen emojis fundet.")
+                                            .color(WEB_MUTED)
+                                            .size(12.5),
+                                    );
+                                },
+                            );
+                        } else {
+                            let row_count = (items.len() + 7) / 8;
+                            ui.add_space(8.0);
+                            if row_count <= 6 {
+                                // Short lists: plain grid without a scrollbar,
+                                // like the web picker.
+                                if let Some(code) =
+                                    picker_rows(ui, ctx, cmd_tx, images, &items, 0..row_count)
+                                {
+                                    picked = Some(code);
                                 }
-                            });
+                            } else {
+                                ui.spacing_mut().scroll = egui::style::ScrollStyle::thin();
+                                egui::ScrollArea::vertical()
+                                    .max_height(scroll_h)
+                                    .auto_shrink([false, false])
+                                    .scroll_bar_visibility(
+                                        egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                    )
+                                    .show_rows(ui, 36.0, row_count, |ui, row_range| {
+                                        if let Some(code) = picker_rows(
+                                            ui, ctx, cmd_tx, images, &items, row_range,
+                                        ) {
+                                            picked = Some(code);
+                                        }
+                                    });
+                            }
+                        }
                     }
                 });
         });
