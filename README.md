@@ -96,7 +96,7 @@ Every `installer/build.ps1` run writes `dist\SHA256SUMS.txt` with the SHA-256 ha
 Get-FileHash .\Sharkord-Setup-*.exe -Algorithm SHA256
 ```
 
-The product name and version in the exe's file properties show which release a file belongs to.
+The product name and product version (Product version / Produktversion) in the file properties show which release a file belongs to.
 
 ## Tests
 
@@ -126,7 +126,7 @@ Some tests need a screen, camera, audio device or a connected server and skip th
 - Lost voice/video packets are not retransmitted (no NACK); packet loss shows as short audio or video glitches. Viewers can request a new keyframe.
 - Screen sharing and camera lower the video bitrate automatically only when the server sends bandwidth estimates for the viewers; there is no other congestion control.
 - New versions are not installed automatically: the client only checks GitHub Releases (when it starts and from Settings → Other) and shows a message with a link to the download page.
-- If “minimize to tray” is turned off, a normally minimized (taskbar) window can use a full CPU core until it is restored: the window library (eframe 0.38 / winit 0.30 on Windows) does not stop its repaint requests for a minimized or hidden window. With the default settings the window is moved off-screen instead, and the app stays idle in the tray.
+- If “minimize to tray” is turned off, a normally minimized (taskbar) window could use a full CPU core until it was restored (seen with eframe 0.31 / winit 0.30; not re-checked with eframe 0.38, which still uses winit 0.30): the window library stopped painting the minimized window while repaint requests kept queueing. With the default settings the window is moved off-screen instead, and the app stays idle in the tray.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the video pipeline and [AGENT.md](AGENT.md) for notes for coding agents.
 

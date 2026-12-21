@@ -777,11 +777,12 @@ mod windows_impl {
 
     /// Hide the main window in the system tray.
     ///
-    /// eframe 0.31 / winit 0.30 on Windows stop painting a window that Windows
-    /// reports as hidden or minimized: queued repaints never arrive, the event
-    /// loop spins at 100 % CPU and tray events and quit are no longer handled.
-    /// So keep the window visible to Windows, but take it off the taskbar and
-    /// out of Alt+Tab and move it far off-screen.
+    /// eframe 0.31 / winit 0.30 on Windows stopped painting a window that
+    /// Windows reports as hidden or minimized: queued repaints never arrived,
+    /// the event loop spun at 100 % CPU and tray events and quit were no longer
+    /// handled. eframe 0.38 still uses winit 0.30, so keep the window visible
+    /// to Windows, but take it off the taskbar and out of Alt+Tab and move it
+    /// far off-screen.
     pub fn hide_main_window() {
         unsafe {
             let Some(hwnd) = find_main_window() else {
