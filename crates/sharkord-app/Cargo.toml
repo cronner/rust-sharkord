@@ -12,7 +12,7 @@ path = "src/main.rs"
 [dependencies]
 sharkord-core = { path = "../sharkord-core" }
 sharkord-native = { path = "../sharkord-native" }
-eframe = "0.31"
+eframe = "0.38"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -28,6 +28,7 @@ windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Security_Cryptography",
     "Win32_System_Com",
+    "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_Media_MediaFoundation",
     "Win32_Media_Audio",

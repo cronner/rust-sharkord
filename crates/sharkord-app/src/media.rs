@@ -330,8 +330,8 @@ impl MediaStore {
         }
         let mut clicked = false;
         if let Some(tex) = self.textures.get(&key) {
-            let w = tex.size()[0] as f32;
-            let h = tex.size()[1] as f32;
+            let w = tex.resolution()[0] as f32;
+            let h = tex.resolution()[1] as f32;
             let scale = (480.0 / w).min(340.0 / h).min(1.0);
             let size = egui::vec2((w * scale).max(1.0), (h * scale).max(1.0));
             let resp = ui
@@ -370,7 +370,7 @@ impl MediaStore {
         if let Some(tex) = self.full_textures.get(path) {
             return Ok((
                 tex.id(),
-                egui::vec2(tex.size()[0] as f32, tex.size()[1] as f32),
+                egui::vec2(tex.resolution()[0] as f32, tex.resolution()[1] as f32),
             ));
         }
         if let Some(err) = self.full_image_errors.get(path) {
@@ -410,7 +410,7 @@ impl MediaStore {
 
     /// Draw the full-screen image viewer. Returns true when it should close.
     pub fn render_image_viewer(&mut self, ctx: &egui::Context, viewer: &ImageViewer) -> bool {
-        let screen = ctx.screen_rect();
+        let screen = ctx.content_rect();
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let loaded = self.full_texture(ctx, &viewer.path);
         // The first frame of a new Area is a sizing pass; repaint at once so it shows without a blink.
@@ -551,8 +551,8 @@ impl MediaStore {
         }
         entry.tick(ctx, &key);
         if let Some(tex) = &entry.texture {
-            let w = tex.size()[0] as f32;
-            let h = tex.size()[1] as f32;
+            let w = tex.resolution()[0] as f32;
+            let h = tex.resolution()[1] as f32;
             let scale = (520.0 / w).min(360.0 / h).min(1.0);
             let size = egui::vec2((w * scale).max(1.0), (h * scale).max(1.0));
             ui.add(egui::Image::new(egui::load::SizedTexture::new(tex.id(), size)));

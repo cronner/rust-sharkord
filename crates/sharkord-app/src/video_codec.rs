@@ -1083,6 +1083,34 @@ impl H264Encoder {
         }
     }
 
+    /// Current target bitrate of the encoder.
+    pub fn bitrate_bps(&self) -> u32 {
+        self.bitrate_bps
+    }
+
+    /// Change the target bitrate of a running encoder. Returns true when the
+    /// encoder accepted the new value; the caller should then force a keyframe
+    /// so the new bitrate starts cleanly.
+    pub fn set_bitrate(&mut self, bitrate_bps: u32) -> bool {
+        let bitrate_bps = bitrate_bps.max(100_000);
+        if bitrate_bps == self.bitrate_bps {
+            return true;
+        }
+        let accepted = unsafe {
+            match self.transform.cast::<ICodecAPI>() {
+                Ok(codec) => {
+                    let v = VARIANT::from(bitrate_bps);
+                    codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v).is_ok()
+                }
+                Err(_) => false,
+            }
+        };
+        if accepted {
+            self.bitrate_bps = bitrate_bps;
+        }
+        accepted
+    }
+
     /// Check the first access units: the first AU must be a keyframe that
     /// carries everything a decoder needs to start.
     fn first_keyframe_ok(&self, aus: &[EncodedAu]) -> bool {
@@ -4153,6 +4181,29 @@ mod tests {
             frames.extend(decoded);
         }
         assert!(!frames.is_empty(), "software decoder gav ingen frames");
+    }
+
+    #[test]
+    fn h264_encoder_changes_bitrate_while_running() {
+        let (w, h) = (320u32, 240u32);
+        let mut enc =
+            H264Encoder::new_with_hardware(w, h, 15, 500_000, false).expect("software encoder");
+        assert_eq!(enc.bitrate_bps(), 500_000);
+        let frame = test_frame(w as usize, h as usize);
+        let mut aus = enc.encode(&frame, w, h, true).expect("encode frame");
+        assert!(
+            enc.set_bitrate(1_200_000),
+            "software encoderen skal acceptere en ny bitrate"
+        );
+        assert_eq!(enc.bitrate_bps(), 1_200_000);
+        // Encoding must keep working after the change.
+        for _ in 0..5 {
+            let out = enc
+                .encode(&frame, w, h, true)
+                .expect("encode after bitrate change");
+            aus.extend(out);
+        }
+        assert!(aus.iter().any(|au| au.keyframe));
     }
 
     #[test]

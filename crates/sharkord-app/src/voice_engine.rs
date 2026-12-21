@@ -8,13 +8,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use sharkord_native::trpc::TrpcClient;
+use str0m::bwe::BweKind;
 use str0m::crypto::Fingerprint;
 use str0m::format::{Codec, FormatParams};
 use str0m::media::{MediaKind, Mid, Pt};
@@ -114,6 +115,178 @@ impl Default for ScreenQuality {
 }
 
 const CAMERA_BITRATE: u32 = 1_500_000;
+/// Headroom kept free for voice audio and packet overhead when the video
+/// bitrate follows the bandwidth estimate from the viewers.
+const ADAPTIVE_HEADROOM_BPS: u32 = 80_000;
+/// Lowest screen-share bitrate adaptive mode will lower to.
+const ADAPTIVE_MIN_SCREEN_BPS: u32 = 250_000;
+/// Lowest camera bitrate adaptive mode will lower to.
+const ADAPTIVE_MIN_CAMERA_BPS: u32 = 200_000;
+
+/// Video stream that sends on the producer transport (both share one
+/// bandwidth estimate from the remote side).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VideoStream {
+    Screen,
+    Camera,
+}
+
+/// Shared between the engine, the media loop and the capture threads:
+/// whether adaptive bitrate is on, which video streams are sending, and the
+/// latest bandwidth estimate reported by the remote side (bits per second,
+/// 0 = no estimate yet).
+#[derive(Clone)]
+struct AdaptiveBitrate {
+    enabled: Arc<AtomicBool>,
+    estimate_bps: Arc<AtomicU32>,
+    screen_active: Arc<AtomicBool>,
+    camera_active: Arc<AtomicBool>,
+    /// Chosen bitrate of the running screen share (for the estimate split).
+    screen_base_bps: Arc<AtomicU32>,
+}
+
+impl AdaptiveBitrate {
+    fn new(enabled: bool) -> Self {
+        AdaptiveBitrate {
+            enabled: Arc::new(AtomicBool::new(enabled)),
+            estimate_bps: Arc::new(AtomicU32::new(0)),
+            screen_active: Arc::new(AtomicBool::new(false)),
+            camera_active: Arc::new(AtomicBool::new(false)),
+            screen_base_bps: Arc::new(AtomicU32::new(0)),
+        }
+    }
+
+    fn screen_started(&self, base_bps: u32) {
+        self.screen_base_bps.store(base_bps, Ordering::Relaxed);
+        self.screen_active.store(true, Ordering::Relaxed);
+        self.reset_estimate();
+    }
+
+    fn screen_stopped(&self) {
+        self.screen_active.store(false, Ordering::Relaxed);
+    }
+
+    fn camera_started(&self) {
+        self.camera_active.store(true, Ordering::Relaxed);
+        self.reset_estimate();
+    }
+
+    fn camera_stopped(&self) {
+        self.camera_active.store(false, Ordering::Relaxed);
+    }
+
+    /// Bandwidth available to one video stream for the current estimate. When
+    /// screen and camera send at the same time, they share the estimate in
+    /// proportion to their chosen bitrates.
+    fn budget(&self, stream: VideoStream, base_bps: u32) -> Option<u32> {
+        let estimate = self.estimate()?;
+        let other = match stream {
+            VideoStream::Screen if self.camera_active.load(Ordering::Relaxed) => {
+                Some(CAMERA_BITRATE as u64)
+            }
+            VideoStream::Camera if self.screen_active.load(Ordering::Relaxed) => {
+                let base = self.screen_base_bps.load(Ordering::Relaxed);
+                if base > 0 {
+                    Some(base as u64)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        Some(split_estimate(estimate, base_bps, other))
+    }
+
+    fn set_enabled(&self, on: bool) {
+        self.enabled.store(on, Ordering::Relaxed);
+    }
+
+    fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    fn set_estimate(&self, bps: u64) {
+        let clamped = bps.min(u32::MAX as u64) as u32;
+        self.estimate_bps.store(clamped, Ordering::Relaxed);
+    }
+
+    fn estimate(&self) -> Option<u32> {
+        match self.estimate_bps.load(Ordering::Relaxed) {
+            0 => None,
+            bps => Some(bps),
+        }
+    }
+
+    /// Drop the current estimate so a new stream starts at its chosen quality
+    /// until the viewers report a new limit.
+    fn reset_estimate(&self) {
+        self.estimate_bps.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Share one transport-wide estimate between two video streams that send at
+/// the same time, in proportion to their chosen bitrates.
+fn split_estimate(estimate_bps: u32, base_bps: u32, other_base_bps: Option<u64>) -> u32 {
+    match other_base_bps {
+        Some(other) if other > 0 => {
+            let total = base_bps as u64 + other;
+            (estimate_bps as u64 * base_bps as u64 / total).min(u32::MAX as u64) as u32
+        }
+        _ => estimate_bps,
+    }
+}
+
+/// Pick the encoder bitrate for the current bandwidth estimate. The chosen
+/// quality bitrate is the ceiling; a lower estimate lowers the bitrate after
+/// room for audio and overhead, never below `min_bps`.
+fn adaptive_bitrate_target(base_bps: u32, min_bps: u32, estimate_bps: Option<u32>) -> u32 {
+    let Some(estimate) = estimate_bps else {
+        return base_bps;
+    };
+    let usable = estimate.saturating_sub(ADAPTIVE_HEADROOM_BPS) as u64 * 85 / 100;
+    let usable = usable.min(u32::MAX as u64) as u32;
+    usable.clamp(min_bps.min(base_bps), base_bps)
+}
+
+/// True when the encoder bitrate should move from `current` to `want`.
+/// Drops take effect at once; increases need a clear margin so the bitrate
+/// does not flap around the estimate.
+fn bitrate_should_change(current: u32, want: u32) -> bool {
+    if current == 0 {
+        return want > 0;
+    }
+    if want < current {
+        (current - want) as u64 * 100 >= current as u64 * 5
+    } else if want > current {
+        (want - current) as u64 * 100 >= current as u64 * 15
+    } else {
+        false
+    }
+}
+
+/// Retune a running encoder from the current estimate, at most once a second.
+/// Returns true when the bitrate changed and the next frame should be a
+/// keyframe so the new bitrate starts cleanly.
+fn retune_encoder(
+    enc: &mut H264Encoder,
+    adaptive: &AdaptiveBitrate,
+    stream: VideoStream,
+    base_bps: u32,
+    min_bps: u32,
+    last_check: &mut Instant,
+) -> bool {
+    if last_check.elapsed() < Duration::from_millis(1000) {
+        return false;
+    }
+    *last_check = Instant::now();
+    let want = if adaptive.enabled() {
+        adaptive_bitrate_target(base_bps, min_bps, adaptive.budget(stream, base_bps))
+    } else {
+        base_bps
+    };
+    bitrate_should_change(enc.bitrate_bps(), want) && enc.set_bitrate(want)
+}
+
 const VIDEO_MTU_PAYLOAD: usize = 1150;
 
 /// Total number of Opus RTP packets received from remote peers (diagnostics).
@@ -254,6 +427,8 @@ pub enum EngineCommand {
     SetSoundMuted(bool),
     /// Replace the microphone noise filters during a call.
     SetMicFilters(audio_engine::MicFilterConfig),
+    /// Turn adaptive video bitrate on or off during a call.
+    SetAdaptiveBitrate(bool),
     /// Change the playback gain for one remote user's audio streams.
     SetUserVolume { user_id: i64, volume: f32 },
     Shutdown,
@@ -301,6 +476,8 @@ pub struct VoiceStats {
 pub enum EngineEvent {
     Status(String),
     Error(String),
+    /// The media transport lost its ICE connection (network change, sleep).
+    ConnectionLost,
     State {
         sharing_screen: bool,
         webcam: bool,
@@ -322,9 +499,16 @@ pub struct VoiceEngine {
     pub ev_rx: mpsc::Receiver<EngineEvent>,
     pub(crate) cancel: Option<Arc<AtomicBool>>,
     pub(crate) task: Option<tokio::task::JoinHandle<()>>,
+    /// Set once both media transports connected; false when setup failed.
+    pub(crate) connected: Arc<AtomicBool>,
 }
 
 impl VoiceEngine {
+    /// True when the media transports connected at least once.
+    pub fn was_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
+    }
+
     pub fn is_finished(&self) -> bool {
         self.task
             .as_ref()
@@ -368,6 +552,7 @@ pub fn spawn(
         mic_device,
         output_device,
         hardware_acceleration,
+        true,
         mic_filters,
         false,
         false,
@@ -387,6 +572,7 @@ pub fn spawn_with_state(
     mic_device: Option<String>,
     output_device: Option<String>,
     hardware_acceleration: bool,
+    adaptive_bitrate: bool,
     mic_filters: audio_engine::MicFilterConfig,
     initial_mic_muted: bool,
     initial_sound_muted: bool,
@@ -401,6 +587,7 @@ pub fn spawn_with_state(
         mic_device,
         output_device,
         hardware_acceleration,
+        adaptive_bitrate,
         mic_filters,
         initial_mic_muted,
         initial_sound_muted,
@@ -418,6 +605,7 @@ fn spawn_inner(
     mic_device: Option<String>,
     output_device: Option<String>,
     hardware_acceleration: bool,
+    adaptive_bitrate: bool,
     mic_filters: audio_engine::MicFilterConfig,
     initial_mic_muted: bool,
     initial_sound_muted: bool,
@@ -429,6 +617,8 @@ fn spawn_inner(
     let server_hosts = server_host_ips(base_url);
     let cancel = Arc::new(AtomicBool::new(false));
     let task_cancel = cancel.clone();
+    let connected = Arc::new(AtomicBool::new(false));
+    let task_connected = connected.clone();
     let gpu_name = gpu_name.to_string();
     let task = tokio::spawn(async move {
         let ev_err = ev_tx.clone();
@@ -440,6 +630,7 @@ fn spawn_inner(
             mic_device,
             output_device,
             hardware_acceleration,
+            adaptive_bitrate,
             mic_filters,
             initial_mic_muted,
             initial_sound_muted,
@@ -448,6 +639,7 @@ fn spawn_inner(
             &mut cmd_rx,
             ev_tx,
             frames,
+            task_connected,
         )
         .await
         {
@@ -459,6 +651,7 @@ fn spawn_inner(
         ev_rx,
         cancel: Some(cancel),
         task: Some(task),
+        connected,
     })
 }
 
@@ -1284,6 +1477,25 @@ impl TransportAccum {
     }
 }
 
+/// True while ICE is connected and media can flow.
+fn ice_connected(state: str0m::IceConnectionState) -> bool {
+    matches!(
+        state,
+        str0m::IceConnectionState::Connected | str0m::IceConnectionState::Completed
+    )
+}
+
+/// True when ICE reports the connection as disconnected. It may still
+/// recover within the grace period, so callers wait before giving up.
+fn ice_down(state: str0m::IceConnectionState) -> bool {
+    matches!(state, str0m::IceConnectionState::Disconnected)
+}
+
+/// True when a transport has been down for at least `grace`.
+fn ice_down_expired(down_since: Option<Instant>, now: Instant, grace: Duration) -> bool {
+    down_since.is_some_and(|t| now.saturating_duration_since(t) >= grace)
+}
+
 fn ice_label(state: str0m::IceConnectionState) -> String {
     match format!("{state:?}").as_str() {
         "New" => tr!("ny", "new"),
@@ -1433,6 +1645,7 @@ fn media_thread(
     initial_sound_muted: bool,
     force_screen_key: Arc<AtomicBool>,
     force_camera_key: Arc<AtomicBool>,
+    adaptive: AdaptiveBitrate,
 ) {
     let player: Option<AudioPlayer> = match AudioPlayer::new(output_device) {
         Ok(p) => {
@@ -1460,6 +1673,10 @@ fn media_thread(
     let mut events: Vec<Event> = Vec::new();
     let mut producer_pump_failed = false;
     let mut consumer_pump_failed = false;
+    // When each transport started failing ICE; reported once after a grace period.
+    let mut producer_down_since: Option<Instant> = None;
+    let mut consumer_down_since: Option<Instant> = None;
+    let mut connection_lost = false;
 
     while !stop {
         if let Some(p) = &player {
@@ -1615,13 +1832,32 @@ fn media_thread(
                     apply_egress(&mut producer_acc, &s);
                     stats_dirty = true;
                 }
+                Event::EgressBitrateEstimate(kind) => {
+                    // Viewers report how much the network can carry. Show it in
+                    // the call stats and keep it for the capture threads; they
+                    // clamp it to the chosen quality bitrate.
+                    let estimate = match kind {
+                        BweKind::Remb { estimate, .. } => estimate.as_u64(),
+                        BweKind::Twcc { estimate, .. } => estimate.as_u64(),
+                        _ => continue,
+                    };
+                    adaptive.set_estimate(estimate);
+                    producer_acc.stats.available_out_bps = Some(estimate);
+                    stats_dirty = true;
+                }
                 Event::IceConnectionStateChange(st) => {
                     producer_acc.stats.ice = ice_label(st);
+                    if ice_connected(st) {
+                        producer_down_since = None;
+                    } else if ice_down(st) {
+                        producer_down_since.get_or_insert_with(Instant::now);
+                    }
                 }
                 Event::Connected => {
                     producer_acc.stats.state = tr!("forbundet", "connected").to_string();
                     producer_acc.stats.ice = tr!("forbundet", "connected").to_string();
                     producer_acc.stats.dtls = tr!("forbundet", "connected").to_string();
+                    producer_down_since = None;
                 }
                 Event::Closed => {
                     producer_acc.stats.state = tr!("lukket", "closed").to_string();
@@ -1704,17 +1940,35 @@ fn media_thread(
                 }
                 Event::IceConnectionStateChange(st) => {
                     consumer_acc.stats.ice = ice_label(st);
+                    if ice_connected(st) {
+                        consumer_down_since = None;
+                    } else if ice_down(st) {
+                        consumer_down_since.get_or_insert_with(Instant::now);
+                    }
                 }
                 Event::Connected => {
                     consumer_acc.stats.state = tr!("forbundet", "connected").to_string();
                     consumer_acc.stats.ice = tr!("forbundet", "connected").to_string();
                     consumer_acc.stats.dtls = tr!("forbundet", "connected").to_string();
+                    consumer_down_since = None;
                 }
                 Event::Closed => {
                     consumer_acc.stats.state = tr!("lukket", "closed").to_string();
                     consumer_acc.stats.dtls = tr!("lukket", "closed").to_string();
                 }
                 _ => {}
+            }
+        }
+        // A network change or sleep leaves ICE Disconnected for good.
+        // Report it once so the worker can join the voice channel again.
+        if !connection_lost {
+            let now = Instant::now();
+            let grace = Duration::from_secs(6);
+            if ice_down_expired(producer_down_since, now, grace)
+                || ice_down_expired(consumer_down_since, now, grace)
+            {
+                connection_lost = true;
+                let _ = ev_tx.try_send(EngineEvent::ConnectionLost);
             }
         }
         if stats_dirty
@@ -1839,6 +2093,7 @@ fn capture_thread(
     gpu_name: &str,
     force_key: Arc<AtomicBool>,
     shared_frames: Option<SharedFrames>,
+    adaptive: AdaptiveBitrate,
 ) {
     let (max_w, max_h) = quality.max_size();
     let fps = quality.fps();
@@ -1854,6 +2109,7 @@ fn capture_thread(
     let mut last_nv12: Option<(Vec<u8>, u32, u32)> = None;
     let mut frame_index: u32 = 0;
     let mut err_reported = false;
+    let mut last_bitrate_check = Instant::now();
     let keyframe_every = (fps * 2).max(1);
     let keyframe_interval = Duration::from_secs(2);
     let mut last_key: Option<Instant> = None;
@@ -1933,7 +2189,20 @@ fn capture_thread(
         // Only encode when the screen changed. A static screen still gets a
         // periodic keyframe so new viewers can start watching.
         let ready = last_nv12.is_some() && encoder.is_some();
-        let forced_key = ready && force_key.swap(false, Ordering::Relaxed);
+        let mut retune_key = false;
+        if ready {
+            if let Some(enc) = encoder.as_mut() {
+                retune_key = retune_encoder(
+                    enc,
+                    &adaptive,
+                    VideoStream::Screen,
+                    quality.bitrate(),
+                    ADAPTIVE_MIN_SCREEN_BPS,
+                    &mut last_bitrate_check,
+                );
+            }
+        }
+        let forced_key = ready && (force_key.swap(false, Ordering::Relaxed) || retune_key);
         let key_due = forced_key || last_key.map_or(true, |t| t.elapsed() >= keyframe_interval);
         if new_frame || key_due {
             if let Some((nv12, _w, _h)) = last_nv12.as_ref() {
@@ -1993,6 +2262,7 @@ fn camera_thread(
     gpu_name: &str,
     force_key: Arc<AtomicBool>,
     shared_frames: Option<SharedFrames>,
+    adaptive: AdaptiveBitrate,
 ) {
     let fps = fps.max(1);
     let mut camera = match video_codec::CameraCapture::new_with_index(device_index, width, height, fps) {
@@ -2021,6 +2291,8 @@ fn camera_thread(
     };
     let mut frame_index: u32 = 0;
     let mut err_reported = false;
+    let mut last_bitrate_check = Instant::now();
+    let mut retune_key = false;
     while !stop.load(Ordering::Relaxed) {
         let started = Instant::now();
         match camera.read_frame() {
@@ -2037,8 +2309,20 @@ fn camera_thread(
                         rgba: rgba.clone(),
                     });
                 }
-                let force_keyframe =
-                    force_key.swap(false, Ordering::Relaxed) || frame_index % (fps * 2) == 0;
+                if retune_encoder(
+                    &mut encoder,
+                    &adaptive,
+                    VideoStream::Camera,
+                    CAMERA_BITRATE,
+                    ADAPTIVE_MIN_CAMERA_BPS,
+                    &mut last_bitrate_check,
+                ) {
+                    retune_key = true;
+                }
+                let force_keyframe = retune_key
+                    || force_key.swap(false, Ordering::Relaxed)
+                    || frame_index % (fps * 2) == 0;
+                retune_key = false;
                 match encoder.encode(&rgba, rw, rh, force_keyframe) {
                     Ok(aus) => {
                         for au in aus {
@@ -2232,6 +2516,7 @@ async fn run(
     mic_device: Option<String>,
     output_device: Option<String>,
     hardware_acceleration: bool,
+    adaptive_bitrate: bool,
     mic_filters: audio_engine::MicFilterConfig,
     initial_mic_muted: bool,
     initial_sound_muted: bool,
@@ -2240,6 +2525,7 @@ async fn run(
     cmd_rx: &mut UnboundedReceiver<EngineCommand>,
     ev_tx: mpsc::Sender<EngineEvent>,
     frames: Option<SharedFrames>,
+    connected: Arc<AtomicBool>,
 ) -> Result<(), String> {
     str0m::crypto::from_feature_flags().install_process_default();
     let _ = ev_tx.try_send(EngineEvent::Status(tr!("Forbinder stemme...", "Connecting voice...").to_string()));
@@ -2323,6 +2609,7 @@ async fn run(
     if cancel.load(Ordering::SeqCst) {
         return Ok(());
     }
+    connected.store(true, Ordering::Relaxed);
     let _ = ev_tx.try_send(EngineEvent::Status(tr!("Stemme forbundet", "Voice connected").to_string()));
 
     // Always publish the microphone stream.
@@ -2355,12 +2642,14 @@ async fn run(
     });
     let force_screen_key = Arc::new(AtomicBool::new(false));
     let force_camera_key = Arc::new(AtomicBool::new(false));
+    let adaptive = AdaptiveBitrate::new(adaptive_bitrate);
     let media_handle = thread::spawn({
         let ev = ev_tx.clone();
         let tx = media_tx.clone();
         let output_device = output_device.clone();
         let screen_key = force_screen_key.clone();
         let camera_key = force_camera_key.clone();
+        let adaptive_media = adaptive.clone();
         move || {
             media_thread(
                 producer,
@@ -2373,6 +2662,7 @@ async fn run(
                 initial_sound_muted,
                 screen_key,
                 camera_key,
+                adaptive_media,
             );
             drop(tx);
         }
@@ -2443,6 +2733,8 @@ async fn run(
                                 let gpu = gpu_name.clone();
                                 let shared = frames.clone();
                                 let force_key = force_screen_key.clone();
+                                let adaptive_capture = adaptive.clone();
+                                adaptive.screen_started(quality.bitrate());
                                 thread::spawn(move || {
                                     capture_thread(
                                         stop,
@@ -2457,6 +2749,7 @@ async fn run(
                                         &gpu,
                                         force_key,
                                         shared,
+                                        adaptive_capture,
                                     )
                                 });
                                 sharing_screen = true;
@@ -2549,6 +2842,7 @@ async fn run(
                             .mutate("voice.closeProducer", Some(json!({ "kind": "screen_audio" })))
                             .await;
                         sharing_screen = false;
+                        adaptive.screen_stopped();
                         let _ = ev_tx.try_send(EngineEvent::VideoClosed {
                             key: "own-screen".to_string(),
                         });
@@ -2587,6 +2881,8 @@ async fn run(
                                 let gpu = gpu_name.clone();
                                 let shared = frames.clone();
                                 let force_key = force_camera_key.clone();
+                                let adaptive_camera = adaptive.clone();
+                                adaptive.camera_started();
                                 thread::spawn(move || {
                                     camera_thread(
                                         stop,
@@ -2602,6 +2898,7 @@ async fn run(
                                         &gpu,
                                         force_key,
                                         shared,
+                                        adaptive_camera,
                                     )
                                 });
                                 webcam = true;
@@ -2629,6 +2926,7 @@ async fn run(
                             .mutate("voice.closeProducer", Some(json!({ "kind": "video" })))
                             .await;
                         webcam = false;
+                        adaptive.camera_stopped();
                         let _ = ev_tx.try_send(EngineEvent::VideoClosed {
                             key: "own-camera".to_string(),
                         });
@@ -2650,6 +2948,9 @@ async fn run(
                         if let Some(h) = &mic_handle {
                             h.set_filters(filters);
                         }
+                    }
+                    EngineCommand::SetAdaptiveBitrate(on) => {
+                        adaptive.set_enabled(on);
                     }
                     EngineCommand::SetUserVolume { user_id, volume } => {
                         let _ = media_tx.send(MediaMsg::SetStreamVolume {
@@ -2813,6 +3114,7 @@ async fn run(
                         .mutate("voice.closeProducer", Some(json!({ "kind": "screen_audio" })))
                         .await;
                     sharing_screen = false;
+                    adaptive.screen_stopped();
                     let _ = ev_tx.try_send(EngineEvent::VideoClosed {
                         key: "own-screen".to_string(),
                     });
@@ -2833,6 +3135,7 @@ async fn run(
                         .mutate("voice.closeProducer", Some(json!({ "kind": "video" })))
                         .await;
                     webcam = false;
+                    adaptive.camera_stopped();
                     let _ = ev_tx.try_send(EngineEvent::VideoClosed {
                         key: "own-camera".to_string(),
                     });
@@ -2854,6 +3157,8 @@ async fn run(
     if let Some((stop, _)) = camera_flags.take() {
         stop.store(true, Ordering::Relaxed);
     }
+    adaptive.screen_stopped();
+    adaptive.camera_stopped();
     if let Some(h) = &mic_handle {
         h.stop();
     }
@@ -2866,6 +3171,129 @@ async fn run(
 #[cfg(test)]
 mod rtp_tests {
     use super::*;
+
+    #[test]
+    fn ice_down_grace_is_respected() {
+        let now = Instant::now();
+        let grace = Duration::from_secs(6);
+        assert!(!ice_down_expired(None, now, grace));
+        assert!(!ice_down_expired(Some(now), now, grace));
+        assert!(ice_down_expired(
+            Some(now - Duration::from_secs(7)),
+            now,
+            grace
+        ));
+    }
+
+    #[test]
+    fn adaptive_bitrate_follows_estimate_with_floor_and_ceiling() {
+        // No estimate or a high estimate keeps the chosen quality bitrate.
+        assert_eq!(
+            adaptive_bitrate_target(4_500_000, ADAPTIVE_MIN_SCREEN_BPS, None),
+            4_500_000
+        );
+        assert_eq!(
+            adaptive_bitrate_target(4_500_000, ADAPTIVE_MIN_SCREEN_BPS, Some(20_000_000)),
+            4_500_000
+        );
+        // A lower estimate lowers the bitrate after room for audio:
+        // (3_000_000 - 80_000) * 0.85 = 2_482_000.
+        assert_eq!(
+            adaptive_bitrate_target(4_500_000, ADAPTIVE_MIN_SCREEN_BPS, Some(3_000_000)),
+            2_482_000
+        );
+        // It never drops below the floor nor above a custom ceiling below it.
+        assert_eq!(
+            adaptive_bitrate_target(4_500_000, ADAPTIVE_MIN_SCREEN_BPS, Some(100_000)),
+            ADAPTIVE_MIN_SCREEN_BPS
+        );
+        assert_eq!(
+            adaptive_bitrate_target(120_000, ADAPTIVE_MIN_SCREEN_BPS, Some(1_000)),
+            120_000
+        );
+    }
+
+    #[test]
+    fn adaptive_bitrate_changes_with_hysteresis() {
+        // Drops of 5 % or more apply at once; smaller drops are ignored.
+        assert!(bitrate_should_change(4_000_000, 3_800_000));
+        assert!(!bitrate_should_change(4_000_000, 3_900_000));
+        // Increases need at least 15 %.
+        assert!(!bitrate_should_change(1_000_000, 1_100_000));
+        assert!(bitrate_should_change(1_000_000, 1_160_000));
+        assert!(!bitrate_should_change(1_000_000, 1_000_000));
+        // Full recovery from the floor back to the base bitrate is allowed.
+        assert!(bitrate_should_change(250_000, 4_500_000));
+    }
+
+    #[test]
+    fn adaptive_bitrate_splits_estimate_between_active_streams() {
+        // One stream gets the whole estimate.
+        assert_eq!(split_estimate(3_000_000, 4_500_000, None), 3_000_000);
+        // Screen (4.5 Mbit) and camera (1.5 Mbit) share it 3:1.
+        assert_eq!(
+            split_estimate(3_000_000, 4_500_000, Some(1_500_000)),
+            2_250_000
+        );
+        assert_eq!(
+            split_estimate(3_000_000, 1_500_000, Some(4_500_000)),
+            750_000
+        );
+
+        let adaptive = AdaptiveBitrate::new(true);
+        adaptive.camera_started();
+        assert_eq!(adaptive.estimate(), None);
+        adaptive.set_estimate(3_000_000);
+        // Only the camera is sending: it gets the whole estimate.
+        assert_eq!(
+            adaptive.budget(VideoStream::Camera, CAMERA_BITRATE),
+            Some(3_000_000)
+        );
+        // The screen starts: the old estimate is dropped until viewers report again.
+        adaptive.screen_started(4_500_000);
+        assert_eq!(adaptive.estimate(), None);
+        assert_eq!(adaptive.budget(VideoStream::Screen, 4_500_000), None);
+        adaptive.set_estimate(3_000_000);
+        assert_eq!(
+            adaptive.budget(VideoStream::Screen, 4_500_000),
+            Some(2_250_000)
+        );
+        assert_eq!(
+            adaptive.budget(VideoStream::Camera, CAMERA_BITRATE),
+            Some(750_000)
+        );
+        // When the screen stops, the camera gets the whole estimate again.
+        adaptive.screen_stopped();
+        assert_eq!(
+            adaptive.budget(VideoStream::Camera, CAMERA_BITRATE),
+            Some(3_000_000)
+        );
+        // A zero screen base splits nothing and must not divide by zero.
+        adaptive.screen_started(0);
+        adaptive.set_estimate(3_000_000);
+        assert_eq!(
+            adaptive.budget(VideoStream::Camera, CAMERA_BITRATE),
+            Some(3_000_000)
+        );
+    }
+
+    #[test]
+    fn adaptive_bitrate_shared_state_toggles_and_resets() {
+        let adaptive = AdaptiveBitrate::new(true);
+        assert!(adaptive.enabled());
+        assert_eq!(adaptive.estimate(), None);
+        adaptive.set_estimate(1_500_000);
+        assert_eq!(adaptive.estimate(), Some(1_500_000));
+        adaptive.reset_estimate();
+        assert_eq!(adaptive.estimate(), None);
+        adaptive.set_enabled(false);
+        assert!(!adaptive.enabled());
+        // Clones (given to the media loop and capture threads) share the state.
+        adaptive.clone().set_enabled(true);
+        assert!(adaptive.enabled());
+        adaptive.clone().set_estimate(900_000);
+        assert_eq!(adaptive.estimate(), Some(900_000));
+    }
 
     fn make_obu(typ: u8, payload: &[u8]) -> Vec<u8> {
         let mut out = vec![(typ << 3) | 0x02];

@@ -56,6 +56,9 @@ fn handle(idx: usize, ev: EngineEvent, w: &mut Watch) {
             println!("[{}] FEJL: {e}", w.labels[idx]);
             w.errors.push(e);
         }
+        EngineEvent::ConnectionLost => {
+            println!("[{}] medieforbindelsen blev afbrudt", w.labels[idx]);
+        }
         EngineEvent::State {
             sharing_screen,
             webcam,
@@ -443,5 +446,6 @@ fn dummy_engine() -> VoiceEngine {
         ev_rx,
         cancel: None,
         task: None,
+        connected: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     }
 }

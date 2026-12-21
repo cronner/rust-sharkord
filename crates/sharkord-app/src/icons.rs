@@ -31,6 +31,7 @@ pub enum LineIcon {
     Trash,
     MessageSquare,
     UserCog,
+    Paperclip,
 }
 
 #[derive(Clone)]
@@ -299,6 +300,21 @@ pub fn paint_line_icon(
                 );
             }
         }
+        LineIcon::Paperclip => {
+            let p = std::f32::consts::PI;
+            let t = std::f32::consts::TAU;
+            // Outer loop: a short free end on the left, over the top, down
+            // the right side and around the bottom into the inner wire.
+            line((-4.0, -0.6), (-4.0, -2.6));
+            arc(0.0, -2.6, 4.0, p, t, 12);
+            line((4.0, -2.6), (4.0, 3.6));
+            arc(1.7, 3.6, 2.3, 0.0, p, 10);
+            // Inner wire: up the left side, over the small top curve and
+            // down to its free end.
+            line((-0.6, 3.6), (-0.6, -0.8));
+            arc(1.0, -0.8, 1.6, p, t, 8);
+            line((2.6, -0.8), (2.6, 2.6));
+        }
     }
 }
 
@@ -340,7 +356,7 @@ pub fn nav_row(ui: &mut egui::Ui, icon: NavIcon, label: &str, selected: bool) ->
                         egui::vec2(20.0, 20.0),
                     ))
                     .fit_to_exact_size(egui::vec2(20.0, 20.0))
-                    .rounding(10.0),
+                    .corner_radius(10.0),
                 );
             } else {
                 ui.painter().circle_filled(icon_center, 10.0, color);

@@ -1164,12 +1164,13 @@ impl AdminPanel {
             self.ensure_plugin_tab(cmd_tx);
         }
 
-        let screen = ctx.screen_rect();
+        let screen = ctx.content_rect();
         let max_outer_w = (screen.width() - 24.0).max(620.0);
         let max_outer_h = (screen.height() - 24.0).max(440.0);
         let win_w = 960.0_f32.min(max_outer_w - 56.0).max(580.0);
         let win_h = 660.0_f32.min(max_outer_h - 84.0).max(380.0);
         egui::Window::new("Serverindstillinger")
+            .id(egui::Id::new("Serverindstillinger"))
             .title_bar(false)
             .collapsible(false)
             .resizable(true)
@@ -1182,10 +1183,10 @@ impl AdminPanel {
             .pivot(egui::Align2::CENTER_CENTER)
             .default_pos(screen.center())
             .frame(
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(BG)
                     .stroke(egui::Stroke::new(1.0, BORDER))
-                    .rounding(8.0)
+                    .corner_radius(8.0)
                     .inner_margin(egui::Margin::symmetric(14, 12)),
             )
             .show(ctx, |ui| {
@@ -1208,9 +1209,9 @@ impl AdminPanel {
                 });
                 ui.separator();
                 if let Some(err) = self.error.clone() {
-                    egui::Frame::none()
+                    egui::Frame::NONE
                         .fill(RED_BG)
-                        .rounding(5.0)
+                        .corner_radius(5.0)
                         .inner_margin(6.0)
                         .show(ui, |ui| {
                             ui.colored_label(egui::Color32::from_rgb(248, 160, 160), err);
@@ -1462,10 +1463,10 @@ impl AdminPanel {
             .and_then(Value::as_str)
             .filter(|u| u.starts_with("http"))
             .and_then(|u| images.texture(ui.ctx(), cmd_tx, u));
-        egui::Frame::none()
+        egui::Frame::NONE
             .fill(SIDEBAR)
             .stroke(egui::Stroke::new(1.0, BORDER))
-            .rounding(6.0)
+            .corner_radius(6.0)
             .inner_margin(10.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -4198,10 +4199,10 @@ impl AdminPanel {
                     .filter(|u| u.starts_with("http"));
                 let logo_tex = logo_url.and_then(|u| images.texture(ui.ctx(), cmd_tx, u));
                 let mut enabled = p.get("enabled").and_then(Value::as_bool).unwrap_or(false);
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(SIDEBAR)
                     .stroke(egui::Stroke::new(1.0, BORDER))
-                    .rounding(6.0)
+                    .corner_radius(6.0)
                     .inner_margin(8.0)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -4456,10 +4457,10 @@ impl AdminPanel {
                             .collect()
                     })
                     .unwrap_or_default();
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(SIDEBAR)
                     .stroke(egui::Stroke::new(1.0, BORDER))
-                    .rounding(6.0)
+                    .corner_radius(6.0)
                     .inner_margin(8.0)
                     .show(ui, |ui| {
                         ui.horizontal_top(|ui| {
@@ -5061,10 +5062,10 @@ impl AdminPanel {
         channel_id: i64,
         cmd_tx: &UnboundedSender<UiCommand>,
     ) {
-        egui::Frame::none()
+        egui::Frame::NONE
             .fill(SIDEBAR)
             .stroke(egui::Stroke::new(1.0, BORDER))
-            .rounding(6.0)
+            .corner_radius(6.0)
             .inner_margin(8.0)
             .show(ui, |ui| {
                 ui.label(
@@ -5534,8 +5535,9 @@ mod layout_tests {
                         screen_rect: Some(screen),
                         ..Default::default()
                     };
-                    let _ = ctx.run(input, |ctx| {
-                        panel.ui(ctx, &state, &perms, "http://localhost", &cmd_tx, &mut images);
+                    let _ = ctx.run_ui(input, |ui| {
+                        let ctx = ui.ctx().clone();
+                        let _ = panel.ui(&ctx, &state, &perms, "http://localhost", &cmd_tx, &mut images);
                     });
                 }
                 let rect = ctx
@@ -5558,7 +5560,7 @@ mod layout_tests {
                     "{sw}x{sh} {tab:?}: window off-screen: {:?}",
                     rect.min
                 );
-                let used = ctx.used_rect();
+                let used = ctx.globally_used_rect();
                 assert!(
                     used.max.x <= rect.max.x + 2.0 && used.max.y <= rect.max.y + 2.0,
                     "{sw}x{sh} {tab:?}: content overflows window: used={used:?} window={rect:?}"
@@ -5572,8 +5574,9 @@ mod layout_tests {
                     screen_rect: Some(screen),
                     ..Default::default()
                 };
-                let _ = ctx.run(input, |ctx| {
-                    panel.ui(ctx, &state, &perms, "http://localhost", &cmd_tx, &mut images);
+                let _ = ctx.run_ui(input, |ui| {
+                    let ctx = ui.ctx().clone();
+                    let _ = panel.ui(&ctx, &state, &perms, "http://localhost", &cmd_tx, &mut images);
                 });
             }
             let rect = ctx
@@ -5672,8 +5675,9 @@ mod layout_tests {
                         screen_rect: Some(screen),
                         ..Default::default()
                     };
-                    let _ = ctx.run(input, |ctx| {
-                        panel.ui(ctx, &state, &perms, "http://localhost", &cmd_tx, &mut images);
+                    let _ = ctx.run_ui(input, |ui| {
+                        let ctx = ui.ctx().clone();
+                        let _ = panel.ui(&ctx, &state, &perms, "http://localhost", &cmd_tx, &mut images);
                     });
                 }
                 let rect = ctx

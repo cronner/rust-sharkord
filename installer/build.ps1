@@ -75,3 +75,16 @@ Get-ChildItem -Path $dist -Filter "Sharkord-Setup-*.exe" |
     Where-Object { $_.Name -ne $setupName } |
     Remove-Item -Force -ErrorAction SilentlyContinue
 Write-Host "Installer ready: $setup"
+
+# Releases are not code signed, so write SHA-256 checksums that users can
+# compare with the release notes before they run the files.
+$checksumFile = Join-Path $dist "SHA256SUMS.txt"
+$lines = @("Sharkord-Setup-$version.exe", "Sharkord.exe") | ForEach-Object {
+    $hash = (Get-FileHash -Algorithm SHA256 -Path (Join-Path $dist $_)).Hash.ToLowerInvariant()
+    "$hash  $_"
+}
+# LF line endings, the format sha256sum expects on WSL, Linux and macOS.
+$text = ($lines -join "`n") + "`n"
+[System.IO.File]::WriteAllText($checksumFile, $text, [System.Text.Encoding]::ASCII)
+Write-Host "Checksums ready: $checksumFile"
+$lines | ForEach-Object { Write-Host "  $_" }

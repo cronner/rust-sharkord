@@ -138,6 +138,12 @@ impl ImageCache {
         Some(id)
     }
 
+    /// True when the coloured texture for `glyph` has been rendered (tests).
+    #[cfg(test)]
+    pub fn has_color_emoji_texture(&self, glyph: &str) -> bool {
+        self.emoji_textures.contains_key(glyph)
+    }
+
     /// Handle `UiEvent::UrlData` for an image key. Returns true when the key was an image.
     pub fn on_data(&mut self, ctx: &egui::Context, key: &str, bytes: &[u8]) -> bool {
         let Some(url) = key.strip_prefix(IMAGE_KEY_PREFIX) else {

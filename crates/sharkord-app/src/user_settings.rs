@@ -54,6 +54,22 @@ enum UserTab {
     DeleteAccount,
 }
 
+/// State of the update check shown under "Other".
+#[derive(Default)]
+enum UpdateUiState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate {
+        latest: Option<String>,
+    },
+    Available {
+        latest: String,
+        url: String,
+    },
+    Error(String),
+}
+
 pub struct UserSettingsPanel {
     pub open: bool,
     tab: UserTab,
@@ -87,6 +103,7 @@ pub struct UserSettingsPanel {
     webcam_preview_rx: Option<mpsc::Receiver<WebcamPreviewMsg>>,
     webcam_preview_tex: Option<egui::TextureHandle>,
     webcam_preview_error: Option<String>,
+    update_state: UpdateUiState,
 }
 
 impl UserSettingsPanel {
@@ -124,6 +141,34 @@ impl UserSettingsPanel {
             webcam_preview_rx: None,
             webcam_preview_tex: None,
             webcam_preview_error: None,
+            update_state: UpdateUiState::Idle,
+        }
+    }
+
+    /// Show the result of an update check. Automatic checks only update the
+    /// panel when a newer version exists; errors and "up to date" from an
+    /// automatic check stay quiet.
+    pub fn on_update_result(&mut self, automatic: bool, result: &crate::worker::UpdateCheck) {
+        use crate::worker::UpdateCheck;
+        match result {
+            UpdateCheck::Available { latest, url, .. } => {
+                self.update_state = UpdateUiState::Available {
+                    latest: latest.clone(),
+                    url: url.clone(),
+                };
+            }
+            UpdateCheck::UpToDate { latest, .. } => {
+                if !automatic {
+                    self.update_state = UpdateUiState::UpToDate {
+                        latest: latest.clone(),
+                    };
+                }
+            }
+            UpdateCheck::Error(error) => {
+                if !automatic {
+                    self.update_state = UpdateUiState::Error(error.clone());
+                }
+            }
         }
     }
 
@@ -285,12 +330,13 @@ impl UserSettingsPanel {
         let mut open = self.open;
         let mut close_clicked = false;
         let mut saved_prefs: Option<Prefs> = None;
-        let screen = ctx.screen_rect();
+        let screen = ctx.content_rect();
         let max_outer_w = (screen.width() - 24.0).max(600.0);
         let max_outer_h = (screen.height() - 24.0).max(420.0);
         let win_w = 920.0_f32.min(max_outer_w - 56.0).max(560.0);
         let win_h = 780.0_f32.min(max_outer_h - 84.0).max(360.0);
         egui::Window::new("Brugerindstillinger")
+            .id(egui::Id::new("Brugerindstillinger"))
             .title_bar(false)
             .collapsible(false)
             .resizable(true)
@@ -303,10 +349,10 @@ impl UserSettingsPanel {
             .pivot(egui::Align2::CENTER_CENTER)
             .default_pos(screen.center())
             .frame(
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(BG)
                     .stroke(egui::Stroke::new(1.0, BORDER))
-                    .rounding(8.0)
+                    .corner_radius(8.0)
                     .inner_margin(egui::Margin::symmetric(16, 14)),
             )
             .show(ctx, |ui| {
@@ -326,9 +372,9 @@ impl UserSettingsPanel {
                 });
                 ui.separator();
                 if let Some(err) = self.error.clone() {
-                    egui::Frame::none()
+                    egui::Frame::NONE
                         .fill(RED_BG)
-                        .rounding(5.0)
+                        .corner_radius(5.0)
                         .inner_margin(6.0)
                         .show(ui, |ui| {
                             ui.colored_label(egui::Color32::from_rgb(248, 160, 160), err);
@@ -403,7 +449,9 @@ impl UserSettingsPanel {
                                         UserTab::Notifications => {
                                             self.ui_notifications(ui, &mut saved_prefs)
                                         }
-                                        UserTab::Others => self.ui_others(ui, &mut saved_prefs),
+                                        UserTab::Others => {
+                                            self.ui_others(ui, cmd_tx, &mut saved_prefs)
+                                        }
                                         UserTab::DeleteAccount => {
                                             self.ui_delete(ui, state, cmd_tx)
                                         }
@@ -756,13 +804,6 @@ impl UserSettingsPanel {
             }) });
         paragraph(ui, tr!("Støjfiltret virker med det samme – også mens du er i en stemmekanal. Skift af mikrofon eller højttaler bruger du ved at forlade og genindtræde i kanalen.", "The noise filter takes effect at once, also while you are in a voice channel. To change microphone or speaker, leave and rejoin the channel."), MUTED, 11.0);
         ui.add_space(4.0);
-        crate::widgets::switch_row_enabled(
-            ui,
-            false,
-            tr!("Fjern ekko fra højttalere (ikke klar endnu)", "Remove echo from speakers (not ready yet)"),
-            &mut self.prefs.echo_cancellation,
-        );
-        hint(ui, tr!("Fjerner din egen stemme, når den kommer tilbage fra højttalerne. Virker ikke i denne klient endnu.", "Removes your own voice when it comes back from the speakers. Does not work in this client yet."));
         crate::widgets::switch_row(ui, tr!("Juster mikrofonstyrken automatisk", "Adjust microphone level automatically"), &mut self.prefs.auto_gain_control);
         hint(ui, tr!("Justerer mikrofonlyden automatisk, så du høres lige højt hele tiden.", "Adjusts the microphone level automatically so you are heard at the same volume all the time."));
         crate::widgets::switch_row(ui, tr!("Dæmp mikrofonen, når du ikke taler", "Mute the microphone when you are not speaking"), &mut self.prefs.noise_gate_enabled);
@@ -899,10 +940,6 @@ impl UserSettingsPanel {
         });
         crate::widgets::switch_row(ui, tr!("Spejlvend dit eget video-billede", "Mirror your own video image"), &mut self.prefs.mirror_own_video);
         hint(ui, tr!("Vender dit eget kamerabillede i forhåndsvisningen i indstillingerne. Andre ser dig normalt.", "Flips your own camera image in the preview in settings. Others see you normally."));
-        ui.add_enabled_ui(true, |ui| {
-            crate::widgets::switch_row(ui, tr!("Send flere videokvaliteter", "Send multiple video qualities"), &mut self.prefs.simulcast_enabled);
-        });
-        hint(ui, tr!("Sender videoen i flere kvaliteter, så personer med dårligt internet kan se en lavere kvalitet. Virker kun, hvis serveren tillader det. Gemmes kun endnu.", "Sends the video in several qualities so people with a slow connection can watch a lower quality. Only works if the server allows it. Saved only for now."));
         ui.add_space(6.0);
         ui.label(egui::RichText::new(tr!("Hardwareacceleration", "Hardware acceleration")).color(MUTED).size(12.0).strong());
         crate::widgets::switch_row(ui, tr!("Brug computerens grafik til video (hardwareacceleration)", "Use the computer's graphics for video (hardware acceleration)"), &mut self.prefs.hardware_acceleration);
@@ -1117,64 +1154,17 @@ impl UserSettingsPanel {
             });
         });
         hint(ui, tr!("Billedformat bestemmer, hvordan billedet pakkes. H.264 virker overalt. AV1 kræver AV1-kodning på din computer og at modtageren kan afspille AV1; det kan være hurtigere og skarpere ved samme internetbrug.", "Image format decides how the image is packed. H.264 works everywhere. AV1 needs AV1 encoding on your computer and that the receiver can play AV1; it can be faster and sharper at the same internet use."));
+        let adaptive_before = self.prefs.adaptive_bitrate;
+        crate::widgets::switch_row(ui, tr!("Tilpas internetbrug automatisk", "Adjust internet use automatically"), &mut self.prefs.adaptive_bitrate);
+        if self.prefs.adaptive_bitrate != adaptive_before {
+            // Apply at once to an active call, without the save button below.
+            *saved = Some(self.prefs.clone());
+        }
+        hint(ui, tr!("Skruer automatisk ned for skærmdeling og kamera, hvis modtagerne ikke kan følge med, og op igen bagefter. Den går aldrig over det valgte maksimale internetbrug. Virker med det samme – også i et opkald, du er i nu.", "Automatically lowers the quality of screen sharing and camera when the viewers cannot keep up, and raises it again afterwards. It never goes above the chosen maximum internet use. Takes effect at once – also in a call you are in now."));
         hint(ui, tr!("H.265 understøttes ikke af serveren, så det kan ikke vælges.", "H.265 is not supported by the server, so it cannot be chosen."));
-        hint(ui, tr!("Markør bestemmer, om din musepil er med i det delte billede. Optimer til vælger, om billedet skal være skarpest til tekst eller mest flydende til spil. Begge dele gemmes kun endnu – de ændrer ikke skærmdelingen.", "Cursor decides if your mouse pointer is included in the shared image. Optimise for chooses whether the image is sharpest for text or smoothest for games. Both are saved only for now – they do not change screen sharing."));
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.label(tr!("Markør", "Cursor"));
-                let cursor_label = match self.prefs.screen_cursor.as_str() {
-                    "motion" => tr!("Kun ved bevægelse", "Only when moving"),
-                    "never" => tr!("Skjult", "Hidden"),
-                    _ => tr!("Altid synlig", "Always visible"),
-                };
-                crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt("dev_screen_cursor")
-                    .selected_text(cursor_label)
-                    .width(120.0)
-                    .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
-                        ui.selectable_value(
-                            &mut self.prefs.screen_cursor,
-                            "always".to_string(),
-                            tr!("Altid synlig", "Always visible"),
-                        );
-                        ui.selectable_value(
-                            &mut self.prefs.screen_cursor,
-                            "motion".to_string(),
-                            tr!("Kun ved bevægelse", "Only when moving"),
-                        );
-                        ui.selectable_value(
-                            &mut self.prefs.screen_cursor,
-                            "never".to_string(),
-                            tr!("Skjult", "Hidden"),
-                        );
-                    }) });
-            });
-            ui.vertical(|ui| {
-                ui.label(tr!("Optimer til", "Optimise for"));
-                let opt_label = if self.prefs.screen_optimize == "motion" {
-                    tr!("Bevægelse / spil", "Motion / games")
-                } else {
-                    tr!("Skarp tekst / detaljer", "Sharp text / details")
-                };
-                crate::widgets::with_combo_style(ui, |ui| { egui::ComboBox::from_id_salt("dev_screen_opt")
-                    .selected_text(opt_label)
-                    .width(130.0)
-                    .show_ui(ui, |ui| { crate::widgets::style_combo_popup(ui);
-                        ui.selectable_value(
-                            &mut self.prefs.screen_optimize,
-                            "detail".to_string(),
-                            tr!("Skarp tekst / detaljer", "Sharp text / details"),
-                        );
-                        ui.selectable_value(
-                            &mut self.prefs.screen_optimize,
-                            "motion".to_string(),
-                            tr!("Bevægelse / spil", "Motion / games"),
-                        );
-                    }) });
-            });
-        });
         crate::widgets::switch_row(ui, tr!("Del systemlyd som standard", "Share system sound by default"), &mut self.prefs.share_system_audio);
         hint(ui, tr!("Del computerens lyd sammen med skærmen. Slå fra, hvis du kun vil dele billedet.", "Share the computer's sound together with the screen. Turn off if you only want to share the picture."));
-        paragraph(ui, tr!("Opløsning, billeder pr. sekund og internetbrug virker med det samme. Billedformat, markør og optimering gemmes kun endnu. Støjfiltrene virker; fjernelse af ekko er ikke klar endnu.", "Resolution, frames per second and internet use take effect at once. Image format, cursor and optimisation are saved only for now. The noise filters work; echo removal is not ready yet."), WARN, 11.5);
+        paragraph(ui, tr!("Opløsning, billeder pr. sekund, billedformat og internetbrug virker med det samme. Støjfiltrene virker.", "Resolution, frames per second, image format and internet use take effect at once. The noise filters work."), MUTED, 11.5);
         ui.add_space(10.0);
         if ui
             .add(
@@ -1224,16 +1214,6 @@ impl UserSettingsPanel {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.prefs.hotkey_toggle_sound)
                         .hint_text(tr!("fx Ctrl+Shift+D", "e.g. Ctrl+Shift+D"))
-                        .desired_width(field_w),
-                );
-                ui.end_row();
-                ui.vertical(|ui| {
-                    ui.label(tr!("Tal kun, når du holder en tast nede", "Talk only while holding a key"));
-                    hint(ui, tr!("Hold genvejen nede for at tale. Genvejen gemmes, men virker ikke endnu.", "Hold the shortcut to talk. The shortcut is saved but does not work yet."));
-                });
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.prefs.hotkey_push_to_talk)
-                        .hint_text(tr!("fx Ctrl+Space", "e.g. Ctrl+Space"))
                         .desired_width(field_w),
                 );
                 ui.end_row();
@@ -1392,10 +1372,10 @@ impl UserSettingsPanel {
             let connected = s.get("connectedAt").and_then(Value::as_i64);
             let last_active = s.get("lastActiveAt").and_then(Value::as_i64);
             let in_voice = s.get("voiceChannelId").and_then(Value::as_i64).is_some();
-            egui::Frame::none()
+            egui::Frame::NONE
                 .fill(SIDEBAR)
                 .stroke(egui::Stroke::new(1.0, BORDER))
-                .rounding(6.0)
+                .corner_radius(6.0)
                 .inner_margin(8.0)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -1488,12 +1468,10 @@ impl UserSettingsPanel {
         ui.label(egui::RichText::new(tr!("Lyde", "Sounds")).color(TEXT).strong());
         crate::widgets::switch_row(ui, tr!("Afspil en lyd ved notifikationer", "Play a sound for notifications"), &mut self.prefs.notification_sounds);
         hint(ui, tr!("Windows afspiller sin normale notifikationslyd. Slå fra for at vise notifikationer uden lyd.", "Windows plays its normal notification sound. Turn off to show notifications without sound."));
-        crate::widgets::switch_row(ui, tr!("Afspil en lyd, når du sender en besked", "Play a sound when you send a message"), &mut self.prefs.message_sent_sound);
-        hint(ui, tr!("Virker ikke endnu – indstillingen gemmes kun.", "Does not work yet – the setting is saved only."));
         crate::widgets::switch_row(ui, tr!("Afspil en lyd, når du muter eller unmuter dig selv", "Play a sound when you mute or unmute yourself"), &mut self.prefs.mute_sounds);
         hint(ui, tr!("Du hører en kort lyd, når du slår din mikrofon eller lyden til eller fra. Den virker også, når du bruger genvejstaster.", "You hear a short sound when you mute or unmute your microphone or sound. It also works with the shortcut keys."));
         ui.add_space(8.0);
-        paragraph(ui, tr!("Notifikationer vises i Windows, og bakkeikonet viser antal ulæste beskeder. Lyden, når du sender en besked, virker endnu ikke – den indstilling gemmes kun.", "Notifications appear in Windows, and the tray icon shows unread messages. The sound when you send a message does not work yet – that setting is saved only."), WARN, 11.5);
+        paragraph(ui, tr!("Notifikationer vises i Windows, og bakkeikonet viser antal ulæste beskeder.", "Notifications appear in Windows, and the tray icon shows unread messages."), MUTED, 11.5);
         hint(ui, tr!("Opstart med Windows og indstillinger for systembakken findes under fanen Andre.", "Start with Windows and system tray settings are under the Other tab."));
         if ui
             .button(tr!("Åbn fanen Andre", "Open the Other tab"))
@@ -1515,7 +1493,12 @@ impl UserSettingsPanel {
         }
     }
 
-    fn ui_others(&mut self, ui: &mut egui::Ui, saved: &mut Option<Prefs>) {
+    fn ui_others(
+        &mut self,
+        ui: &mut egui::Ui,
+        cmd_tx: &UnboundedSender<UiCommand>,
+        saved: &mut Option<Prefs>,
+    ) {
         let before = self.prefs.clone();
         ui.heading(egui::RichText::new(tr!("Andre", "Other")).color(TEXT));
         ui.label(
@@ -1565,26 +1548,10 @@ impl UserSettingsPanel {
         );
         crate::widgets::switch_row(ui, tr!("Åbn den sidste tekstkanal automatisk", "Open the last text channel automatically"), &mut self.prefs.auto_join_last_channel);
         hint(ui, tr!("Når du logger på, åbner appen den tekstkanal, du var i sidst.", "When you sign in, the app opens the text channel you were in last."));
-        crate::widgets::switch_row(ui, tr!("Skift til stemmevisningen, når du går ind i en stemmekanal", "Switch to the voice view when you join a voice channel"), &mut self.prefs.voice_chat_follows_voice);
-        hint(ui, tr!("Viser automatisk den stemmekanal, du lige er gået ind i. Virker ikke endnu – indstillingen gemmes kun.", "Automatically shows the voice channel you just joined. Does not work yet – the setting is saved only."));
-        crate::widgets::switch_row(ui, tr!("Luk stemmevisningen, når du forlader kanalen", "Close the voice view when you leave the channel"), &mut self.prefs.close_voice_chat_on_leave);
-        hint(ui, tr!("Lukker automatisk stemmevisningen, når du går ud af en stemmekanal. Virker ikke endnu – indstillingen gemmes kun.", "Automatically closes the voice view when you leave a voice channel. Does not work yet – the setting is saved only."));
-        crate::widgets::switch_row(ui, tr!("Vis animerede profilbilleder og baggrundsbilleder som stillbillede", "Show animated profile pictures and banners as still images"), &mut self.prefs.freeze_animated_avatars);
-        hint(ui, tr!("Stopper bevægelse i animerede billeder, så de ikke bruger unødig tid. Virker ikke endnu – indstillingen gemmes kun.", "Stops movement in animated images so they do not use unnecessary time. Does not work yet – the setting is saved only."));
-        crate::widgets::switch_row(ui, tr!("Vis YouTube-videoer automatisk i samtalen", "Show YouTube videos automatically in the chat"), &mut self.prefs.auto_load_youtube_embeds);
-        hint(ui, tr!("Indlæser YouTube-videoer direkte i samtalen. Virker ikke endnu – indstillingen gemmes kun.", "Loads YouTube videos directly in the chat. Does not work yet – the setting is saved only."));
-        crate::widgets::switch_row(ui, tr!("Vis altid forhåndsvisning af alle links", "Always show a preview of all links"), &mut self.prefs.always_show_all_embeds);
-        hint(ui, tr!("Viser altid en lille forhåndsvisning af links i beskeder. Virker ikke endnu – indstillingen gemmes kun.", "Always shows a small preview of links in messages. Does not work yet – the setting is saved only."));
         crate::widgets::switch_row(ui, tr!("Skjul forhåndsvisninger af links", "Hide link previews"), &mut self.prefs.disable_embeds);
         hint(ui, tr!("Viser ikke forhåndsvisninger af links i beskeder. Filer, du uploader, vises stadig.", "Does not show link previews in messages. Files you upload are still shown."));
         crate::widgets::switch_row(ui, tr!("Lav følelsesikoner om til emoji, mens du skriver", "Turn emoticons into emoji while you type"), &mut self.prefs.convert_ascii_emoji);
         hint(ui, tr!("Når du skriver :) eller <3, bliver det automatisk til 🙂 eller ❤.", "When you type :) or <3, it automatically becomes 🙂 or ❤."));
-        crate::widgets::switch_row(ui, tr!("Start nye videoer og skærmdelinger på pause", "Start new videos and screen shares paused"), &mut self.prefs.pause_new_streams_by_default);
-        hint(ui, tr!("Nye videoer og skærmdelinger starter på pause. Virker ikke endnu – indstillingen gemmes kun.", "New videos and screen shares start paused. Does not work yet – the setting is saved only."));
-        crate::widgets::switch_row(ui, tr!("Start nye videoer og skærmdelinger uden lyd", "Start new videos and screen shares without sound"), &mut self.prefs.mute_stream_audio_by_default);
-        hint(ui, tr!("Nye videoer og skærmdelinger starter uden lyd. Virker ikke endnu – indstillingen gemmes kun.", "New videos and screen shares start without sound. Does not work yet – the setting is saved only."));
-        crate::widgets::switch_row(ui, tr!("Vis kanallisten først, når du åbner appen", "Show the channel list first when you open the app"), &mut self.prefs.start_on_channel_list);
-        hint(ui, tr!("Vis kanaloversigten, når intet er åbent. Virker ikke endnu – indstillingen gemmes kun.", "Shows the channel list when nothing is open. Does not work yet – the setting is saved only."));
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label(tr!("Sprog", "Language"));
@@ -1623,10 +1590,6 @@ impl UserSettingsPanel {
                 "Choose the language for menus and buttons."
             ),
         );
-        paragraph(ui, tr!(
-            "Flere af valgene ovenfor gemmes kun og ændrer ikke appen endnu – det står ved hvert valg.",
-            "Several of the options above are saved only and do not change the app yet – this is noted at each option."
-        ), WARN, 11.5);
         ui.add_space(10.0);
         if ui
             .add(
@@ -1637,6 +1600,91 @@ impl UserSettingsPanel {
         {
             self.save_prefs(saved, tr!("Indstillinger gemt.", "Settings saved."));
         }
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(tr!("Opdatering", "Updates"))
+                .color(TEXT)
+                .size(12.5)
+                .strong(),
+        );
+        ui.label(
+            egui::RichText::new(tr_fmt!(
+                "Du bruger version {}.",
+                "You are using version {}.",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .color(MUTED)
+            .size(12.0),
+        );
+        ui.horizontal(|ui| {
+            let checking = matches!(self.update_state, UpdateUiState::Checking);
+            let label = if checking {
+                tr!("Tjekker...", "Checking...")
+            } else {
+                tr!("Tjek for opdatering", "Check for updates")
+            };
+            if ui
+                .add_enabled(!checking, egui::Button::new(label))
+                .clicked()
+            {
+                self.update_state = UpdateUiState::Checking;
+                let _ = cmd_tx.send(UiCommand::CheckUpdate { automatic: false });
+            }
+            if let UpdateUiState::Available { url, .. } = &self.update_state {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(tr!("Åbn downloadside", "Open download page"))
+                                .color(WHITE)
+                                .strong(),
+                        )
+                        .fill(BLURPLE),
+                    )
+                    .clicked()
+                {
+                    crate::admin::open_url(url);
+                }
+            }
+        });
+        match &self.update_state {
+            UpdateUiState::Idle | UpdateUiState::Checking => {}
+            UpdateUiState::UpToDate { .. } => {
+                ui.colored_label(
+                    GREEN,
+                    tr!(
+                        "Du bruger den nyeste version.",
+                        "You are using the newest version."
+                    ),
+                );
+            }
+            UpdateUiState::Available { latest, .. } => {
+                ui.colored_label(
+                    GREEN,
+                    tr_fmt!(
+                        "Ny version {latest} findes.",
+                        "New version {latest} is available."
+                    ),
+                );
+            }
+            UpdateUiState::Error(error) => {
+                ui.colored_label(
+                    WARN,
+                    tr_fmt!(
+                        "Kunne ikke tjekke for opdatering: {error}",
+                        "Could not check for updates: {error}"
+                    ),
+                );
+            }
+        }
+        hint(
+            ui,
+            tr!(
+                "Appen spørger GitHub, om der er en ny udgave. Den henter ikke noget selv – du åbner selv downloadsiden.",
+                "The app asks GitHub if there is a new release. It does not download anything itself – you open the download page yourself."
+            ),
+        );
         // Save at once when a switch changes, so settings at the top of the tab
         // do not depend on the save button at the bottom.
         if self.prefs != before {
@@ -1697,9 +1745,9 @@ impl UserSettingsPanel {
         }
         if self.delete_confirm {
             ui.add_space(8.0);
-            egui::Frame::none()
+            egui::Frame::NONE
                 .fill(RED_BG)
-                .rounding(6.0)
+                .corner_radius(6.0)
                 .inner_margin(10.0)
                 .show(ui, |ui| {
                     ui.label(
@@ -1969,8 +2017,9 @@ mod layout_tests {
                         screen_rect: Some(screen),
                         ..Default::default()
                     };
-                    let _ = ctx.run(input, |ctx| {
-                        let _ = panel.ui(ctx, &state, &cmd_tx, "http://localhost", &mut images);
+                    let _ = ctx.run_ui(input, |ui| {
+                        let ctx = ui.ctx().clone();
+                        let _ = panel.ui(&ctx, &state, &cmd_tx, "http://localhost", &mut images);
                     });
                 }
                 let rect = ctx
@@ -1993,7 +2042,7 @@ mod layout_tests {
                     "{sw}x{sh} {tab:?}: window off-screen: {:?}",
                     rect.min
                 );
-                let used = ctx.used_rect();
+                let used = ctx.globally_used_rect();
                 assert!(
                     used.max.x <= rect.max.x + 2.0 && used.max.y <= rect.max.y + 2.0,
                     "{sw}x{sh} {tab:?}: content overflows window: used={used:?} window={rect:?}"
@@ -2008,8 +2057,9 @@ mod layout_tests {
                     screen_rect: Some(screen),
                     ..Default::default()
                 };
-                let _ = ctx.run(input, |ctx| {
-                    let _ = panel.ui(ctx, &state, &cmd_tx, "http://localhost", &mut images);
+                let _ = ctx.run_ui(input, |ui| {
+                    let ctx = ui.ctx().clone();
+                    let _ = panel.ui(&ctx, &state, &cmd_tx, "http://localhost", &mut images);
                 });
             }
             let rect = ctx

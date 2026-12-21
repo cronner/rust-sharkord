@@ -29,6 +29,8 @@ pub enum UiCommand {
         content: String,
         reply_to: Option<i64>,
         parent_message_id: Option<i64>,
+        /// Local file paths to upload and attach to the message.
+        files: Vec<String>,
     },
     MarkRead {
         channel_id: i64,
@@ -39,6 +41,12 @@ pub enum UiCommand {
         sound_muted: bool,
     },
     LeaveVoice,
+    /// Internal: retry a voice join after the media connection dropped.
+    RejoinVoice {
+        channel_id: i64,
+        mic_muted: bool,
+        sound_muted: bool,
+    },
     /// Live update of the microphone noise filters while in voice.
     SetMicFilters(crate::audio_engine::MicFilterConfig),
     /// Live update of one remote user's playback volume.
@@ -168,6 +176,13 @@ pub enum UiCommand {
     UploadPlugin {
         file_path: String,
     },
+    /// Turn adaptive video bitrate on or off in an active call.
+    SetAdaptiveBitrate(bool),
+    /// Check GitHub for a newer release. Automatic checks stay quiet unless
+    /// a newer version exists.
+    CheckUpdate {
+        automatic: bool,
+    },
 }
 
 #[allow(dead_code)]
@@ -199,6 +214,16 @@ pub enum UiEvent {
     VoiceJoinFailed(String),
     VoiceEngine(EngineEvent),
     ActionError(String),
+    /// A message (with or without files) was stored by the server.
+    MessageSent {
+        channel_id: i64,
+        parent_message_id: Option<i64>,
+    },
+    /// Sending failed; the composer keeps the text and files for a retry.
+    MessageSendFailed {
+        channel_id: i64,
+        parent_message_id: Option<i64>,
+    },
     Disconnected(String),
     ServerSettings(Value),
     AdminDone(String),
@@ -249,6 +274,25 @@ pub enum UiEvent {
         key: String,
         error: String,
     },
+    UpdateCheck {
+        automatic: bool,
+        result: UpdateCheck,
+    },
+}
+
+/// Result of checking GitHub for a newer release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateCheck {
+    UpToDate {
+        current: String,
+        latest: Option<String>,
+    },
+    Available {
+        current: String,
+        latest: String,
+        url: String,
+    },
+    Error(String),
 }
 
 /// Sends UI events to the app and wakes egui so the event is handled right
@@ -275,6 +319,7 @@ impl UiSender {
 
 pub fn spawn_worker(
     mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
+    cmd_tx: mpsc::UnboundedSender<UiCommand>,
     ev_tx: Sender<UiEvent>,
     frames: crate::voice_engine::SharedFrames,
     ctx: eframe::egui::Context,
@@ -296,7 +341,7 @@ pub fn spawn_worker(
                     return;
                 }
             };
-            rt.block_on(worker_main(&mut cmd_rx, &ev_tx, frames));
+            rt.block_on(worker_main(&mut cmd_rx, &cmd_tx, &ev_tx, frames));
         })
         .expect("spawn network thread");
 }
@@ -463,8 +508,187 @@ async fn admin_mutate(
     }
 }
 
+/// Remove temporary uploads that never became part of a message.
+async fn delete_temporary_uploads(
+    trpc: &std::sync::Arc<sharkord_native::trpc::TrpcClient>,
+    file_ids: &[String],
+) {
+    for id in file_ids {
+        let _ = trpc
+            .mutate("files.deleteTemporary", Some(json!({ "fileId": id })))
+            .await;
+    }
+}
+
+/// Upload the attachments and send one chat message. If an upload or the send
+/// fails, the temporary uploads are removed again and nothing is posted.
+async fn send_message_task(
+    trpc: std::sync::Arc<sharkord_native::trpc::TrpcClient>,
+    base_url: String,
+    token: String,
+    ev_tx: UiSender,
+    channel_id: i64,
+    content: String,
+    reply_to: Option<i64>,
+    parent_message_id: Option<i64>,
+    files: Vec<String>,
+) {
+    let mut file_ids: Vec<String> = Vec::with_capacity(files.len());
+    let mut upload_error: Option<String> = None;
+    for file_path in &files {
+        match http::upload_file(&base_url, &token, std::path::Path::new(file_path), "message")
+            .await
+        {
+            Ok(temp) => match http::uploaded_file_id(&temp) {
+                Some(id) => file_ids.push(id),
+                None => {
+                    upload_error = Some(
+                        tr!("upload gav intet fil-id", "the upload returned no file id")
+                            .to_string(),
+                    );
+                    break;
+                }
+            },
+            Err(e) => {
+                upload_error = Some(tr_fmt!(
+                    "kunne ikke uploade filen: {e}",
+                    "could not upload the file: {e}"
+                ));
+                break;
+            }
+        }
+    }
+    if let Some(error) = upload_error {
+        delete_temporary_uploads(&trpc, &file_ids).await;
+        let _ = ev_tx.send(UiEvent::ActionError(error));
+        let _ = ev_tx.send(UiEvent::MessageSendFailed {
+            channel_id,
+            parent_message_id,
+        });
+        return;
+    }
+    let input = sharkord_core::protocol::send_message_input_with_files(
+        channel_id,
+        &content,
+        reply_to,
+        parent_message_id,
+        &file_ids,
+    );
+    match trpc.mutate("messages.send", Some(input)).await {
+        Ok(_) => {
+            let _ = ev_tx.send(UiEvent::MessageSent {
+                channel_id,
+                parent_message_id,
+            });
+        }
+        Err(e) => {
+            delete_temporary_uploads(&trpc, &file_ids).await;
+            let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!(
+                "kunne ikke sende besked: {e}",
+                "could not send the message: {e}"
+            )));
+            let _ = ev_tx.send(UiEvent::MessageSendFailed {
+                channel_id,
+                parent_message_id,
+            });
+        }
+    }
+}
+
+/// Run a mutation in its own task and show failures as an action error, so a
+/// slow server cannot stall the worker loop.
+fn spawn_action_mutate(
+    trpc: std::sync::Arc<sharkord_native::trpc::TrpcClient>,
+    path: &'static str,
+    input: Option<Value>,
+    ev: UiSender,
+    da: &'static str,
+    en: &'static str,
+) {
+    tokio::spawn(async move {
+        if let Err(e) = trpc.mutate(path, input).await {
+            let text = if crate::lang::is_en() {
+                format!("{en}: {e}")
+            } else {
+                format!("{da}: {e}")
+            };
+            let _ = ev.send(UiEvent::ActionError(text));
+        }
+    });
+}
+
+/// Retry budget for the automatic voice rejoin after the media connection
+/// dropped (network change, sleep).
+const VOICE_REJOIN_MAX: u32 = 3;
+
+/// Bookkeeping for the automatic voice rejoin. `target` stays set while a
+/// retry is on its way, so a rejoin is still accepted after a failed attempt
+/// cleared `joined_channel`. Leaving, switching channel, a manual join or a
+/// successful rejoin clears the target and ignores stale retries.
+#[derive(Default)]
+struct VoiceRejoin {
+    /// Channel a rejoin is scheduled for; `None` when none is pending.
+    target: Option<i64>,
+    attempts: u32,
+}
+
+impl VoiceRejoin {
+    /// True while a scheduled rejoin for `channel_id` is still wanted.
+    fn accepts(&self, channel_id: i64) -> bool {
+        self.target == Some(channel_id)
+    }
+
+    /// The media connection to `channel_id` was lost. Returns the delay before
+    /// the first attempt, or `None` when no attempts are left.
+    fn lost(&mut self, channel_id: i64) -> Option<std::time::Duration> {
+        self.target = Some(channel_id);
+        if self.attempts >= VOICE_REJOIN_MAX {
+            return None;
+        }
+        self.attempts = 1;
+        Some(std::time::Duration::from_secs(1))
+    }
+
+    /// A rejoin attempt failed. Returns the delay before the next attempt, or
+    /// `None` when the attempts are used up.
+    fn retry(&mut self) -> Option<std::time::Duration> {
+        if self.attempts >= VOICE_REJOIN_MAX {
+            return None;
+        }
+        self.attempts += 1;
+        Some(std::time::Duration::from_secs(1 + self.attempts as u64))
+    }
+
+    /// No rejoin is pending any more (joined, left, disconnected or gave up).
+    fn reset(&mut self) {
+        self.target = None;
+        self.attempts = 0;
+    }
+}
+
+/// Queue an automatic voice rejoin after `delay`. The worker ignores it when
+/// the user has left or switched channel in the meantime.
+fn schedule_voice_rejoin(
+    cmd_tx: &mpsc::UnboundedSender<UiCommand>,
+    channel_id: i64,
+    mic_muted: bool,
+    sound_muted: bool,
+    delay: std::time::Duration,
+) {
+    let cmd_tx = cmd_tx.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        let _ = cmd_tx.send(UiCommand::RejoinVoice {
+            channel_id,
+            mic_muted,
+            sound_muted,
+        });
+    });
+}
+
 async fn worker_main(
     cmd_rx: &mut mpsc::UnboundedReceiver<UiCommand>,
+    cmd_tx: &mpsc::UnboundedSender<UiCommand>,
     ev_tx: &UiSender,
     frames: crate::voice_engine::SharedFrames,
 ) {
@@ -508,6 +732,8 @@ async fn worker_main(
     // client, the server first broadcasts an own-user leave for the old session
     // and then the new join. Ignore that transient leave right after our join.
     let mut suppress_own_left_until: Option<tokio::time::Instant> = None;
+    // Automatic rejoin after a dropped media connection (network change, sleep).
+    let mut voice_rejoin = VoiceRejoin::default();
 
     loop {
         let closed_reason = match closed.as_ref() {
@@ -519,6 +745,7 @@ async fn worker_main(
                 eng.shutdown().await;
             }
             joined_channel = None;
+            voice_rejoin.reset();
             session = None;
             events = None;
             closed = None;
@@ -528,7 +755,30 @@ async fn worker_main(
         tokio::select! {
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else { break; };
+                let mut rejoin_attempt = false;
+                let cmd = match cmd {
+                    // A scheduled rejoin is ignored when the user has left or
+                    // switched channel in the meantime.
+                    UiCommand::RejoinVoice {
+                        channel_id,
+                        mic_muted,
+                        sound_muted,
+                    } => {
+                        if !voice_rejoin.accepts(channel_id) {
+                            continue;
+                        }
+                        rejoin_attempt = true;
+                        UiCommand::JoinVoice {
+                            channel_id,
+                            mic_muted,
+                            sound_muted,
+                        }
+                    }
+                    other => other,
+                };
                 match cmd {
+                    // Already mapped to JoinVoice above; this arm is unreachable.
+                    UiCommand::RejoinVoice { .. } => {}
                     UiCommand::Connect { base_url, identity, password, invite, server_password, saved_token } => {
                         session = None;
                         events = None;
@@ -543,38 +793,81 @@ async fn worker_main(
                     }
                     UiCommand::SelectChannel { channel_id } => {
                         if let Some(s) = session.as_ref() {
-                            match s.get_messages(channel_id, 100).await {
-                                Ok(messages) => {
-                                    let _ = ev_tx.send(UiEvent::Messages { channel_id, messages });
+                            let trpc = s.trpc().clone();
+                            let ev_tx = ev_tx.clone();
+                            // Loading history can take seconds on a slow server,
+                            // so it must not hold up other commands.
+                            tokio::spawn(async move {
+                                let result = match trpc
+                                    .query(
+                                        "messages.get",
+                                        Some(sharkord_core::protocol::get_messages_input(channel_id, 100)),
+                                    )
+                                    .await
+                                {
+                                    Ok(v) => sharkord_core::protocol::parse_messages_page(v)
+                                        .map_err(|e| e.to_string()),
+                                    Err(e) => Err(e.to_string()),
+                                };
+                                match result {
+                                    Ok(messages) => {
+                                        let _ = ev_tx.send(UiEvent::Messages { channel_id, messages });
+                                    }
+                                    Err(e) => {
+                                        let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!(
+                                            "kunne ikke hente beskeder: {e}",
+                                            "could not load messages: {e}"
+                                        )));
+                                    }
                                 }
-                                Err(e) => {
-                                    let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!(
-                                        "kunne ikke hente beskeder: {e}",
-                                        "could not load messages: {e}"
-                                    )));
-                                }
-                            }
+                            });
                         }
                     }
-                    UiCommand::SendMessage { channel_id, content, reply_to, parent_message_id } => {
-                        if content.trim().is_empty() {
+                    UiCommand::SendMessage { channel_id, content, reply_to, parent_message_id, files } => {
+                        if content.trim().is_empty() && files.is_empty() {
                             continue;
                         }
-                        if let Some(s) = session.as_ref() {
-                            if let Err(e) = s
-                                .send_message_full(channel_id, &content, reply_to, parent_message_id)
-                                .await
-                            {
-                                let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!(
-                                    "kunne ikke sende besked: {e}",
-                                    "could not send the message: {e}"
-                                )));
-                            }
+                        let Some(s) = session.as_ref() else {
+                            let _ = ev_tx.send(UiEvent::MessageSendFailed {
+                                channel_id,
+                                parent_message_id,
+                            });
+                            continue;
+                        };
+                        let trpc = s.trpc().clone();
+                        if trpc.is_closed() {
+                            let _ = ev_tx.send(UiEvent::MessageSendFailed {
+                                channel_id,
+                                parent_message_id,
+                            });
+                            continue;
                         }
+                        // Uploads can take a long time on a slow server, so the
+                        // upload and send run in their own task. The worker loop
+                        // keeps handling other commands and events meanwhile.
+                        tokio::spawn(send_message_task(
+                            trpc,
+                            s.base_url.clone(),
+                            s.token.clone(),
+                            ev_tx.clone(),
+                            channel_id,
+                            content,
+                            reply_to,
+                            parent_message_id,
+                            files,
+                        ));
                     }
                     UiCommand::MarkRead { channel_id } => {
                         if let Some(s) = session.as_ref() {
-                            let _ = s.mark_as_read(channel_id).await;
+                            let trpc = s.trpc().clone();
+                            tokio::spawn(async move {
+                                let _ = trpc
+                                    .mutate(
+                                        "channels.markAsRead",
+                                        Some(sharkord_core::protocol::mark_read_input(channel_id)),
+                                    )
+                                    .await;
+                            });
                         }
                     }
                     UiCommand::JoinVoice {
@@ -587,6 +880,10 @@ async fn worker_main(
                             && engine.as_ref().is_some_and(|e| !e.is_finished());
                         if already_active {
                             continue;
+                        }
+                        if !rejoin_attempt {
+                            // A manual join cancels any rejoin still on its way.
+                            voice_rejoin.reset();
                         }
                         // Stop the previous media engine completely before
                         // asking the server to join again. The server keys its
@@ -613,6 +910,7 @@ async fn worker_main(
                                     sound_muted = want_sound;
                                     server_muted = false;
                                     engine_reported_error = false;
+                                    voice_rejoin.reset();
                                     suppress_own_left_until = Some(
                                         tokio::time::Instant::now()
                                             + std::time::Duration::from_secs(3),
@@ -632,6 +930,7 @@ async fn worker_main(
                                         Some(prefs.microphone_id).filter(|v| !v.is_empty()),
                                         Some(prefs.playback_id).filter(|v| !v.is_empty()),
                                         prefs.hardware_acceleration,
+                                        prefs.adaptive_bitrate,
                                         mic_filters,
                                         mic_muted,
                                         sound_muted,
@@ -663,10 +962,37 @@ async fn worker_main(
                                 }
                                 Err(e) => {
                                     joined_channel = None;
-                                    let _ = ev_tx.send(UiEvent::VoiceJoinFailed(tr_fmt!(
-                                        "kunne ikke deltage i stemmekanalen: {e}",
-                                        "could not join the voice channel: {e}"
-                                    )));
+                                    if rejoin_attempt {
+                                        if let Some(delay) = voice_rejoin.retry() {
+                                            schedule_voice_rejoin(
+                                                cmd_tx,
+                                                channel_id,
+                                                want_mic,
+                                                want_sound,
+                                                delay,
+                                            );
+                                        } else {
+                                            // Out of attempts: leave the call so
+                                            // the UI does not stay in a dead one.
+                                            voice_rejoin.reset();
+                                            mic_muted = false;
+                                            sound_muted = false;
+                                            server_muted = false;
+                                            let _ = ev_tx.send(UiEvent::VoiceLeft);
+                                            let _ = ev_tx.send(UiEvent::ActionError(
+                                                tr!(
+                                                    "stemme-forbindelsen blev afbrudt og kunne ikke genoprettes",
+                                                    "the voice connection was interrupted and could not be re-established"
+                                                )
+                                                .to_string(),
+                                            ));
+                                        }
+                                    } else {
+                                        let _ = ev_tx.send(UiEvent::VoiceJoinFailed(tr_fmt!(
+                                            "kunne ikke deltage i stemmekanalen: {e}",
+                                            "could not join the voice channel: {e}"
+                                        )));
+                                    }
                                 }
                             }
                         }
@@ -798,6 +1124,7 @@ async fn worker_main(
                         }
                         crate::voice_engine::clear_frames(&frames);
                         joined_channel = None;
+                        voice_rejoin.reset();
                         sharing_screen = false;
                         webcam_enabled = false;
                         mic_muted = false;
@@ -828,6 +1155,18 @@ async fn worker_main(
                             let _ = eng.cmd_tx.send(EngineCommand::SetMicFilters(filters));
                         }
                     }
+                    UiCommand::SetAdaptiveBitrate(on) => {
+                        if let Some(eng) = engine.as_ref() {
+                            let _ = eng.cmd_tx.send(EngineCommand::SetAdaptiveBitrate(on));
+                        }
+                    }
+                    UiCommand::CheckUpdate { automatic } => {
+                        let ev = ev_tx.clone();
+                        tokio::spawn(async move {
+                            let result = crate::update::check().await;
+                            let _ = ev.send(UiEvent::UpdateCheck { automatic, result });
+                        });
+                    }
                     UiCommand::SetUserVolume { user_id, volume } => {
                         if let Some(eng) = engine.as_ref() {
                             let _ = eng
@@ -837,16 +1176,14 @@ async fn worker_main(
                     }
                     UiCommand::SendVoiceReaction { emoji } => {
                         if let Some(s) = session.as_ref() {
-                            if let Err(e) = s
-                                .trpc()
-                                .mutate("voice.sendReaction", Some(json!({ "emoji": emoji })))
-                                .await
-                            {
-                                let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!(
-                                    "kunne ikke sende stemmereaktionen: {e}",
-                                    "could not send the voice reaction: {e}"
-                                )));
-                            }
+                            spawn_action_mutate(
+                                s.trpc().clone(),
+                                "voice.sendReaction",
+                                Some(json!({ "emoji": emoji })),
+                                ev_tx.clone(),
+                                "kunne ikke sende stemmereaktionen",
+                                "could not send the voice reaction",
+                            );
                         }
                     }
                     UiCommand::Disconnect => {
@@ -855,6 +1192,7 @@ async fn worker_main(
                         }
                         crate::voice_engine::clear_frames(&frames);
                         joined_channel = None;
+                        voice_rejoin.reset();
                         sharing_screen = false;
                         webcam_enabled = false;
                         session = None;
@@ -1038,8 +1376,7 @@ async fn worker_main(
                         if let Some(path) = file_path {
                             match http::upload_file(&s.base_url, &s.token, std::path::Path::new(&path), "profile-image").await {
                                 Ok(temp) => {
-                                    let id = temp.get("id").and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())));
-                                    match id {
+                                    match http::uploaded_file_id(&temp) {
                                         Some(id) => input = json!({ "fileId": id }),
                                         None => {
                                             let _ = ev_tx.send(UiEvent::RpcError { key, error: tr!("upload gav intet fil-id", "the upload returned no file id").to_string() });
@@ -1073,8 +1410,7 @@ async fn worker_main(
                         if let Some(path) = file_path {
                             match http::upload_file(&s.base_url, &s.token, std::path::Path::new(&path), "profile-image").await {
                                 Ok(temp) => {
-                                    let id = temp.get("id").and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())));
-                                    match id {
+                                    match http::uploaded_file_id(&temp) {
                                         Some(id) => input = json!({ "fileId": id }),
                                         None => {
                                             let _ = ev_tx.send(UiEvent::RpcError { key, error: tr!("upload gav intet fil-id", "the upload returned no file id").to_string() });
@@ -1105,8 +1441,7 @@ async fn worker_main(
                         };
                         match http::upload_file(&s.base_url, &s.token, std::path::Path::new(&file_path), "message").await {
                             Ok(temp) => {
-                                let id = temp.get("id").and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())));
-                                match id {
+                                match http::uploaded_file_id(&temp) {
                                     Some(id) => {
                                         match s.trpc().mutate("emojis.add", Some(json!([{ "fileId": id, "name": name }]))).await {
                                             Ok(_) => {
@@ -1165,62 +1500,89 @@ async fn worker_main(
                     }
                     UiCommand::EditMessage { message_id, text } => {
                         if let Some(s) = session.as_ref() {
-                            let input = sharkord_core::protocol::edit_message_input(message_id, &text);
-                            if let Err(e) = s.trpc().mutate("messages.edit", Some(input)).await {
-                                let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!("kunne ikke redigere beskeden: {e}", "could not edit the message: {e}")));
-                            }
+                            spawn_action_mutate(
+                                s.trpc().clone(),
+                                "messages.edit",
+                                Some(sharkord_core::protocol::edit_message_input(message_id, &text)),
+                                ev_tx.clone(),
+                                "kunne ikke redigere beskeden",
+                                "could not edit the message",
+                            );
                         }
                     }
                     UiCommand::DeleteMessage { message_id } => {
                         if let Some(s) = session.as_ref() {
-                            if let Err(e) = s.trpc().mutate("messages.delete", Some(json!({ "messageId": message_id }))).await {
-                                let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!("kunne ikke slette beskeden: {e}", "could not delete the message: {e}")));
-                            }
+                            spawn_action_mutate(
+                                s.trpc().clone(),
+                                "messages.delete",
+                                Some(json!({ "messageId": message_id })),
+                                ev_tx.clone(),
+                                "kunne ikke slette beskeden",
+                                "could not delete the message",
+                            );
                         }
                     }
                     UiCommand::TogglePin { message_id } => {
                         if let Some(s) = session.as_ref() {
-                            if let Err(e) = s.trpc().mutate("messages.togglePin", Some(json!({ "messageId": message_id }))).await {
-                                let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!("kunne ikke ændre pin: {e}", "could not change the pin: {e}")));
-                            }
+                            spawn_action_mutate(
+                                s.trpc().clone(),
+                                "messages.togglePin",
+                                Some(json!({ "messageId": message_id })),
+                                ev_tx.clone(),
+                                "kunne ikke ændre pin",
+                                "could not change the pin",
+                            );
                         }
                     }
                     UiCommand::ToggleReaction { message_id, emoji } => {
                         if let Some(s) = session.as_ref() {
-                            if let Err(e) = s.trpc().mutate("messages.toggleReaction", Some(json!({ "messageId": message_id, "emoji": emoji }))).await {
-                                let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!("kunne ikke reagere: {e}", "could not add the reaction: {e}")));
-                            }
+                            spawn_action_mutate(
+                                s.trpc().clone(),
+                                "messages.toggleReaction",
+                                Some(json!({ "messageId": message_id, "emoji": emoji })),
+                                ev_tx.clone(),
+                                "kunne ikke reagere",
+                                "could not add the reaction",
+                            );
                         }
                     }
                     UiCommand::OpenDm { user_id } => {
                         if let Some(s) = session.as_ref() {
-                            match s.trpc().mutate("dms.open", Some(json!({ "userId": user_id }))).await {
-                                Ok(v) => {
-                                    if let Some(channel_id) = v.get("channelId").and_then(Value::as_i64) {
-                                        let _ = ev_tx.send(UiEvent::DmOpened { channel_id, user_id });
+                            let trpc = s.trpc().clone();
+                            let ev_tx = ev_tx.clone();
+                            tokio::spawn(async move {
+                                match trpc.mutate("dms.open", Some(json!({ "userId": user_id }))).await {
+                                    Ok(v) => {
+                                        if let Some(channel_id) = v.get("channelId").and_then(Value::as_i64) {
+                                            let _ = ev_tx.send(UiEvent::DmOpened { channel_id, user_id });
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!("kunne ikke åbne direkte besked: {e}", "could not open the direct message: {e}")));
                                     }
                                 }
-                                Err(e) => {
-                                    let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!("kunne ikke åbne direkte besked: {e}", "could not open the direct message: {e}")));
-                                }
-                            }
+                            });
                         }
                     }
                     UiCommand::GetPinned { channel_id } => {
                         if let Some(s) = session.as_ref() {
-                            match s.trpc().query("messages.getPinned", Some(json!({ "channelId": channel_id }))).await {
-                                Ok(v) => match serde_json::from_value::<Vec<sharkord_core::model::Message>>(v) {
-                                    Ok(messages) => {
-                                        let _ = ev_tx.send(UiEvent::PinnedMessages { channel_id, messages });
-                                    }
+                            let trpc = s.trpc().clone();
+                            let ev_tx = ev_tx.clone();
+                            tokio::spawn(async move {
+                                match trpc.query("messages.getPinned", Some(json!({ "channelId": channel_id }))).await {
+                                    Ok(v) => match serde_json::from_value::<Vec<sharkord_core::model::Message>>(v) {
+                                        Ok(messages) => {
+                                            let _ = ev_tx.send(UiEvent::PinnedMessages { channel_id, messages });
+                                        }
+                                        Err(e) => {
+                                            let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!("kunne ikke læse pinnede beskeder: {e}", "could not read the pinned messages: {e}")));
+                                        }
+                                    },
                                     Err(e) => {
-                                        let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!("kunne ikke læse pinnede beskeder: {e}", "could not read the pinned messages: {e}")));
+                                        let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!("kunne ikke hente pinnede beskeder: {e}", "could not load the pinned messages: {e}")));
                                     }
-                                },
-                                Err(e) => {
-                                    let _ = ev_tx.send(UiEvent::ActionError(tr_fmt!("kunne ikke hente pinnede beskeder: {e}", "could not load the pinned messages: {e}")));
                                 }
-                            }
+                            });
                         }
                     }
                     UiCommand::LoadAttachment { url, dest } => {
@@ -1274,6 +1636,7 @@ async fn worker_main(
                         }
                         crate::voice_engine::clear_frames(&frames);
                         joined_channel = None;
+                        voice_rejoin.reset();
                         sharing_screen = false;
                         webcam_enabled = false;
                         mic_muted = false;
@@ -1306,11 +1669,15 @@ async fn worker_main(
                 }
             }
             ev = next_engine_event(&mut engine) => {
-                if ev.is_none() {
-                    // The engine task ended. Drop it so the select loop does not
-                    // spin on the closed channel, and tell the UI if the engine did
-                    // not already report why it stopped.
-                    engine = None;
+                let lost = matches!(&ev, None | Some(EngineEvent::ConnectionLost));
+                if lost {
+                    // The engine task ended or the media transport failed. Drop
+                    // the engine so the select loop does not spin on the closed
+                    // channel.
+                    let was_connected = engine.as_ref().is_some_and(|e| e.was_connected());
+                    if let Some(eng) = engine.take() {
+                        eng.shutdown().await;
+                    }
                     crate::voice_engine::clear_frames(&frames);
                     sharing_screen = false;
                     webcam_enabled = false;
@@ -1318,13 +1685,95 @@ async fn worker_main(
                         sharing_screen: false,
                         webcam: false,
                     }));
-                    if !engine_reported_error {
-                        let _ = ev_tx.send(UiEvent::ActionError(
-                            tr!("stemme-forbindelsen blev afbrudt", "the voice connection was interrupted").to_string(),
-                        ));
+                    let can_rejoin = joined_channel.is_some()
+                        && session.as_ref().is_some_and(|s| !s.is_closed());
+                    // Only a connection that was up is worth rejoining; a
+                    // failed setup would just fail the same way again.
+                    let should_rejoin = matches!(&ev, Some(EngineEvent::ConnectionLost))
+                        || was_connected;
+                    match joined_channel {
+                        // A network change or sleep broke the media transports.
+                        // Leave on the server and join the same channel again;
+                        // screen share and camera have to be started again.
+                        Some(channel_id) if can_rejoin && should_rejoin => {
+                            if let Some(s) = session.as_ref() {
+                                let trpc = s.trpc().clone();
+                                tokio::spawn(async move {
+                                    let _ = trpc.mutate("voice.leave", None).await;
+                                });
+                            }
+                            // Ignore the server's own-user leave for this rejoin.
+                            suppress_own_left_until = Some(
+                                tokio::time::Instant::now()
+                                    + std::time::Duration::from_secs(6),
+                            );
+                            if let Some(delay) = voice_rejoin.lost(channel_id) {
+                                let _ = ev_tx.send(UiEvent::VoiceEngine(EngineEvent::Status(
+                                    tr!(
+                                        "stemmen blev afbrudt – genopretter...",
+                                        "voice was interrupted – reconnecting..."
+                                    )
+                                    .to_string(),
+                                )));
+                                schedule_voice_rejoin(
+                                    cmd_tx,
+                                    channel_id,
+                                    mic_muted,
+                                    sound_muted,
+                                    delay,
+                                );
+                            } else {
+                                voice_rejoin.reset();
+                                joined_channel = None;
+                                mic_muted = false;
+                                sound_muted = false;
+                                server_muted = false;
+                                let _ = ev_tx.send(UiEvent::VoiceLeft);
+                                let _ = ev_tx.send(UiEvent::ActionError(
+                                    tr!(
+                                        "stemme-forbindelsen blev afbrudt og kunne ikke genoprettes",
+                                        "the voice connection was interrupted and could not be re-established"
+                                    )
+                                    .to_string(),
+                                ));
+                            }
+                        }
+                        // Engine setup failed before the media connection was up:
+                        // leave the call instead of showing one without media.
+                        Some(_) if can_rejoin => {
+                            if let Some(s) = session.as_ref() {
+                                let trpc = s.trpc().clone();
+                                tokio::spawn(async move {
+                                    let _ = trpc.mutate("voice.leave", None).await;
+                                });
+                            }
+                            suppress_own_left_until = Some(
+                                tokio::time::Instant::now()
+                                    + std::time::Duration::from_secs(6),
+                            );
+                            voice_rejoin.reset();
+                            joined_channel = None;
+                            mic_muted = false;
+                            sound_muted = false;
+                            server_muted = false;
+                            let _ = ev_tx.send(UiEvent::VoiceLeft);
+                            if !engine_reported_error {
+                                let _ = ev_tx.send(UiEvent::ActionError(
+                                    tr!("stemme-forbindelsen blev afbrudt", "the voice connection was interrupted").to_string(),
+                                ));
+                            }
+                        }
+                        Some(_) => {}
+                        None => {
+                            if !engine_reported_error {
+                                let _ = ev_tx.send(UiEvent::ActionError(
+                                    tr!("stemme-forbindelsen blev afbrudt", "the voice connection was interrupted").to_string(),
+                                ));
+                            }
+                        }
                     }
                 }
-                if let Some(ev) = ev {
+                if let Some(ev) = ev.filter(|e| !matches!(e, EngineEvent::ConnectionLost)) {
                     if matches!(ev, EngineEvent::Error(_)) {
                         engine_reported_error = true;
                     }
@@ -1364,7 +1813,31 @@ async fn worker_main(
 
 #[cfg(test)]
 mod tests {
-    use super::is_auth_error;
+    use super::{is_auth_error, VoiceRejoin};
+    use std::time::Duration;
+
+    #[test]
+    fn voice_rejoin_budget_and_target() {
+        let mut rejoin = VoiceRejoin::default();
+        assert!(!rejoin.accepts(7));
+
+        // A loss schedules the first attempt after 1 s for that channel only.
+        assert_eq!(rejoin.lost(7), Some(Duration::from_secs(1)));
+        assert!(rejoin.accepts(7));
+        assert!(!rejoin.accepts(8));
+
+        // Failed attempts back off and stop after VOICE_REJOIN_MAX attempts.
+        assert_eq!(rejoin.retry(), Some(Duration::from_secs(3)));
+        assert!(rejoin.accepts(7));
+        assert_eq!(rejoin.retry(), Some(Duration::from_secs(4)));
+        assert_eq!(rejoin.retry(), None);
+
+        // After a reset (joined, left, disconnected, gave up) stale retries
+        // are ignored and a new loss starts again at one attempt.
+        rejoin.reset();
+        assert!(!rejoin.accepts(7));
+        assert_eq!(rejoin.lost(7), Some(Duration::from_secs(1)));
+    }
 
     #[test]
     fn auth_error_classification() {

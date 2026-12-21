@@ -48,7 +48,7 @@ Cargo workspace with four crates and a small browser client:
 | `crates/sharkord-wasm` | `sharkord-core` compiled to WebAssembly behind a small string/JSON ABI (`shark_alloc`, `shark_dispatch`, ...) | No wasm-bindgen; the raw-pointer ABI functions are the only `unsafe` outside `sharkord-app`. JS lives in `web/app.js`; the tracked artifact `web/sharkord_wasm.wasm` is updated with core/wasm changes. |
 | `web/` | Minimal browser client that loads the wasm module | Has a strict Content-Security-Policy in `index.html` (needs `'wasm-unsafe-eval'`). |
 | `assets/` | App icon `sharkord.ico` (multi-size) and `sharkord.png`, used by the exe (embedded via `crates/sharkord-app/build.rs`), installer and shortcuts; `make_icon.py` regenerates both from the logo drawn in `branding.rs` | Run `python assets/make_icon.py` (Pillow) after changing the logo geometry or colours in `branding.rs`; the running app still draws its own icon at runtime. |
-| `installer/` | Inno Setup 6.3+ script `Sharkord.iss` and `build.ps1` (builds the release exe and `dist\Sharkord-Setup-<version>.exe`) | Output goes to ignored `dist/`; do not add files by hand to the install folder, list them in `[Files]`. `Sharkord.iss` requires `/DMyAppVersion`; use `build.ps1`, which reads the Cargo version. Versions are date-based like Home Assistant: `YYYY.M.PATCH` in `Cargo.toml` (`[workspace.package]`); the first release in a month is `.0` and later releases in that month bump the last number. |
+| `installer/` | Inno Setup 6.3+ script `Sharkord.iss` and `build.ps1` (builds the release exe, `dist\Sharkord-Setup-<version>.exe` and `dist\SHA256SUMS.txt`) | Output goes to ignored `dist/`; do not add files by hand to the install folder, list them in `[Files]`. `Sharkord.iss` requires `/DMyAppVersion`; use `build.ps1`, which reads the Cargo version. Versions are date-based like Home Assistant: `YYYY.M.PATCH` in `Cargo.toml` (`[workspace.package]`); the first release in a month is `.0` and later releases in that month bump the last number. Releases are not code signed; `SHA256SUMS.txt` goes in the release notes. |
 | `docs/` | `ARCHITECTURE.md`: video and voice pipeline, protocol notes; `docs/reports/` holds local audit/performance reports (ignored by git) | Update `ARCHITECTURE.md` when the architecture changes; keep reports out of commits. |
 
 ```
@@ -84,19 +84,21 @@ sharkord-core  (no I/O, native + wasm)
 | File | Responsibility |
 | --- | --- |
 | `main.rs` | Entry point, window setup (default 1280x800, minimum 900x560), diagnostic modes `--voice-test <base_url>` and `--decode-test <path>`. |
-| `app.rs` | `SharkordApp`, login/connect flow and reconnect backoff (`reconnect_delay`), `SessionState`, every egui view (sidebar, chat, voice call header/stage/bar, popovers, share picker, search, member panel), `friendly_connect_error`, search-result parsing (`parse_search_results`), link parsing (`link_tests`). A large file (~8.7k lines): reuse existing widgets and helpers, and put new helpers near their use. |
-| `worker.rs` | `UiCommand`/`UiEvent`, connect and reconnect, RPC queries/mutations, session subscriptions, the only owner of the `Session` and the voice engine, `is_auth_error`, `auth_error_classification` tests. `voice.updateState` updates from `EngineEvent::State` go through one serializer task (`voice_state_tx`). Other RPCs (`SelectChannel`, `SendMessage`, `JoinVoice`, `UiCommand::UpdateVoiceState`) still await inline in the worker loop. |
+| `app.rs` | `SharkordApp`, login/connect flow and reconnect backoff (`reconnect_delay`), `SessionState`, every egui view (sidebar, chat, voice call header/stage/bar, popovers, share picker, search, member panel), `friendly_connect_error`, search-result parsing (`parse_search_results`), link parsing (`link_tests`). A large file (~12.2k lines): reuse existing widgets and helpers, and put new helpers near their use. `ui(&mut self, ui, frame)` is the egui 0.38 entry point (it replaces `update`). The message action toolbar (Reager, Svar, Tråd, Rediger, Pin, Slet) follows the hovered message row across the whole chat column, not only the text or an embed card: it sits `TOOLBAR_GAP` (8 px) right of the content and `TOOLBAR_EDGE` (6 px) from the pane edge, and layers above the row hide it (`embed_hover_tests`). Reaction chips use colour emoji textures (`reaction_emoji_texture`). The composer text line is centred in a 28 px row. A newer release from the update check shows a banner at the top of the session view. |
+| `worker.rs` | `UiCommand`/`UiEvent`, connect and reconnect, RPC queries/mutations, session subscriptions, the only owner of the `Session` and the voice engine, `is_auth_error`, `auth_error_classification` tests. `voice.updateState` updates from `EngineEvent::State` go through one serializer task (`voice_state_tx`). Chat RPCs (`SelectChannel`, `MarkRead`, message edit/delete/pin/reaction, `OpenDm`, `GetPinned`, `SendVoiceReaction`) and `SendMessage` run in their own tasks so a slow server cannot stall the loop; `JoinVoice` and `UiCommand::UpdateVoiceState` still await inline. Voice loss: when a connected engine ends or reports `EngineEvent::ConnectionLost`, the worker shuts the engine down, sends `voice.leave` in the background and queues `UiCommand::RejoinVoice` for the same channel. `VoiceRejoin` owns the retry budget (3 attempts: 1 s after the loss, then 3 s and 4 s after failed joins); when the attempts are used up or the join fails for good, the worker emits `UiEvent::VoiceLeft` plus an error, so the UI never stays in a dead call. A scheduled rejoin is accepted only while `VoiceRejoin::target` matches; leaving, switching channel, a manual join, a successful rejoin and a disconnect reset it. An engine that failed during setup (before the transports connected, `VoiceEngine::was_connected()` is false) is not rejoined; the worker leaves the call cleanly and keeps the setup error. `UiCommand::SetAdaptiveBitrate` and `UiCommand::CheckUpdate { automatic }` (spawns `crate::update::check()` and sends `UiEvent::UpdateCheck { automatic, result }`) are handled here. `SendMessage` runs in its own task (`send_message_task`): it uploads attached files first (`POST /upload`, purpose `message`) and sends their ids in `files`; if an upload fails, temporary uploads are deleted and the UI keeps the text and files until `UiEvent::MessageSent` arrives. `MessageSent`/`MessageSendFailed` carry `parent_message_id` so the thread composer (which keeps its text and shows "Sender..." until then) is updated separately from the channel composer. |
 | `lang.rs` | UI language: Danish by default, English optional. `tr!` / `tr_fmt!` pick the Danish or English text for the active language; `set` applies `Prefs::language` at startup and when settings change. |
 | `config.rs` | `StoredConfig` and `Prefs`, saved at `%APPDATA%\sharkord-rust\config.json`. The token is encrypted per Windows user with DPAPI and bound to its server URL (`token_base_url`). `seal_token` never writes the token in clear text; if protection fails, the token is dropped. `Prefs` uses `#[serde(default)]` so old configs load. `language` is `"da"` by default; old configs without `language_explicit` are reset to Danish. `mute_sounds` is on by default. |
-| `voice_engine.rs` | str0m peers, RTP packetization/depacketization (H.264 and AV1), capture/camera/decode threads, keyframe handling, `EngineCommand` and `EngineEvent`, the media thread's `MediaMsg` loop, per-stream receive routes, `SharedFrames` (newest frame per stream plus a UI wake callback). |
-| `video_codec.rs` | Media Foundation H.264/AV1 encoder and decoder, DXGI/GDI screen and window capture, BGRA to NV12 conversion, preview scaling, SPS/AV1 sequence-header helpers. |
-| `audio_engine.rs` | Microphone capture and noise filters (cpal), Opus encode/decode, speaker mixing with per-stream gain. |
-| `ui_sounds.rs` | Local UI tones: 60 ms synthesized cues for microphone and sound mute/unmute (frequencies match the web client) played on the `Prefs::playback_id` output device through cpal (with `PlaySoundW` default-device fallback) when `Prefs::mute_sounds` is on (default); `app.rs::toggle_mic_state` / `toggle_sound_state` play the cues, and deafening also mutes the microphone with automatic restore on undeafen (`next_mic_state` / `next_sound_state`). |
+| `voice_engine.rs` | str0m peers, RTP packetization/depacketization (H.264 and AV1), capture/camera/decode threads, keyframe handling, `EngineCommand` and `EngineEvent`, the media thread's `MediaMsg` loop, per-stream receive routes, `SharedFrames` (newest frame per stream plus a UI wake callback). When either media transport stays `Disconnected` for 6 s, `media_thread` sends `EngineEvent::ConnectionLost` once. `VoiceEngine::connected` is set when both transports connected, so `was_connected()` separates a lost connection from a failed setup. Adaptive bitrate (`Prefs::adaptive_bitrate`, on by default): `media_thread` stores `Event::EgressBitrateEstimate` (REMB/TWCC) in the shared `AdaptiveBitrate` state; `capture_thread` and `camera_thread` retune the encoder through the shared `retune_encoder` helper (`H264Encoder::set_bitrate`) at most once a second, starting a keyframe on every change, clamped to the chosen quality bitrate and a floor (`adaptive_bitrate_target`, drops at 5 %, raises at 15 %). When screen and camera send at the same time they split the estimate in proportion to their chosen bitrates (`split_estimate`/`AdaptiveBitrate::budget`). The estimate is reset when a share or camera starts, and shown in the call stats as "Ledig ud" (`available_out_bps`). `EngineCommand::SetAdaptiveBitrate` toggles it live. **Not yet verified against a live server with a real viewer.** |
+| `video_codec.rs` | Media Foundation H.264/AV1 encoder and decoder, DXGI/GDI screen and window capture, BGRA to NV12 conversion, preview scaling, SPS/AV1 sequence-header helpers. `H264Encoder::bitrate_bps`/`set_bitrate` read and change the target bitrate of a running encoder through `ICodecAPI` (`CODECAPI_AVEncCommonMeanBitRate`). |
+| `audio_engine.rs` | Microphone capture and noise filters (cpal), Opus encode/decode, speaker mixing with per-stream gain. The capture callback only downsamples channels to mono and pushes buffers into a bounded (32) channel; resampling, mic filters and Opus encoding run on the `sharkord-mic-encode` thread (`mic_encode_thread`). Full buffers are dropped instead of blocking the callback. |
+| `update.rs` | Light update check against GitHub Releases (`https://api.github.com/repos/cronner/rust-sharkord/releases/latest`, unauthenticated, User-Agent set): `is_newer` compares date-based versions (`2026.12.4` > `2026.12.3`, leading `v` and `-`/`+` suffixes ignored; tags without a numeric version are never newer), `parse_release`/`evaluate` classify the answer (`UpToDate`, `Available { latest, url }`, `Error`), a 404 or GitHub error message is not treated as a release, and `html_url` is only used when it starts with `https://github.com/cronner/rust-sharkord/` (otherwise the release list page). `check()` uses `sharkord_native::http::fetch_json_optional` (404 → `Ok(None)`). It never downloads or installs anything. |
+| `ui_sounds.rs` | Local UI tones: 60 ms synthesized cues for microphone and sound mute/unmute (frequencies match the web client) played on the `Prefs::playback_id` output device through cpal (with `PlaySoundW` default-device fallback) when `Prefs::mute_sounds` is on (default). `app.rs::toggle_mic_state` / `toggle_sound_state` play the cues; `next_mic_state` / `next_sound_state` hold the mute rules and `mic_button_policy` decides lock state and tooltip for mic buttons. Deafening also mutes the microphone and undeafening restores it when the deafen muted it (`deafen_restores_mic`). While both sound and mic are muted, unmuting the mic turns both back on and clears `deafen_restores_mic`; muting the mic while deafened keeps the sound muted. A moderator mute (`server_muted`) locks the mic button and cannot be lifted; a mic button for a call running in another client is read-only (`own_voice_panel`). |
 | `screen_audio.rs` | WASAPI loopback for system audio or one process. |
 | `admin.rs` | Server admin views (channels, roles, settings, plugins, catalog), `is_safe_external_url`/`open_url` (`ShellExecuteW`) and `layout_tests`. |
 | `user_settings.rs` | User settings (profile, devices, hotkeys, password, sessions, notifications, others, delete account) and `layout_tests`. |
-| `tray.rs` | Windows system tray icon (hidden Win32 window, event thread, open/quit menu, unread badge, balloon notifications with click-to-open) and the `HKCU\...\Run` entry for start with Windows (`--tray` starts hidden). |
+| `tray.rs` | Windows system tray icon (hidden Win32 window, event thread, open/quit menu, unread badge, balloon notifications with click-to-open) and the `HKCU\...\Run` entry for start with Windows (`--tray` starts hidden). Closing or minimizing to the tray uses `hide_main_window`/`show_main_window`: hide saves the window placement and ex style, adds `WS_EX_TOOLWINDOW`, hides the window and moves it to (-32000, -32000); show restores placement and style without taking focus. This keeps the hidden window from spinning the repaint loop. |
 | `media.rs` | Attachment classification, image/video loading and playback (reuses video textures via `tex.set`), `decode_test`. Attachment files live in the `disk_cache` media folder and are touched when reused. |
+| `file_dialog.rs` | Native Windows multi-select file picker (`IFileOpenDialog`) for chat attachments. `pick_files` returns `Ok(empty)` when the user cancels and `Err(message)` when the dialog cannot open; the composer shows that error. |
 | `disk_cache.rs` | Bounded disk cache under `%APPDATA%\sharkord-rust\cache` (next to `config.json`, via `config::app_data_dir`): `media/` for attachments (`media.rs::cache_path` asks for this path) and `images/` for avatars, banners, server logos and emojis (`IMAGE_KEY_PREFIX` keys from `images.rs`). Each folder is limited to 512 MB (`CACHE_LIMIT_BYTES`); `prune` removes the least recently used files first and leaves `keep` and active `.part`/`.tmp` files alone; image keys ignore the rotating access token. Only valid image bytes are stored, and corrupt or empty cache files are deleted on read or decode failure. At worker start, files from the old `%TEMP%\sharkord-rust` cache are moved in (`migrate_legacy_temp_cache`) and both caches are pruned; pruned again after each new cache file. |
 | `images.rs`, `emojis.rs`, `emojis_data.rs`, `color_emoji.rs`, `icons.rs`, `branding.rs`, `gpu.rs` | Async image/texture cache, emoji data, Direct2D/DirectWrite colour emoji textures, drawn icons, app icon (`branding.rs`; `assets/sharkord.ico` mirrors it for Windows), graphics adapter list. |
 | `voice_selftest.rs` | End-to-end voice test used by `--voice-test` (two local clients, loopback only). |
@@ -124,7 +126,10 @@ Run the smallest check that covers the change:
 | Disk cache limit and image keys | `cargo test -p sharkord-app --release disk_cache::` |
 | Config, prefs, token handling | `cargo test -p sharkord-app --release config::` |
 | Message link parsing | `cargo test -p sharkord-app --release link_tests` |
+| Message hover toolbar over links and embeds | `cargo test -p sharkord-app --release embed_hover_tests` |
+| Mic/sound mute rules and mic buttons | `cargo test -p sharkord-app --release sound_toggle_tests` and `cargo test -p sharkord-app --release mic_button_tests` |
 | Worker, auth classification | `cargo test -p sharkord-app --release worker::tests` |
+| Update check version comparison | `cargo test -p sharkord-app --release update::tests` |
 | Reconnect backoff | `cargo test -p sharkord-app --release reconnect_tests` |
 | Connect error messages | `cargo test -p sharkord-app --release connect_error_tests` |
 | External URL filter | `cargo test -p sharkord-app --release url_tests` |
@@ -163,6 +168,14 @@ Caveats:
   `state.rs`, `model.rs`, `protocol.rs`, `http.rs` and `session.rs` use CRLF;
   `trpc.rs`, `error.rs`, `url.rs`, `html.rs`, docs and `Cargo.toml` use LF.
   Check the file before a multi-line edit and preserve its endings.
+- eframe/egui is 0.38.1. Panels are `egui::Panel::{left,right,top,bottom}(salt)`
+  with `.show(ui, ...)`; use `Frame::NONE`, `.corner_radius`, `ctx.content_rect()`,
+  `TextureMeta.resolution` and `ColorImage::new(size, pixels)`. `Window::new`
+  derives its id from the title, so windows that tests find by id set
+  `.id(Id::new("..."))` explicitly. Headless egui tests call
+  `ctx.run_ui(input, |ui| ...)` and read `ctx.globally_used_rect()`; click tests
+  send `Event::PointerMoved` and `Event::PointerButton` press/release over
+  several frames (`mic_button_tests`).
 
 ## Common recipes
 
@@ -185,13 +198,7 @@ Caveats:
 2. Add a `UiCommand` in `worker.rs`, call `trpc().query`/`mutate` in the worker,
    and send a `UiEvent` only when the UI must react. One-off UI reads can use
    `UiCommand::RpcQuery { key, path, input }` and `UiEvent::RpcDone`/`RpcError`.
-3. In the UI, send the command and store the result. Never block the egui
-   thread on the network. Avoid awaiting slow RPCs directly in the worker's
-   `select!` loop. `EngineEvent::State` already sends its `voice.updateState`
-   snapshot to a single serializer task (`voice_state_tx`) that drops stale
-   snapshots; `SelectChannel`, `SendMessage`, `JoinVoice` and
-   `UiCommand::UpdateVoiceState` still await inline, so follow the serializer
-   pattern for new long calls.
+3. In the UI, send the command and store the result. Never block the egui thread on the network. Avoid awaiting slow RPCs directly in the worker's `select!` loop. `EngineEvent::State` already sends its `voice.updateState` snapshot to a single serializer task (`voice_state_tx`) that drops stale snapshots; `SendMessage`, `SelectChannel` and the other chat RPCs run in their own tasks. `JoinVoice` and `UiCommand::UpdateVoiceState` still await inline, so follow the task pattern for new long calls.
 4. Parse JSON answers into typed values once when they arrive
    (`parse_search_results`) instead of re-reading `serde_json::Value` on every
    repaint.
@@ -264,6 +271,25 @@ Caveats:
   consumer transports, waits up to 8 s for both to connect, then publishes the
   microphone and handles `EngineCommand`s. Errors during setup are returned as
   strings and shown by the worker.
+- Media connection loss: `media_thread` tracks the ICE state of both
+  transports. If ICE stays `Disconnected` for 6 s (network change, sleep), it
+  sends `EngineEvent::ConnectionLost` once. The worker then
+  shuts the engine down, sends `voice.leave` in the background (the network may
+  be down), suppresses the server's own-user leave for the rejoin and rejoins
+  the same channel up to 3 times. Mic and sound mute state carry over; screen
+  share and camera stop and must be started again. Chat reconnect (WebSocket)
+  stays in `trpc.rs`/`app.rs` as before. **Not yet verified against a live
+  server with a real network drop or sleep;** only the retry bookkeeping
+  (`voice_rejoin_budget_and_target`) and the ICE grace helper have unit tests.
+- A scheduled rejoin goes through `UiCommand::RejoinVoice`; the worker maps it
+  to `JoinVoice` only while `VoiceRejoin` still targets that channel, so a
+  rejoin queued before the user left, switched channel or joined manually is
+  ignored. An engine that failed during setup is not rejoined; the worker sends
+  `voice.leave` in the background and emits `VoiceLeft`, so the UI leaves the
+  call instead of showing one without media.
+- Chat attachments picked in the composer are kept per channel
+  (`pending_files_cache`); switching channels stashes the files and switching
+  back restores them. A sent message clears that channel's stashed files.
 
 ### Codec, simulcast and SVC status (do not overstate this)
 
@@ -273,7 +299,7 @@ Caveats:
 | AV1 | Implemented end to end in the client (encode, RTP, decode, sequence header) and allowed by the server router. Local encode/RTP/decode tests pass, but it has **not been verified live** against a server with a second viewer. Needs an AV1 encoder on the sender PC. It sends a single layer. |
 | H.265/HEVC | **Not supported and cannot be enabled.** mediasoup removed H.265 because it could not handle keyframes correctly, so the Sharkord router does not offer `video/H265`. Do not add it or suggest a config switch. |
 | VP8/VP9 | Allowed by the server router, but the client does not register or use them. |
-| Simulcast | **Not implemented.** One stream per source with one resolution and one bitrate (`video_rtp_parameters` has a single encoding/SSRC, no RIDs). `Prefs.simulcast_enabled` and the admin server setting exist, but the client never reads the pref; the settings hint says "Gemmes kun endnu". Implementing it needs multiple encodings per producer, RID-based layer selection and bandwidth-driven layer choice. |
+| Simulcast | **Not implemented.** One stream per source with one resolution and one bitrate (`video_rtp_parameters` has a single encoding/SSRC, no RIDs). The admin server setting exists, but the client never sends more than one layer; `Prefs.simulcast_enabled` is only kept so old config files still load and has no UI or effect. Implementing it needs multiple encodings per producer, RID-based layer selection and bandwidth-driven layer choice. |
 | SVC | **Not implemented.** H.264 baseline is not scalable and AV1 is sent as one layer; there is no `scalabilityMode` or layer structure in the client or str0m setup. It needs codec, transport and router support, not a configuration flag. |
 | Bitrate | Fixed per `ScreenQuality` preset (Low 800 kbit/s, Medium 2.5 Mbit/s, High 4.5 Mbit/s, Ultra 8 Mbit/s, or custom from `screen_bitrate_kbps`). Camera is fixed at 1.5 Mbit/s. No dynamic bitrate adaptation yet. |
 
@@ -383,7 +409,8 @@ Caveats:
 - Tests live next to the code they cover in `#[cfg(test)] mod tests` (or
   `rtp_tests`, `filter_tests`, `layout_tests`, `link_tests`, `reconnect_tests`,
   `shared_frame_tests`, `search_tests`, `connect_error_tests`, `url_tests`,
-  `token_tests`).
+  `token_tests`, `embed_hover_tests`, `sound_toggle_tests`, `mic_button_tests`,
+  `voice_panel_tests`, `reaction_emoji_tests`, `move_call_tests`).
 - Add tests when changing logic that can run without hardware or a server:
   protocol framing, the state reducer, config and prefs (including old configs
   without new fields), pure helpers, URL redaction, upload limits, auth
@@ -391,6 +418,9 @@ Caveats:
 - UI layout tests draw with egui in a headless context and check that windows
   fit small screens. Add a test for helpers that decide visible text or
   filtering (for example `is_safe_external_url`, `parse_search_results`).
+  Headless UI tests can also click real buttons by sending pointer events to a
+  rendered view and checking the `UiCommand` that comes out (see
+  `mic_button_tests::click_call_bar_mic`).
 - Pure logic (parsers, classifiers, backoff, state reducer, config) gets a
   `#[cfg(test)] mod` next to the code. Transport tests live in
   `sharkord-native` and use a local `TcpListener` + `tokio-tungstenite` server

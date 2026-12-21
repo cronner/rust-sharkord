@@ -159,15 +159,29 @@ impl Session {
         reply_to_message_id: Option<i64>,
         parent_message_id: Option<i64>,
     ) -> Result<i64, NetError> {
+        self.send_message_with_files(channel_id, text, reply_to_message_id, parent_message_id, &[])
+            .await
+    }
+
+    /// Send a message with uploaded temporary file ids (from `http::upload_file`).
+    pub async fn send_message_with_files(
+        &self,
+        channel_id: i64,
+        text: &str,
+        reply_to_message_id: Option<i64>,
+        parent_message_id: Option<i64>,
+        files: &[String],
+    ) -> Result<i64, NetError> {
         let value = self
             .trpc
             .mutate(
                 "messages.send",
-                Some(protocol::send_message_input_full(
+                Some(protocol::send_message_input_with_files(
                     channel_id,
                     text,
                     reply_to_message_id,
                     parent_message_id,
+                    files,
                 )),
             )
             .await?;

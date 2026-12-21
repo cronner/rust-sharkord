@@ -270,6 +270,15 @@ pub async fn upload_file(
     serde_json::from_str(&text).map_err(|e| NetError::Http(format!("upload-svar: {e}")))
 }
 
+/// Extract the temporary file id from a `POST /upload` reply. `messages.send`
+/// expects file ids as strings in its `files` list.
+pub fn uploaded_file_id(temp: &Value) -> Option<String> {
+    match temp.get("id")? {
+        Value::String(id) => Some(id.clone()),
+        Value::Number(id) => Some(id.to_string()),
+        _ => None,
+    }
+}
 
 /// Fetch raw bytes from an absolute URL (images, marketplace registry, ...).
 /// Stops reading as soon as the response passes the size limit.
@@ -306,6 +315,40 @@ pub async fn fetch_bytes(url: &str) -> Result<Vec<u8>, NetError> {
         }
     }
     Ok(bytes)
+}
+
+/// Fetch a JSON document from an absolute URL (for example the GitHub API).
+/// Returns `Ok(None)` when the server answers 404, which the GitHub API uses
+/// for repositories without releases.
+pub async fn fetch_json_optional(url: &str) -> Result<Option<Value>, NetError> {
+    let res = shared_client(&FETCH_CLIENT, Duration::from_secs(30))?
+        .get(url)
+        .header(reqwest::header::USER_AGENT, "rust-sharkord")
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| NetError::Http(e.without_url().to_string()))?;
+    if res.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !res.status().is_success() {
+        return Err(NetError::Http(format!(
+            "GET {}: HTTP {}",
+            redact_url(url),
+            res.status()
+        )));
+    }
+    if res
+        .content_length()
+        .is_some_and(|n| n > MAX_FETCH_BYTES as u64)
+    {
+        return Err(NetError::Http("filen er for stor".to_string()));
+    }
+    let value: Value = res
+        .json()
+        .await
+        .map_err(|e| NetError::Http(e.to_string()))?;
+    Ok(Some(value))
 }
 
 /// Build the public URL for a server file object (`{ name, _accessToken?, _accessTokenExpiresAt? }`).
@@ -397,5 +440,16 @@ mod tests {
         assert!(ensure_upload_size(MAX_UPLOAD_BYTES).is_ok());
         let err = ensure_upload_size(MAX_UPLOAD_BYTES + 1).unwrap_err().to_string();
         assert!(err.contains("for stor"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn upload_ids_are_strings() {
+        use serde_json::json;
+        assert_eq!(
+            uploaded_file_id(&json!({ "id": "abc" })),
+            Some("abc".to_string())
+        );
+        assert_eq!(uploaded_file_id(&json!({ "id": 7 })), Some("7".to_string()));
+        assert_eq!(uploaded_file_id(&json!({})), None);
     }
 }

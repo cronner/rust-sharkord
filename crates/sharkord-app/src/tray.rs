@@ -105,6 +105,18 @@ pub fn wake_ui(ctx: &egui::Context) {
     windows_impl::wake_main_window();
 }
 
+/// Hide the main window in the system tray.
+pub fn hide_main_window() {
+    #[cfg(windows)]
+    windows_impl::hide_main_window();
+}
+
+/// Put the main window back on screen after `hide_main_window`.
+pub fn show_main_window() {
+    #[cfg(windows)]
+    windows_impl::show_main_window();
+}
+
 /// True when the app was started with `--tray` / `--minimized` (for example
 /// by the Windows startup entry), so the window should stay hidden at first.
 pub fn start_hidden_requested() -> bool {
@@ -170,6 +182,7 @@ mod windows_impl {
     use std::mem::size_of;
     use std::ptr::null_mut;
     use std::sync::mpsc::{self, Sender};
+    use std::sync::Mutex;
     use std::time::Duration;
 
     use eframe::egui;
@@ -177,7 +190,7 @@ mod windows_impl {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
         BOOL, CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, HINSTANCE, HWND,
-        LPARAM, LRESULT, POINT, WPARAM,
+        LPARAM, LRESULT, POINT, RECT, WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{
         CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
@@ -199,13 +212,17 @@ mod windows_impl {
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-        GetMessageW, GetWindowLongPtrW, KillTimer, LoadCursorW, MF_SEPARATOR, MF_STRING, MSG,
-        PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-        SetTimer, SetWindowLongPtrW, ShowWindow, TrackPopupMenu, TranslateMessage, GWLP_USERDATA,
-        HICON, ICONINFO, IDC_ARROW, SW_RESTORE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-        TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_TIMER,
-        WNDCLASSW, WS_OVERLAPPED,
+        GetMessageW, GetWindowLongPtrW, GetWindowPlacement, IsWindow, KillTimer,
+        LoadCursorW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+        RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+        SetWindowPlacement, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+        GWL_EXSTYLE, GWLP_USERDATA, HICON, ICONINFO, IDC_ARROW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWMAXIMIZED,
+        SW_SHOWNOACTIVATE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS, WINDOW_EX_STYLE, WM_APP, WM_CLOSE,
+        WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL,
+        WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW,
+        WS_EX_TOOLWINDOW, WS_OVERLAPPED,
     };
 
     use super::{Tray, TrayEvent, TrayNotification};
@@ -744,6 +761,118 @@ mod windows_impl {
             if let Some(hwnd) = find_main_window() {
                 let _ = PostMessageW(hwnd, WM_PAINT, WPARAM(0), LPARAM(0));
             }
+        }
+    }
+
+    /// Window state saved while the window is "hidden" in the tray.
+    struct HiddenWindow {
+        hwnd: isize,
+        ex_style: isize,
+        placement: WINDOWPLACEMENT,
+    }
+
+    static HIDDEN_WINDOW: Mutex<Option<HiddenWindow>> = Mutex::new(None);
+
+    const OFFSCREEN: i32 = -32000;
+
+    /// Hide the main window in the system tray.
+    ///
+    /// eframe 0.31 / winit 0.30 on Windows stop painting a window that Windows
+    /// reports as hidden or minimized: queued repaints never arrive, the event
+    /// loop spins at 100 % CPU and tray events and quit are no longer handled.
+    /// So keep the window visible to Windows, but take it off the taskbar and
+    /// out of Alt+Tab and move it far off-screen.
+    pub fn hide_main_window() {
+        unsafe {
+            let Some(hwnd) = find_main_window() else {
+                return;
+            };
+            let mut placement = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            let _ = GetWindowPlacement(hwnd, &mut placement);
+            let maximized = placement.showCmd == SW_SHOWMAXIMIZED.0 as u32
+                || (placement.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0;
+            placement.showCmd = if maximized {
+                SW_SHOWMAXIMIZED.0 as u32
+            } else {
+                SW_SHOWNORMAL.0 as u32
+            };
+            placement.flags = WINDOWPLACEMENT_FLAGS(0);
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            {
+                let mut slot = match HIDDEN_WINDOW.lock() {
+                    Ok(slot) => slot,
+                    Err(_) => return,
+                };
+                if slot.is_some() {
+                    // Already hidden: keep the first saved placement.
+                    return;
+                }
+                *slot = Some(HiddenWindow {
+                    hwnd: hwnd.0 as isize,
+                    ex_style,
+                    placement,
+                });
+            }
+            let tool_style =
+                (ex_style | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize);
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, tool_style);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            // Hiding also lets Windows pass activation on to the next window.
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            // Show it again off-screen and without focus. SetWindowPlacement
+            // also ends a minimized or maximized state, so the window does not
+            // flash on screen; the saved placement brings that state back.
+            let width = placement.rcNormalPosition.right - placement.rcNormalPosition.left;
+            let height = placement.rcNormalPosition.bottom - placement.rcNormalPosition.top;
+            let mut target = placement;
+            target.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+            target.rcNormalPosition = RECT {
+                left: OFFSCREEN,
+                top: OFFSCREEN,
+                right: OFFSCREEN + width,
+                bottom: OFFSCREEN + height,
+            };
+            let _ = SetWindowPlacement(hwnd, &target);
+        }
+    }
+
+    /// Put the window back on screen after `hide_main_window`.
+    pub fn show_main_window() {
+        let state = match HIDDEN_WINDOW.lock() {
+            Ok(mut slot) => slot.take(),
+            Err(_) => None,
+        };
+        let Some(state) = state else {
+            return;
+        };
+        unsafe {
+            let hwnd = HWND(state.hwnd as *mut c_void);
+            if !IsWindow(hwnd).as_bool() {
+                return;
+            }
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, state.ex_style);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = SetWindowPlacement(hwnd, &state.placement);
+            let _ = SetForegroundWindow(hwnd);
         }
     }
 

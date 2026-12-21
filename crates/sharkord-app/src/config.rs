@@ -34,6 +34,9 @@ pub struct Prefs {
     pub screen_codec: String,
     pub screen_cursor: String,
     pub screen_optimize: String,
+    /// Lower the video bitrate automatically when the viewers' network cannot
+    /// carry the chosen quality. On by default.
+    pub adaptive_bitrate: bool,
     // Hotkeys
     pub hotkeys_enabled: bool,
     pub hotkey_toggle_mic: String,
@@ -111,6 +114,7 @@ impl Default for Prefs {
             screen_codec: "h264".to_string(),
             screen_cursor: "always".to_string(),
             screen_optimize: "detail".to_string(),
+            adaptive_bitrate: true,
             hotkeys_enabled: false,
             hotkey_toggle_mic: String::new(),
             hotkey_toggle_sound: String::new(),
@@ -438,6 +442,17 @@ mod compat_tests {
         let off: StoredConfig = serde_json::from_str(r#"{"prefs":{"mute_sounds":false}}"#)
             .expect("explicit mute_sounds loads");
         assert!(!off.prefs.mute_sounds);
+    }
+
+    #[test]
+    fn adaptive_bitrate_default_on_and_can_be_turned_off() {
+        let defaults: StoredConfig =
+            serde_json::from_str(r#"{"prefs":{}}"#).expect("prefs defaults load");
+        assert!(defaults.prefs.adaptive_bitrate);
+
+        let off: StoredConfig = serde_json::from_str(r#"{"prefs":{"adaptive_bitrate":false}}"#)
+            .expect("explicit adaptive_bitrate loads");
+        assert!(!off.prefs.adaptive_bitrate);
     }
 
     #[test]

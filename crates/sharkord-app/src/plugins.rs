@@ -690,7 +690,7 @@ pub fn render_popup(
         plugins.close();
         return;
     }
-    let screen = ctx.screen_rect();
+    let screen = ctx.content_rect();
     let anchor = plugins.anchor.unwrap_or_else(|| {
         egui::Rect::from_min_size(pos2(screen.right() - 80.0, 48.0), vec2(0.0, 0.0))
     });
@@ -885,7 +885,7 @@ fn layout_job_galley(
         break_anywhere: width.is_some(),
         overflow_character: Some('…'),
     };
-    ui.fonts(|f| f.layout_job(job))
+    ui.ctx().fonts_mut(|f| f.layout_job(job))
 }
 
 fn layout_line(
@@ -1024,7 +1024,7 @@ fn texture_size(ctx: &egui::Context, tex: TextureId) -> Option<egui::Vec2> {
     ctx.tex_manager()
         .read()
         .meta(tex)
-        .map(|meta| vec2(meta.size[0].max(1) as f32, meta.size[1].max(1) as f32))
+        .map(|meta| vec2(meta.resolution[0].max(1) as f32, meta.resolution[1].max(1) as f32))
 }
 
 fn contain_rect(rect: Rect, tex_size: egui::Vec2) -> Rect {
@@ -1403,10 +1403,7 @@ fn build_music_bg_image(w_px: usize, h_px: usize, ppp: f32, radius_pts: f32) -> 
             ));
         }
     }
-    egui::ColorImage {
-        size: [w_px, h_px],
-        pixels,
-    }
+    egui::ColorImage::new([w_px, h_px], pixels)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1492,7 +1489,7 @@ fn music_panel_ui(
         edit_rect,
         egui::TextEdit::singleline(&mut music.query)
             .id(edit_id)
-            .frame(false)
+            .frame(egui::Frame::NONE)
             .margin(Margin::same(0))
             .font(FontId::proportional(13.0))
             .text_color(MUSIC_TEXT)
@@ -2517,7 +2514,7 @@ fn iptv_panel_ui(
         filter_edit_rect,
         egui::TextEdit::singleline(&mut iptv.query)
             .id(filter_input_id)
-            .frame(false)
+            .frame(egui::Frame::NONE)
             .margin(Margin::same(0))
             .font(FontId::proportional(14.0))
             .text_color(IPTV_TEXT)

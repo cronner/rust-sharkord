@@ -5,15 +5,18 @@ A native desktop client for [Sharkord](https://github.com/Sharkord), written in 
 ## Features
 
 - Login with username/password or invite, server password support, config saved under `%APPDATA%\sharkord-rust\config.json`
-- Text channels, messages, replies, reactions, attachments, emojis and image/video viewer
+- Text channels, messages, replies, reactions, attachments (view, download and upload files in the chat), emojis and image/video viewer
 - Disk cache under `%APPDATA%\sharkord-rust\cache` for attachments and for avatars, banners, server logos and emojis, with a 512 MB limit per cache; the oldest files are removed first. The cache stays across restarts, and old files in `%TEMP%\sharkord-rust` are moved there at startup.
-- Voice channels with microphone capture, per-user volume and local mute/volume, plus optional short sounds when you mute or unmute your microphone or sound (on by default; turning sound off also mutes the microphone and turning it on restores it, like the web client); joining while you are in a call on another tab or device asks before it moves the call here, and while the call runs there the mic and sound icons at the bottom left follow that call and cannot be changed from this client
+- Voice channels with microphone capture, per-user volume and local mute/volume, plus optional short sounds when you mute or unmute your microphone or sound (on by default; turning sound off also mutes the microphone and turning it on restores it, like the web client; while both are muted, unmuting the microphone turns both back on); joining while you are in a call on another tab or device asks before it moves the call here, and while the call runs there the mic and sound icons at the bottom left follow that call and cannot be changed from this client. If the media connection drops (network change or waking from sleep), the client leaves and rejoins the same voice channel automatically (up to three tries) and updates the call view when the join fails for good; screen sharing and camera must be started again. This reconnect has not yet been verified against a live server with a real network drop
 - Camera sharing (H.264)
 - Screen sharing with system audio (WASAPI loopback) and per-app audio capture
 - Codec choice for screen sharing: H.264 or AV1, hardware or software encoding through Windows Media Foundation
+- Dynamic bitrate for screen sharing and camera: the bitrate follows the bandwidth estimates the server sends for the viewers and never goes above the chosen maximum. It is on by default and can be turned off under Settings → Devices. Not yet verified in a live call with a real viewer.
+- Light update check: at startup and from Settings → Other the client asks GitHub Releases for the newest version and shows a message with a link to the download page when a newer version exists. It never downloads or installs anything itself.
 - Server admin views: channels, roles, settings, plugins and plugin catalog
 - Danish UI by default with English as an option in settings, and short explanations for each setting
 - Minimize or close to the Windows system tray, with a tray icon menu, unread badge, Windows notifications and optional start with Windows
+- Chat attachments: pick one or more files with the paperclip button, review them above the message box and send them with or without text; picked files stay with their channel when you switch channels
 - Windows installer with Start Menu shortcut and uninstaller
 
 ## Repository layout
@@ -83,6 +86,18 @@ Serve the `web` folder with any static web server and open `index.html`.
 
 The web client is a small supplement to the desktop client: it supports login, the channel list, messages, the member list and mark-as-read. It has no voice, video, attachments, uploads, threads, reactions or settings.
 
+## Releases and code signing
+
+Installers and builds are published on [GitHub Releases](https://github.com/cronner/rust-sharkord/releases) without a commercial code signing certificate. Windows may therefore show the SmartScreen warning “Windows protected your PC” the first time you run the installer or the exe. Click “More info” and “Run anyway” to continue, or build the client from source with the steps above.
+
+Every `installer/build.ps1` run writes `dist\SHA256SUMS.txt` with the SHA-256 hash of the installer and the exe. The same hashes are published with each release. Compare the hash of your download with them:
+
+```powershell
+Get-FileHash .\Sharkord-Setup-*.exe -Algorithm SHA256
+```
+
+The product name and version in the exe's file properties show which release a file belongs to.
+
 ## Tests
 
 ```bash
@@ -102,6 +117,16 @@ Some tests need a screen, camera, audio device or a connected server and skip th
 - **H.265/HEVC** is not supported. mediasoup has removed H.265 because it could not handle keyframes correctly, so the Sharkord server's router does not offer `video/H265`. This cannot be enabled in the client or by configuration.
 - Viewers can ask for a new keyframe (RTCP PLI/FIR). The client then forces the next encoded frame from the screen or camera encoder to be a keyframe instead of waiting for the next periodic keyframe. This is not yet verified against a live server.
 - 4K screen sharing at 60 fps needs a higher bitrate than the default 4500 kbit/s for good quality; raise "Maks. internetbrug" when needed.
+- Dynamic bitrate lowers the video bitrate when the viewers' network cannot carry the chosen quality and raises it again afterwards. It uses the bandwidth estimates the server forwards from the viewers (REMB); without estimates the chosen bitrate is kept. The adaptation has not yet been verified in a live call with a real viewer.
+
+## Known limitations
+
+- Voice uses direct UDP between the client and the server's media ports. There are no STUN or TURN servers, so on some networks (for example strict firewalls or symmetric NAT) voice cannot connect.
+- There is no echo cancellation: use a headset, or lower the speaker volume, to avoid hearing yourself.
+- Lost voice/video packets are not retransmitted (no NACK); packet loss shows as short audio or video glitches. Viewers can request a new keyframe.
+- Screen sharing and camera lower the video bitrate automatically only when the server sends bandwidth estimates for the viewers; there is no other congestion control.
+- New versions are not installed automatically: the client only checks GitHub Releases (when it starts and from Settings → Other) and shows a message with a link to the download page.
+- If “minimize to tray” is turned off, a normally minimized (taskbar) window can use a full CPU core until it is restored: the window library (eframe 0.38 / winit 0.30 on Windows) does not stop its repaint requests for a minimized or hidden window. With the default settings the window is moved off-screen instead, and the app stays idle in the tray.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the video pipeline and [AGENT.md](AGENT.md) for notes for coding agents.
 

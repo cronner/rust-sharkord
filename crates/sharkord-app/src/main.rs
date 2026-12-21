@@ -11,6 +11,7 @@ mod disk_cache;
 mod audio_engine;
 mod emojis;
 mod emojis_data;
+mod file_dialog;
 mod gpu;
 mod icons;
 mod images;
@@ -23,6 +24,7 @@ mod voice_engine;
 mod voice_selftest;
 mod user_settings;
 mod ui_sounds;
+mod update;
 mod widgets;
 mod worker;
 

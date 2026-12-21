@@ -267,6 +267,43 @@ fn choose_input(device: &cpal::Device) -> Result<(SampleFormat, u32, u16), Strin
     Ok((def.sample_format(), def.sample_rate().0, def.channels()))
 }
 
+/// Resample, filter and Opus-encode microphone samples on a dedicated thread,
+/// so the audio driver callback only copies samples and never blocks.
+fn mic_encode_thread(
+    samples_rx: mpsc::Receiver<Vec<f32>>,
+    tx: Sender<Vec<u8>>,
+    mut encoder: opus::Encoder,
+    rate: u32,
+    filters_shared: Arc<Mutex<MicFilterConfig>>,
+    initial_filters: MicFilterConfig,
+) {
+    let mut resampler = Resampler::new(rate);
+    let mut filter = MicFilter::new(initial_filters);
+    let mut mono48: Vec<f32> = Vec::new();
+    let mut frame_buf: Vec<f32> = Vec::new();
+    let mut frame = vec![0.0f32; FRAME_SAMPLES];
+    let mut out = [0u8; 400];
+    while let Ok(samples) = samples_rx.recv() {
+        mono48.clear();
+        resampler.process(&samples, &mut mono48);
+        frame_buf.extend_from_slice(&mono48);
+        while frame_buf.len() >= FRAME_SAMPLES {
+            frame.copy_from_slice(&frame_buf[..FRAME_SAMPLES]);
+            frame_buf.drain(..FRAME_SAMPLES);
+            // UI settings apply live, also during a call.
+            if let Ok(cfg) = filters_shared.lock() {
+                filter.set_config(*cfg);
+            }
+            filter.process(&mut frame);
+            if let Ok(n) = encoder.encode_float(&frame, &mut out) {
+                if tx.send(out[..n].to_vec()).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// Start capturing from the default microphone. Sends Opus packets
 /// (20 ms, 48 kHz mono) on `tx`.
 pub fn start_mic(
@@ -321,10 +358,27 @@ pub fn start_mic(
                 let _ = enc.set_dtx(false);
                 Ok(enc)
             });
-            let mut encoder = match encoder {
+            let encoder = match encoder {
                 Ok(e) => e,
                 Err(e) => {
                     let _ = ready_tx.send(Err(tr_fmt!("opus-koder fejl: {e}", "Opus encoder error: {e}")));
+                    return;
+                }
+            };
+
+            // Resampling, filters and Opus encoding run on their own thread so
+            // the audio driver callback never blocks on them.
+            let (samples_tx, samples_rx) = mpsc::sync_channel::<Vec<f32>>(32);
+            let encode_handle = match thread::Builder::new()
+                .name("sharkord-mic-encode".to_string())
+                .spawn(move || mic_encode_thread(samples_rx, tx, encoder, rate, filters_cb, filters))
+            {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(tr_fmt!(
+                        "kunne ikke starte lydkoder-tråd: {e}",
+                        "could not start the audio encoder thread: {e}"
+                    )));
                     return;
                 }
             };
@@ -335,50 +389,25 @@ pub fn start_mic(
                 buffer_size: cpal::BufferSize::Default,
             };
 
-            let mut resampler = Resampler::new(rate);
-            let mut mono48: Vec<f32> = Vec::new();
-            let mut frame_buf: Vec<f32> = Vec::new();
-            let tx_cb = tx.clone();
-            let muted_cb = muted_clone.clone();
-            let mut filter = MicFilter::new(filters);
-            let mut frame = vec![0.0f32; FRAME_SAMPLES];
-
-            let mut push_samples = move |samples: &[f32]| {
-                mono48.clear();
-                resampler.process(samples, &mut mono48);
-                frame_buf.extend_from_slice(&mono48);
-                while frame_buf.len() >= FRAME_SAMPLES {
-                    frame.copy_from_slice(&frame_buf[..FRAME_SAMPLES]);
-                    frame_buf.drain(..FRAME_SAMPLES);
-                    if muted_cb.load(Ordering::Relaxed) {
-                        continue;
-                    }
-                    // UI settings apply live, also during a call.
-                    if let Ok(cfg) = filters_cb.lock() {
-                        filter.set_config(*cfg);
-                    }
-                    filter.process(&mut frame);
-                    let mut out = [0u8; 400];
-                    if let Ok(n) = encoder.encode_float(&frame, &mut out) {
-                        let _ = tx_cb.send(out[..n].to_vec());
-                    }
-                }
-            };
-
-            // Downmix channels to mono before pushing.
+            // Downmix channels to mono and hand the samples to the encoder
+            // thread. A full buffer is dropped: fresh audio matters more.
             let channels_usize = channels as usize;
             let mut mono_scratch: Vec<f32> = Vec::new();
             let mut downmix = move |input: &[f32]| {
+                if muted_clone.load(Ordering::Relaxed) {
+                    return;
+                }
                 if channels_usize <= 1 {
-                    push_samples(input);
+                    let _ = samples_tx.try_send(input.to_vec());
                     return;
                 }
                 mono_scratch.clear();
+                mono_scratch.reserve(input.len() / channels_usize);
                 for chunk in input.chunks_exact(channels_usize) {
                     let sum: f32 = chunk.iter().sum();
                     mono_scratch.push(sum / channels_usize as f32);
                 }
-                push_samples(&mono_scratch);
+                let _ = samples_tx.try_send(mono_scratch.clone());
             };
 
             let stream = match format {
@@ -513,6 +542,7 @@ pub fn start_mic(
                 thread::sleep(Duration::from_millis(50));
             }
             drop(stream);
+            let _ = encode_handle.join();
         })
         .map_err(|e| tr_fmt!("kunne ikke starte mikrofontråd: {e}", "could not start microphone thread: {e}"))?;
 
@@ -1070,6 +1100,41 @@ mod tests {
         }
         let rms = (sum_sq / total_samples as f64).sqrt();
         assert!(rms > 0.05, "rms too low: {rms}");
+    }
+
+    #[test]
+    fn mic_encode_thread_emits_opus_packets() {
+        let encoder =
+            opus::Encoder::new(SAMPLE_RATE, opus::Channels::Mono, opus::Application::Voip)
+                .expect("encoder");
+        let (samples_tx, samples_rx) = mpsc::channel::<Vec<f32>>();
+        let (pkt_tx, pkt_rx) = mpsc::channel::<Vec<u8>>();
+        let filters = Arc::new(Mutex::new(MicFilterConfig::default()));
+        let handle = thread::spawn(move || {
+            mic_encode_thread(
+                samples_rx,
+                pkt_tx,
+                encoder,
+                SAMPLE_RATE,
+                filters,
+                MicFilterConfig::default(),
+            )
+        });
+        let samples: Vec<f32> = (0..FRAME_SAMPLES)
+            .map(|i| (i as f32 * 0.05).sin() * 0.3)
+            .collect();
+        samples_tx.send(samples.clone()).unwrap();
+        samples_tx.send(samples).unwrap();
+        let first = pkt_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first packet");
+        let second = pkt_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second packet");
+        assert!(!first.is_empty() && !second.is_empty());
+        drop(samples_tx);
+        drop(pkt_rx);
+        handle.join().unwrap();
     }
 
     #[test]

@@ -248,6 +248,13 @@ struct SessionState {
     input: String,
     /// Unsent composer text saved per channel.
     drafts: HashMap<i64, String>,
+    /// Local files chosen for the next message in `pending_files_channel`.
+    pending_files: Vec<String>,
+    pending_files_channel: Option<i64>,
+    /// Files chosen in other channels, kept while the user switches around.
+    pending_files_cache: HashMap<i64, Vec<String>>,
+    /// Channel of the message the worker is currently uploading and sending.
+    sending_message: Option<i64>,
     input_focus: bool,
     /// Cached plain text per message (key = id + content hash), so HTML is not
     /// re-parsed on every repaint.
@@ -301,6 +308,8 @@ struct SessionState {
     thread_parent: Option<Message>,
     thread_parent_loading: bool,
     thread_input: String,
+    /// Parent message id of a thread reply that is being uploaded and sent.
+    thread_sending: Option<i64>,
     thread_loading: bool,
     /// Left sidebar view: channels, direct messages or followed threads.
     sidebar_mode: SidebarMode,
@@ -528,6 +537,10 @@ impl SessionState {
             media: MediaStore::default(),
             input: String::new(),
             drafts: HashMap::new(),
+            pending_files: Vec::new(),
+            pending_files_channel: None,
+            pending_files_cache: HashMap::new(),
+            sending_message: None,
             input_focus: false,
             plain_text_cache: HashMap::new(),
             error: None,
@@ -564,6 +577,7 @@ impl SessionState {
             thread_parent: None,
             thread_parent_loading: false,
             thread_input: String::new(),
+            thread_sending: None,
             thread_loading: false,
             sidebar_mode: SidebarMode::Channels,
             dm_search_open: false,
@@ -818,7 +832,8 @@ pub struct SharkordApp {
     tray_minimized_latched: bool,
     /// Set when quitting from the tray menu, so the close request goes through.
     quitting: bool,
-    /// True while the window is hidden in the tray.
+    /// True while the window is "hidden" in the tray (moved off-screen, see
+    /// `tray::hide_main_window`).
     window_hidden: bool,
     /// Whether the app window was focused on the last frame.
     window_focused: bool,
@@ -833,6 +848,12 @@ pub struct SharkordApp {
     search_results: Option<SearchResults>,
     search_loading: bool,
     search_error: Option<String>,
+    /// True once the automatic update check has been sent to the worker.
+    update_check_started: bool,
+    /// Newer release found by the update check: (version, download page).
+    update_notice: Option<(String, String)>,
+    /// The user closed the update banner for this run.
+    update_notice_dismissed: bool,
 }
 
 struct SearchMessageHit {
@@ -970,14 +991,52 @@ fn friendly_connect_error(raw: &str) -> String {
     raw.to_string()
 }
 
-/// New microphone state after a mic toggle, following the web client: you
-/// cannot unmute while deafened or muted by a moderator.
-fn next_mic_state(mic_muted: bool, sound_muted: bool, server_muted: bool) -> Option<(bool, bool)> {
-    let next_mic = !mic_muted;
-    if (sound_muted || server_muted) && !next_mic {
+/// Enabled state and tooltip for a microphone button: a moderator mute locks
+/// it, and when both the mic and the sound are muted one click lifts both.
+fn mic_button_policy(
+    mic_muted: bool,
+    sound_muted: bool,
+    server_muted: bool,
+) -> (bool, &'static str) {
+    if server_muted {
+        (
+            false,
+            tr!("Du er muted af en moderator", "You are muted by a moderator"),
+        )
+    } else if mic_muted && sound_muted {
+        (
+            true,
+            tr!("Slå mikrofon og lyd til", "Unmute microphone and sound"),
+        )
+    } else if mic_muted {
+        (true, tr!("Slå mikrofonen til", "Unmute microphone"))
+    } else {
+        (true, tr!("Slå mikrofonen fra", "Mute microphone"))
+    }
+}
+
+/// New `(mic_muted, sound_muted)` after a mic toggle. Muting the microphone
+/// keeps the sound state. Unmuting while deafened turns both the microphone
+/// and the sound back on, so one click lifts the whole mute; `restore_mic` is
+/// cleared because nothing is left for a later undeafen to restore. A
+/// moderator mute cannot be changed.
+fn next_mic_state(
+    mic_muted: bool,
+    sound_muted: bool,
+    server_muted: bool,
+    restore_mic: &mut bool,
+) -> Option<(bool, bool)> {
+    if server_muted {
         return None;
     }
-    Some((next_mic, sound_muted))
+    if mic_muted {
+        if sound_muted {
+            *restore_mic = false;
+        }
+        Some((false, false))
+    } else {
+        Some((true, sound_muted))
+    }
 }
 
 /// New `(mic_muted, sound_muted)` after a deafen toggle, following the web
@@ -1012,9 +1071,10 @@ fn toggle_mic_state(
     mic_muted: bool,
     sound_muted: bool,
     server_muted: bool,
+    restore_mic: &mut bool,
     prefs: &Prefs,
 ) -> Option<(bool, bool)> {
-    let next = next_mic_state(mic_muted, sound_muted, server_muted)?;
+    let next = next_mic_state(mic_muted, sound_muted, server_muted, restore_mic)?;
     crate::ui_sounds::play_voice_feedback(
         prefs.mute_sounds,
         crate::ui_sounds::FeedbackKind::Microphone,
@@ -1139,10 +1199,10 @@ impl SharkordApp {
             r.fg_stroke = egui::Stroke::new(1.0, TEXT);
         }
         cc.egui_ctx.set_visuals(visuals);
-        let mut style = (*cc.egui_ctx.style()).clone();
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(8.0, 4.0);
-        cc.egui_ctx.set_style(style);
+        cc.egui_ctx.all_styles_mut(|style| {
+            style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+            style.spacing.button_padding = egui::vec2(8.0, 4.0);
+        });
 
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (ev_tx, ev_rx) = mpsc::channel();
@@ -1160,6 +1220,7 @@ impl SharkordApp {
         let window_hidden = tray_start_hidden && tray.is_some();
         crate::worker::spawn_worker(
             cmd_rx,
+            cmd_tx.clone(),
             ev_tx,
             pending_frames.clone(),
             cc.egui_ctx.clone(),
@@ -1207,6 +1268,9 @@ impl SharkordApp {
             search_results: None,
             search_loading: false,
             search_error: None,
+            update_check_started: false,
+            update_notice: None,
+            update_notice_dismissed: false,
         };
 
         if let Some(token) = config.token.as_ref().filter(|t| !t.is_empty()) {
@@ -1493,6 +1557,7 @@ impl SharkordApp {
                 if let Some(state) = self.state.as_mut() {
                     match ev {
                         EngineEvent::Error(msg) => state.error = Some(msg),
+                        EngineEvent::ConnectionLost => {}
                         EngineEvent::Status(_) => {}
                         EngineEvent::State {
                             sharing_screen,
@@ -1536,6 +1601,60 @@ impl SharkordApp {
             UiEvent::ActionError(message) => {
                 if let Some(state) = self.state.as_mut() {
                     state.error = Some(message);
+                }
+            }
+            UiEvent::UpdateCheck {
+                automatic,
+                result,
+            } => {
+                let available = matches!(&result, crate::worker::UpdateCheck::Available { .. });
+                if let crate::worker::UpdateCheck::Available { latest, url, .. } = &result {
+                    if !self.update_notice_dismissed {
+                        self.update_notice = Some((latest.clone(), url.clone()));
+                    }
+                }
+                // Automatic checks only speak up when a newer version exists.
+                if available || !automatic {
+                    self.user_settings.on_update_result(automatic, &result);
+                }
+            }
+            UiEvent::MessageSent {
+                channel_id,
+                parent_message_id,
+            } => {
+                if let Some(state) = self.state.as_mut() {
+                    if let Some(parent_id) = parent_message_id {
+                        if state.thread_sending == Some(parent_id) {
+                            state.thread_sending = None;
+                        }
+                        if state.thread_open == Some(parent_id) {
+                            state.thread_input.clear();
+                        }
+                    } else if state.sending_message == Some(channel_id) {
+                        state.sending_message = None;
+                        state.pending_files_cache.remove(&channel_id);
+                        if state.selected_channel == Some(channel_id) {
+                            state.input.clear();
+                            state.pending_files.clear();
+                            state.reply_target = None;
+                        }
+                        state.drafts.remove(&channel_id);
+                    }
+                }
+            }
+            UiEvent::MessageSendFailed {
+                channel_id,
+                parent_message_id,
+            } => {
+                if let Some(state) = self.state.as_mut() {
+                    if let Some(parent_id) = parent_message_id {
+                        // Keep the reply text so the user can try again.
+                        if state.thread_sending == Some(parent_id) {
+                            state.thread_sending = None;
+                        }
+                    } else if state.sending_message == Some(channel_id) {
+                        state.sending_message = None;
+                    }
                 }
             }
             UiEvent::VoiceJoinFailed(message) => {
@@ -2086,10 +2205,10 @@ impl SharkordApp {
         let mut retry_saved = false;
         ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
             ui.add_space(48.0);
-            egui::Frame::none()
+            egui::Frame::NONE
                 .fill(SIDEBAR)
                 .stroke(egui::Stroke::new(1.0, BORDER))
-                .rounding(12.0)
+                .corner_radius(12.0)
                 .inner_margin(egui::Margin::symmetric(24, 24))
                 .show(ui, |ui| {
                     ui.set_width(340.0);
@@ -2235,9 +2354,9 @@ impl SharkordApp {
                     }
                     if let Some(err) = self.connect_error.clone() {
                         ui.add_space(10.0);
-                        egui::Frame::none()
+                        egui::Frame::NONE
                             .fill(RED_BG)
-                            .rounding(6.0)
+                            .corner_radius(6.0)
                             .inner_margin(8.0)
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
@@ -2291,7 +2410,9 @@ impl SharkordApp {
         }
     }
 
-    fn ui_thread_panel(&mut self, ctx: &egui::Context, images: &mut ImageCache) {
+    fn ui_thread_panel(&mut self, ui: &mut egui::Ui, images: &mut ImageCache) {
+        let ctx_owned = ui.ctx().clone();
+        let ctx: &egui::Context = &ctx_owned;
         let Some(parent_id) = self.state.as_ref().and_then(|s| s.thread_open) else {
             return;
         };
@@ -2307,11 +2428,11 @@ impl SharkordApp {
         let Some(parent) = parent else {
             let loading = state.thread_parent_loading;
             let mut close = false;
-            egui::SidePanel::right("thread_panel")
+            egui::Panel::right("thread_panel")
                 .resizable(false)
-                .exact_width(380.0)
-                .frame(egui::Frame::none().fill(SIDEBAR))
-                .show(ctx, |ui| {
+                .exact_size(380.0)
+                .frame(egui::Frame::NONE.fill(SIDEBAR))
+                .show(ui, |ui| {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         ui.add_space(10.0);
@@ -2378,11 +2499,11 @@ impl SharkordApp {
         let ctx_clone = ctx.clone();
         let mut close = false;
         let mut toggle_follow: Option<bool> = None;
-        egui::SidePanel::right("thread_panel")
+        egui::Panel::right("thread_panel")
             .resizable(false)
-            .exact_width(380.0)
-            .frame(egui::Frame::none().fill(SIDEBAR))
-            .show(ctx, |ui| {
+            .exact_size(380.0)
+            .frame(egui::Frame::NONE.fill(SIDEBAR))
+            .show(ui, |ui| {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.add_space(10.0);
@@ -2422,7 +2543,7 @@ impl SharkordApp {
                     .auto_shrink([false, false])
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
-                        egui::Frame::none()
+                        egui::Frame::NONE
                             .fill(CARD_DARK)
                             .inner_margin(egui::Margin::symmetric(10, 8))
                             .show(ui, |ui| {
@@ -2507,12 +2628,14 @@ impl SharkordApp {
                         }
                     });
                 ui.separator();
-                egui::Frame::none()
+                egui::Frame::NONE
                     .inner_margin(egui::Margin::symmetric(8, 8))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let width = (ui.available_width() - 64.0).max(80.0);
-                            let resp = ui.add(
+                            let width = (ui.available_width() - 78.0).max(80.0);
+                            let thread_sending = state.thread_sending == Some(parent_id);
+                            let resp = ui.add_enabled(
+                                !thread_sending,
                                 egui::TextEdit::singleline(&mut state.thread_input)
                                     .hint_text(tr!("Svar i tråden...", "Reply in thread..."))
                                     .desired_width(width)
@@ -2520,26 +2643,39 @@ impl SharkordApp {
                             );
                             let enter = resp.lost_focus()
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            let ready = !state.thread_input.trim().is_empty();
+                            let locked =
+                                thread_sending || state.sending_message == Some(channel_id);
+                            let ready = !state.thread_input.trim().is_empty() && !locked;
                             let clicked = ui
                                 .add_enabled(
                                     ready,
                                     egui::Button::new(
-                                        egui::RichText::new("Send").color(WHITE).strong(),
+                                        egui::RichText::new(if thread_sending {
+                                            tr!("Sender...", "Sending...")
+                                        } else {
+                                            "Send"
+                                        })
+                                        .color(WHITE)
+                                        .strong(),
                                     )
                                     .fill(if ready { BLURPLE } else { SEL_BG }),
                                 )
                                 .clicked();
                             if (enter || clicked) && ready {
-                                let mut content = std::mem::take(&mut state.thread_input);
+                                // Keep the reply text until the worker confirms
+                                // that the message was sent.
+                                let mut content = state.thread_input.clone();
                                 if state.prefs.convert_ascii_emoji {
                                     content = convert_ascii_emoji(&content);
                                 }
+                                state.error = None;
+                                state.thread_sending = Some(parent_id);
                                 let _ = cmd_tx.send(UiCommand::SendMessage {
                                     channel_id,
                                     content,
                                     reply_to: None,
                                     parent_message_id: Some(parent_id),
+                                    files: Vec::new(),
                                 });
                                 resp.request_focus();
                             }
@@ -2628,7 +2764,7 @@ impl SharkordApp {
             .default_width(560.0)
             .default_height(460.0)
             .pivot(egui::Align2::CENTER_CENTER)
-            .default_pos(ctx.screen_rect().center())
+            .default_pos(ctx.content_rect().center())
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
@@ -2845,10 +2981,68 @@ impl SharkordApp {
         }
     }
 
-    fn ui_session(&mut self, ctx: &egui::Context) {
+    fn ui_session(&mut self, ui: &mut egui::Ui) {
+        let ctx_owned = ui.ctx().clone();
+        let ctx: &egui::Context = &ctx_owned;
         let cmd_tx = self.cmd_tx.clone();
         let mut images = std::mem::take(&mut self.images);
         let mut open_user_settings = false;
+
+        // Banner across the top when the update check found a newer release.
+        if let Some((latest, url)) = self.update_notice.clone() {
+            egui::Panel::top("update_notice")
+                .resizable(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgb(32, 64, 48))
+                        .inner_margin(egui::Margin::symmetric(12, 6)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(tr_fmt!(
+                                "Ny version {latest} findes. Du bruger {}.",
+                                "New version {latest} is available. You are using {}.",
+                                env!("CARGO_PKG_VERSION")
+                            ))
+                            .color(egui::Color32::from_rgb(205, 240, 215))
+                            .size(12.5),
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(tr!(
+                                        "Åbn downloadside",
+                                        "Open download page"
+                                    ))
+                                    .color(egui::Color32::WHITE)
+                                    .strong(),
+                                )
+                                .fill(egui::Color32::from_rgb(60, 130, 85)),
+                            )
+                            .clicked()
+                        {
+                            crate::admin::open_url(&url);
+                        }
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui
+                                    .button(tr!("Luk", "Close"))
+                                    .on_hover_text(tr!(
+                                        "Skjul beskeden indtil næste gang, du åbner appen.",
+                                        "Hide the message until you open the app again."
+                                    ))
+                                    .clicked()
+                                {
+                                    self.update_notice = None;
+                                    self.update_notice_dismissed = true;
+                                }
+                            },
+                        );
+                    });
+                });
+        }
 
         if let Some(state) = self.state.as_mut() {
             if state.sidebar_mode == SidebarMode::Threads
@@ -2865,17 +3059,17 @@ impl SharkordApp {
         }
 
         // Channel sidebar: server menu, DMs, threads, channels, voice status and user panel.
-        egui::SidePanel::left("channel_panel")
+        egui::Panel::left("channel_panel")
             .resizable(false)
-            .exact_width(240.0)
-            .frame(egui::Frame::none().fill(SIDEBAR))
-            .show(ctx, |ui| {
+            .exact_size(240.0)
+            .frame(egui::Frame::NONE.fill(SIDEBAR))
+            .show(ui, |ui| {
                 let Some(state) = self.state.as_mut() else {
                     return;
                 };
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
 
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(SIDEBAR)
                     .inner_margin(egui::Margin::symmetric(12, 0))
                     .show(ui, |ui| {
@@ -2932,14 +3126,14 @@ impl SharkordApp {
                                             {
                                                 self.add_category_open = true;
                                                 self.add_category_name.clear();
-                                                ui.close_menu();
+                                                ui.close();
                                             }
                                             if can_open_admin(&state.permissions)
                                                 && ui.button(tr!("Serverindstillinger", "Server settings")).clicked()
                                             {
                                                 self.user_settings.close();
                                                 self.admin.open_and_load(&cmd_tx);
-                                                ui.close_menu();
+                                                ui.close();
                                             }
                                             let can_manage_channels = has_permission(
                                                 &state.permissions,
@@ -2956,7 +3150,7 @@ impl SharkordApp {
                                             {
                                                 self.user_settings.close();
                                                 self.admin.open_channels();
-                                                ui.close_menu();
+                                                ui.close();
                                             }
                                             ui.separator();
                                             if ui
@@ -2972,7 +3166,7 @@ impl SharkordApp {
                                                 .clicked()
                                             {
                                                 let _ = cmd_tx.send(UiCommand::Disconnect);
-                                                ui.close_menu();
+                                                ui.close();
                                             }
                                         });
                                     });
@@ -2986,7 +3180,7 @@ impl SharkordApp {
                     .rect_filled(top_line, 0.0, egui::Color32::from_rgb(30, 31, 34));
 
                 // Direct Messages / Threads toggles, like the web client.
-                egui::Frame::none()
+                egui::Frame::NONE
                     .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -3073,10 +3267,10 @@ impl SharkordApp {
                     .rect_filled(toggle_line, 0.0, egui::Color32::from_rgb(30, 31, 34));
 
                 // Bottom: voice connection status and the user panel.
-                egui::TopBottomPanel::bottom("sidebar_bottom")
+                egui::Panel::bottom("sidebar_bottom")
                     .resizable(false)
-                    .frame(egui::Frame::none())
-                    .show_inside(ui, |ui| {
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
                         if let Some(vc) = state.local_voice_channel {
                             let name = state
                                 .channels
@@ -3093,7 +3287,7 @@ impl SharkordApp {
                             let mut leave_clicked = false;
                             let mut cam_clicked = false;
                             let mut screen_clicked = false;
-                            egui::Frame::none()
+                            egui::Frame::NONE
                                 .fill(CARD_DARK)
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
@@ -3132,7 +3326,7 @@ impl SharkordApp {
                                         state.voice_stats_open = !state.voice_stats_open;
                                     }
                                     // Disconnect and quick camera/screen buttons, like the web client.
-                                    egui::Frame::none()
+                                    egui::Frame::NONE
                                         .inner_margin(egui::Margin::symmetric(8, 7))
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
@@ -3215,7 +3409,7 @@ impl SharkordApp {
                             })
                             .unwrap_or("Online");
                         let mut toggle: Option<(bool, bool)> = None;
-                        egui::Frame::none()
+                        egui::Frame::NONE
                             .fill(CARD_DARK)
                             .inner_margin(egui::Margin::symmetric(8, 6))
                             .show(ui, |ui| {
@@ -3335,31 +3529,30 @@ impl SharkordApp {
                                                     state.pending_sound_muted = sound;
                                                 }
                                             }
-                                            let mic_locked = panel.sound_muted || panel.server_muted;
-                                            let mic_tip = if in_voice && !panel.local {
-                                                tr!(
-                                                    "Opkaldet kører i en anden fane eller på en anden enhed. Skift mikrofon der.",
-                                                    "The call is running in another tab or on another device. Change microphone there."
-                                                )
-                                            } else if panel.server_muted {
-                                                tr!(
-                                                    "Du er muted af en moderator",
-                                                    "You are muted by a moderator"
-                                                )
-                                            } else if mic_locked {
-                                                tr!(
-                                                    "Slå lyden til for at bruge mikrofonen",
-                                                    "Undeafen to use the microphone"
-                                                )
-                                            } else if display_mic_muted {
-                                                tr!("Slå mikrofonen til", "Unmute microphone")
-                                            } else {
-                                                tr!("Slå mikrofonen fra", "Mute microphone")
-                                            };
+                                            // The mic button stays usable while deafened: one
+                                            // click then turns both the microphone and the
+                                            // sound back on. Only a moderator mute locks it.
+                                            let (mic_enabled, mic_tip) =
+                                                if in_voice && !panel.local {
+                                                    (
+                                                        panel.can_toggle,
+                                                        tr!(
+                                                            "Opkaldet kører i en anden fane eller på en anden enhed. Skift mikrofon der.",
+                                                            "The call is running in another tab or on another device. Change microphone there."
+                                                        ),
+                                                    )
+                                                } else {
+                                                    let (enabled, tip) = mic_button_policy(
+                                                        panel.mic_muted,
+                                                        panel.sound_muted,
+                                                        panel.server_muted,
+                                                    );
+                                                    (panel.can_toggle && enabled, tip)
+                                                };
                                             if ui_icon_button(
                                                 ui,
                                                 UiIcon::Mic,
-                                                panel.can_toggle && !mic_locked,
+                                                mic_enabled,
                                                 display_mic_muted,
                                                 mic_tip,
                                             )
@@ -3370,6 +3563,7 @@ impl SharkordApp {
                                                         own_state.mic_muted,
                                                         own_state.sound_muted,
                                                         own_state.server_muted,
+                                                        &mut state.deafen_restores_mic,
                                                         &state.prefs,
                                                     ) {
                                                         toggle = Some(next);
@@ -3379,9 +3573,11 @@ impl SharkordApp {
                                                         state.pending_mic_muted,
                                                         state.pending_sound_muted,
                                                         false,
+                                                        &mut state.deafen_restores_mic,
                                                         &state.prefs,
                                                     ) {
                                                         state.pending_mic_muted = next.0;
+                                                        state.pending_sound_muted = next.1;
                                                     }
                                                 }
                                             }
@@ -3844,16 +4040,16 @@ impl SharkordApp {
             });
 
         // Thread sidebar (rightmost) when a thread is open.
-        self.ui_thread_panel(ctx, &mut images);
+        self.ui_thread_panel(ui, &mut images);
 
         // Member list on the right, grouped like Discord.
         let show_members = self.state.as_ref().map_or(false, |s| s.show_members);
         if show_members {
-        egui::SidePanel::right("member_panel")
+        egui::Panel::right("member_panel")
             .resizable(false)
-            .exact_width(220.0)
-            .frame(egui::Frame::none().fill(SIDEBAR))
-            .show(ctx, |ui| {
+            .exact_size(220.0)
+            .frame(egui::Frame::NONE.fill(SIDEBAR))
+            .show(ui, |ui| {
                 let Some(state) = self.state.as_mut() else {
                     return;
                 };
@@ -3956,8 +4152,8 @@ impl SharkordApp {
         // Chat / voice area.
         let mut open_search = false;
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BG))
-            .show(ctx, |ui| {
+            .frame(egui::Frame::NONE.fill(BG))
+            .show(ui, |ui| {
                 let Some(state) = self.state.as_mut() else {
                     return;
                 };
@@ -3970,15 +4166,15 @@ impl SharkordApp {
                             .find(|c| c.id == vc)
                             .map(|c| c.name.clone())
                             .unwrap_or_default();
-                        egui::TopBottomPanel::top("chat_header")
+                        egui::Panel::top("chat_header")
                             .resizable(false)
-                            .exact_height(48.0)
+                            .exact_size(48.0)
                             .frame(
-                                egui::Frame::none()
+                                egui::Frame::NONE
                                     .fill(WEB_CARD)
                                     .inner_margin(egui::Margin::symmetric(16, 3)),
                             )
-                            .show_inside(ui, |ui| {
+                            .show(ui, |ui| {
                                 ui.horizontal_centered(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
                                     let (icon_rect, _) = ui.allocate_exact_size(
@@ -4164,6 +4360,25 @@ impl SharkordApp {
                     return;
                 };
 
+                // Attachments belong to the channel they were picked in. Stash
+                // them on switch so they are not lost by accident.
+                if state.pending_files_channel != Some(selected_id) {
+                    if let Some(old) = state.pending_files_channel.take() {
+                        if state.pending_files.is_empty() {
+                            state.pending_files_cache.remove(&old);
+                        } else {
+                            state
+                                .pending_files_cache
+                                .insert(old, std::mem::take(&mut state.pending_files));
+                        }
+                    }
+                    state.pending_files = state
+                        .pending_files_cache
+                        .remove(&selected_id)
+                        .unwrap_or_default();
+                    state.pending_files_channel = Some(selected_id);
+                }
+
                 let title = channel_title(state, selected_id);
                 let is_dm = state.dm_for_channel(selected_id).is_some();
                 let is_voice_channel = state
@@ -4181,16 +4396,16 @@ impl SharkordApp {
                     .trim_start_matches("@ ")
                     .to_string();
 
-                egui::TopBottomPanel::top("chat_header")
+                egui::Panel::top("chat_header")
                     .resizable(false)
-                    .exact_height(48.0)
+                    .exact_size(48.0)
                     .frame(
-                        egui::Frame::none()
+                        egui::Frame::NONE
                             .fill(BG)
                             .inner_margin(egui::Margin::symmetric(16, 0)),
                     )
-                    .show_inside(ui, |ui| {
-                        let wide_header = ui.ctx().screen_rect().width() >= 1160.0;
+                    .show(ui, |ui| {
+                        let wide_header = ui.ctx().content_rect().width() >= 1160.0;
                         ui.horizontal_centered(|ui| {
                             if is_voice_channel {
                                 let (icon_rect, _) = ui.allocate_exact_size(
@@ -4318,7 +4533,7 @@ impl SharkordApp {
                         .collapsible(false)
                         .resizable(false)
                         .pivot(egui::Align2::CENTER_CENTER)
-                        .default_pos(ui.ctx().screen_rect().center())
+                        .default_pos(ui.ctx().content_rect().center())
                         .show(ui.ctx(), |ui| {
                             ui.label(tr!("Er du sikker på, at du vil slette denne besked?", "Are you sure you want to delete this message?"));
                             ui.add_space(8.0);
@@ -4347,7 +4562,7 @@ impl SharkordApp {
                     }
                 }
 
-                egui::Frame::none()
+                egui::Frame::NONE
                     .inner_margin(egui::Margin {
                         left: 16,
                         right: 16,
@@ -4357,9 +4572,9 @@ impl SharkordApp {
                     .show(ui, |ui| {
                         if let Some(err) = state.error.clone() {
                             ui.add_space(8.0);
-                            egui::Frame::none()
+                            egui::Frame::NONE
                                 .fill(RED_BG)
-                                .rounding(6.0)
+                                .corner_radius(6.0)
                                 .inner_margin(8.0)
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
@@ -4378,19 +4593,20 @@ impl SharkordApp {
                         } else {
                             tr_fmt!("Send en besked til #{display_name}", "Send a message to #{display_name}")
                         };
-                        egui::TopBottomPanel::bottom("chat_input")
+                        egui::Panel::bottom("chat_input")
                             .resizable(false)
                             .frame(
-                                egui::Frame::none()
+                                egui::Frame::NONE
                                     .inner_margin(egui::Margin::symmetric(0, 14)),
                             )
-                            .show_inside(ui, |ui| {
-                                egui::Frame::none()
+                            .show(ui, |ui| {
+                                egui::Frame::NONE
                                     .fill(CARD)
-                                    .rounding(8.0)
+                                    .corner_radius(8.0)
                                     .inner_margin(egui::Margin::symmetric(12, 8))
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
+                                        let sending = state.sending_message == Some(selected_id);
                                         let reply_target = state.reply_target;
                                         if let Some(target) = reply_target {
                                             let target_name = state
@@ -4413,15 +4629,62 @@ impl SharkordApp {
                                                 }
                                             });
                                         }
+                                        if !state.pending_files.is_empty() {
+                                            let mut remove_index: Option<usize> = None;
+                                            ui.horizontal_wrapped(|ui| {
+                                                for (index, path) in state.pending_files.iter().enumerate() {
+                                                    let name = std::path::Path::new(path)
+                                                        .file_name()
+                                                        .and_then(|n| n.to_str())
+                                                        .unwrap_or(path.as_str());
+                                                    egui::Frame::NONE
+                                                        .fill(BG)
+                                                        .corner_radius(5.0)
+                                                        .inner_margin(egui::Margin::symmetric(6, 3))
+                                                        .show(ui, |ui| {
+                                                            ui.horizontal(|ui| {
+                                                                ui.label(
+                                                                    egui::RichText::new(format!("📎 {}", truncate_chars(name, 28)))
+                                                                        .color(TEXT_SOFT)
+                                                                        .size(11.5),
+                                                                );
+                                                                if ui
+                                                                    .small_button("✕")
+                                                                    .on_hover_text(tr!("Fjern filen", "Remove the file"))
+                                                                    .clicked()
+                                                                {
+                                                                    remove_index = Some(index);
+                                                                }
+                                                            });
+                                                        });
+                                                }
+                                            });
+                                            if let Some(index) = remove_index {
+                                                state.pending_files.remove(index);
+                                            }
+                                            ui.add_space(4.0);
+                                        }
                                         ui.horizontal(|ui| {
-                                            let width = (ui.available_width() - 100.0).max(60.0);
-                                            let resp = ui.add(
-                                                egui::TextEdit::singleline(&mut state.input)
-                                                    .frame(false)
-                                                    .hint_text(hint)
-                                                    .desired_width(width)
-                                                    .text_color(TEXT),
-                                            );
+                                            let width = (ui.available_width() - 138.0).max(60.0);
+                                            // Center the text line in the 28 px high row. A bare
+                                            // TextEdit is only about 18 px high and would sit at
+                                            // the top of the bar, above the icons and Send button.
+                                            let resp = ui
+                                                .allocate_ui_with_layout(
+                                                    egui::vec2(width, 28.0),
+                                                    egui::Layout::left_to_right(egui::Align::Center),
+                                                    |ui| {
+                                                        ui.add_enabled(
+                                                            !sending,
+                                                            egui::TextEdit::singleline(&mut state.input)
+                                                                .frame(egui::Frame::NONE)
+                                                                .hint_text(hint)
+                                                                .desired_width(width)
+                                                                .text_color(TEXT),
+                                                        )
+                                                    },
+                                                )
+                                                .inner;
                                             if state.input_focus {
                                                 resp.request_focus();
                                                 state.input_focus = false;
@@ -4455,9 +4718,10 @@ impl SharkordApp {
                                                     MUTED
                                                 },
                                             );
-                                            if emoji_resp
-                                                .on_hover_text(tr!("Vælg emoji", "Choose emoji"))
-                                                .clicked()
+                                            if !sending
+                                                && emoji_resp
+                                                    .on_hover_text(tr!("Vælg emoji", "Choose emoji"))
+                                                    .clicked()
                                             {
                                                 let opening = !state.composer_emoji_open;
                                                 state.composer_emoji_open = opening;
@@ -4471,31 +4735,79 @@ impl SharkordApp {
                                                     state.emoji_category = 1;
                                                 }
                                             }
-                                            let ready = !state.input.trim().is_empty();
+                                            let (attach_rect, attach_resp) = ui.allocate_exact_size(
+                                                egui::vec2(30.0, 28.0),
+                                                egui::Sense::click(),
+                                            );
+                                            if attach_resp.hovered() {
+                                                ui.painter().rect_filled(attach_rect, 5.0, HOVER);
+                                            }
+                                            crate::icons::paint_line_icon(
+                                                ui.painter(),
+                                                attach_rect.center(),
+                                                17.0,
+                                                crate::icons::LineIcon::Paperclip,
+                                                if attach_resp.hovered() { WHITE } else { MUTED },
+                                            );
+                                            if !sending
+                                                && attach_resp
+                                                    .on_hover_text(tr!("Vedhæft filer", "Attach files"))
+                                                    .clicked()
+                                            {
+                                                match crate::file_dialog::pick_files(tr!(
+                                                    "Vælg filer",
+                                                    "Choose files"
+                                                )) {
+                                                    Ok(paths) => {
+                                                        for path in paths {
+                                                            let path = path.to_string_lossy().to_string();
+                                                            if !state.pending_files.contains(&path) {
+                                                                state.pending_files.push(path);
+                                                            }
+                                                        }
+                                                    }
+                                                    Err(e) => {
+                                                        state.error = Some(tr_fmt!(
+                                                            "kunne ikke åbne filvælgeren: {e}",
+                                                            "could not open the file picker: {e}"
+                                                        ));
+                                                    }
+                                                }
+                                                state.input_focus = true;
+                                            }
+                                            let ready = (!state.input.trim().is_empty()
+                                                || !state.pending_files.is_empty())
+                                                && !sending;
                                             let clicked = ui
                                                 .add(
                                                     egui::Button::new(
-                                                        egui::RichText::new("Send")
-                                                            .color(WHITE)
-                                                            .strong(),
+                                                        egui::RichText::new(if sending {
+                                                            tr!("Sender...", "Sending...")
+                                                        } else {
+                                                            "Send"
+                                                        })
+                                                        .color(WHITE)
+                                                        .strong(),
                                                     )
                                                     .fill(if ready { BLURPLE } else { SEL_BG }),
                                                 )
                                                 .clicked();
 
                                             if (enter || clicked) && ready {
-                                                let mut content =
-                                                    std::mem::take(&mut state.input);
+                                                // Keep the text and files until the worker
+                                                // reports that the message was sent.
+                                                let mut content = state.input.clone();
                                                 if state.prefs.convert_ascii_emoji {
                                                     content = convert_ascii_emoji(&content);
                                                 }
                                                 state.error = None;
-                                                let reply_to = state.reply_target.take();
+                                                state.sending_message = Some(selected_id);
                                                 let _ = cmd_tx.send(UiCommand::SendMessage {
                                                     channel_id: selected_id,
                                                     content,
-                                                    reply_to,
+                                                    reply_to: state.reply_target,
                                                     parent_message_id: None,
+                                                    files: state.pending_files.clone(),
                                                 });
                                                 resp.request_focus();
                                             }
@@ -4575,7 +4887,7 @@ impl SharkordApp {
                     .default_width(420.0)
                     .collapsible(false)
                     .pivot(egui::Align2::CENTER_CENTER)
-                    .default_pos(ctx.screen_rect().center())
+                    .default_pos(ctx.content_rect().center())
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
@@ -4671,7 +4983,7 @@ impl SharkordApp {
                 .collapsible(false)
                 .resizable(false)
                 .pivot(egui::Align2::CENTER_CENTER)
-                .default_pos(ctx.screen_rect().center())
+                .default_pos(ctx.content_rect().center())
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
@@ -4747,8 +5059,11 @@ impl SharkordApp {
             crate::lang::set(&prefs.language);
             ctx.request_repaint();
             config::save(&self.config);
-            // Apply microphone filter changes to an active voice call at once.
+            // Apply microphone filter and adaptive bitrate changes to an active voice call at once.
             let _ = self.cmd_tx.send(UiCommand::SetMicFilters(mic_filters_from_prefs(&prefs)));
+            let _ = self
+                .cmd_tx
+                .send(UiCommand::SetAdaptiveBitrate(prefs.adaptive_bitrate));
             if let Some(state) = self.state.as_mut() {
                 state.screen_quality = screen_quality_from_prefs(&prefs);
                 state.media.hardware_acceleration = prefs.hardware_acceleration;
@@ -4764,6 +5079,9 @@ impl SharkordApp {
                 ctx.request_repaint();
                 config::save(&self.config);
                 let _ = self.cmd_tx.send(UiCommand::SetMicFilters(mic_filters_from_prefs(&prefs)));
+                let _ = self
+                    .cmd_tx
+                    .send(UiCommand::SetAdaptiveBitrate(prefs.adaptive_bitrate));
                 if let Some(state) = self.state.as_mut() {
                     state.screen_quality = screen_quality_from_prefs(&prefs);
                     state.media.hardware_acceleration = prefs.hardware_acceleration;
@@ -4772,8 +5090,15 @@ impl SharkordApp {
             }
         }
         if let Some(state) = self.state.as_mut() {
+            if state.composer_emoji_open
+                && state
+                    .selected_channel
+                    .is_some_and(|c| state.sending_message == Some(c))
+            {
+                state.composer_emoji_open = false;
+            }
             if state.composer_emoji_open {
-                let screen = ctx.screen_rect();
+                let screen = ctx.content_rect();
                 let pos = state
                     .composer_emoji_anchor
                     .map(|r| egui::pos2(r.right(), r.top() - 8.0))
@@ -4802,7 +5127,7 @@ impl SharkordApp {
                 }
             }
             if state.voice_reaction_full_open {
-                let screen = ctx.screen_rect();
+                let screen = ctx.content_rect();
                 let pos = state
                     .voice_reaction_anchor
                     .map(|r| egui::pos2(r.center().x, r.top() - 8.0))
@@ -4941,12 +5266,12 @@ fn user_popover_ui(
         .order(egui::Order::Foreground)
         .pivot(pivot)
         .fixed_pos(pos)
-        .constrain_to(ctx.screen_rect())
+        .constrain_to(ctx.content_rect())
         .show(ctx, |ui| {
-            egui::Frame::none()
+            egui::Frame::NONE
                 .fill(SIDEBAR)
                 .stroke(egui::Stroke::new(1.0, BORDER))
-                .rounding(8.0)
+                .corner_radius(8.0)
                 .show(ui, |ui| {
                     ui.set_width(320.0);
                     let banner_tex = images::user_banner_url(&base_url, &user)
@@ -5051,10 +5376,10 @@ fn user_popover_ui(
                                             color.b(),
                                             32,
                                         );
-                                        egui::Frame::none()
+                                        egui::Frame::NONE
                                             .fill(bg)
                                             .stroke(egui::Stroke::new(1.0, *color))
-                                            .rounding(4.0)
+                                            .corner_radius(4.0)
                                             .inner_margin(egui::Margin::symmetric(6, 2))
                                             .show(ui, |ui| {
                                                 ui.label(
@@ -5238,9 +5563,9 @@ fn loss_tone(pct: Option<f32>) -> egui::Color32 {
 }
 
 fn stat_pill(ui: &mut egui::Ui, label: &str, value: &str, tooltip: &str, tone: egui::Color32) {
-    let resp = egui::Frame::none()
+    let resp = egui::Frame::NONE
         .fill(egui::Color32::from_rgb(30, 31, 34))
-        .rounding(4.0)
+        .corner_radius(4.0)
         .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -5258,9 +5583,9 @@ fn stat_pill(ui: &mut egui::Ui, label: &str, value: &str, tooltip: &str, tone: e
 }
 
 fn stream_stats_row(ui: &mut egui::Ui, stream: &VoiceStreamStats) {
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(egui::Color32::from_rgb(30, 31, 34))
-        .rounding(4.0)
+        .corner_radius(4.0)
         .inner_margin(egui::Margin::symmetric(8, 5))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -5342,10 +5667,10 @@ fn stream_stats_row(ui: &mut egui::Ui, stream: &VoiceStreamStats) {
 }
 
 fn transport_stats_section(ui: &mut egui::Ui, stats: &VoiceTransportStats) {
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(CARD_DARK)
         .stroke(egui::Stroke::new(1.0, BORDER))
-        .rounding(6.0)
+        .corner_radius(6.0)
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -5497,14 +5822,14 @@ fn move_call_confirm_window(
         .channel(prompt.elsewhere_channel_id)
         .map(|c| c.name.clone())
         .unwrap_or_else(|| tr!("en anden samtale", "another call").to_string());
-    let width = 420.0_f32.min((ctx.screen_rect().width() - 80.0).max(260.0));
+    let width = 420.0_f32.min((ctx.content_rect().width() - 80.0).max(260.0));
     let mut confirmed = false;
     let mut cancelled = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     let modal = egui::Modal::new(egui::Id::new("move_call_confirm"))
         .frame(
             egui::Frame::new()
                 .fill(SIDEBAR)
-                .rounding(12.0)
+                .corner_radius(12.0)
                 .stroke(egui::Stroke::new(1.0, BORDER))
                 .inner_margin(egui::Margin::symmetric(20, 18)),
         )
@@ -7075,19 +7400,19 @@ fn render_share_picker(
     let mut prefs_changed = false;
 
     // Fit small screens instead of using a size larger than the display.
-    let dialog_w = 780.0_f32.min((ctx.screen_rect().width() - 40.0).max(360.0));
-    let dialog_h = 660.0_f32.min((ctx.screen_rect().height() - 40.0).max(300.0));
+    let dialog_w = 780.0_f32.min((ctx.content_rect().width() - 40.0).max(360.0));
+    let dialog_h = 660.0_f32.min((ctx.content_rect().height() - 40.0).max(300.0));
     egui::Window::new("share_picker")
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
         .pivot(egui::Align2::CENTER_CENTER)
-        .default_pos(ctx.screen_rect().center())
+        .default_pos(ctx.content_rect().center())
         .fixed_size([dialog_w, dialog_h])
         .frame(
-            egui::Frame::none()
+            egui::Frame::NONE
                 .fill(SIDEBAR)
-                .rounding(12.0)
+                .corner_radius(12.0)
                 .stroke(egui::Stroke::new(1.0, BORDER))
                 .inner_margin(egui::Margin::symmetric(20, 18)),
         )
@@ -7527,11 +7852,11 @@ fn render_voice_view(
     if joined {
         // Floating call bar, like the web client: icon-only controls in a
         // compact centred bar with a red hang-up button at the right end.
-        egui::TopBottomPanel::bottom("voice_controls")
+        egui::Panel::bottom("voice_controls")
             .resizable(false)
-            .exact_height(70.0)
-            .frame(egui::Frame::none().fill(WEB_BG))
-            .show_inside(ui, |ui| {
+            .exact_size(70.0)
+            .frame(egui::Frame::NONE.fill(WEB_BG))
+            .show(ui, |ui| {
                 if hide_idle {
                     return;
                 }
@@ -7578,11 +7903,15 @@ fn render_voice_view(
                 let by = bar.top() + (bar_h - 32.0) / 2.0;
                 let mut x = bar.left() + 6.0;
 
-                // Microphone (red when muted). Disabled while deafened or
-                // muted by a moderator, like the web client.
+                // Microphone (red when muted). Clicking it while deafened
+                // also turns the sound back on; only a moderator mute locks it.
                 let mic_rect =
                     egui::Rect::from_min_size(egui::pos2(x, by), egui::vec2(32.0, 32.0));
-                let mic_enabled = !own_state.sound_muted && !own_state.server_muted;
+                let (mic_enabled, mic_tip) = mic_button_policy(
+                    own_state.mic_muted,
+                    own_state.sound_muted,
+                    own_state.server_muted,
+                );
                 if call_bar_button(
                     ui,
                     mic_rect,
@@ -7598,26 +7927,13 @@ fn render_voice_view(
                         None
                     },
                     mic_enabled,
-                    if own_state.server_muted {
-                        tr!(
-                            "Du er muted af en moderator",
-                            "You are muted by a moderator"
-                        )
-                    } else if own_state.sound_muted {
-                        tr!(
-                            "Slå lyden til for at bruge mikrofonen",
-                            "Undeafen to use the microphone"
-                        )
-                    } else if own_state.mic_muted {
-                        tr!("Slå mikrofonen til", "Unmute microphone")
-                    } else {
-                        tr!("Slå mikrofonen fra", "Mute microphone")
-                    },
+                    mic_tip,
                 ) {
                     if let Some(next) = toggle_mic_state(
                         own_state.mic_muted,
                         own_state.sound_muted,
                         own_state.server_muted,
+                        &mut state.deafen_restores_mic,
                         &state.prefs,
                     ) {
                         update = Some(next);
@@ -7799,13 +8115,13 @@ fn render_voice_view(
     // bordered cards; a lone participant is a small avatar in the centre.
     let mut pending_popover: Option<(i64, egui::Pos2)> = None;
     let mut reaction_centers: HashMap<i64, egui::Pos2> = HashMap::new();
-    egui::Frame::none()
+    egui::Frame::NONE
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
             if let Some(err) = state.error.clone() {
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(RED_BG)
-                    .rounding(6.0)
+                    .corner_radius(6.0)
                     .inner_margin(8.0)
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -7838,10 +8154,10 @@ fn render_voice_view(
                         h = max_h;
                     }
                     let w = (h * aspect).min(card_w - 20.0);
-                    let frame_card = egui::Frame::none()
+                    let frame_card = egui::Frame::NONE
                         .fill(WEB_CARD)
                         .stroke(egui::Stroke::new(1.0, WEB_BORDER))
-                        .rounding(6.0)
+                        .corner_radius(6.0)
                         .inner_margin(10.0)
                         .show(ui, |ui| {
                             ui.set_width(card_w - 20.0);
@@ -7854,7 +8170,7 @@ fn render_voice_view(
                                             tex_id,
                                             egui::vec2(w, h),
                                         ))
-                                        .rounding(4.0),
+                                        .corner_radius(4.0),
                                     );
                                 }
                             });
@@ -7877,10 +8193,10 @@ fn render_voice_view(
                 } else {
                     tr!("Ingen deltagere deler video.", "No participants are sharing video.")
                 };
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(WEB_CARD)
                     .stroke(egui::Stroke::new(1.0, WEB_BORDER))
-                    .rounding(6.0)
+                    .corner_radius(6.0)
                     .show(ui, |ui| {
                         ui.set_min_size(egui::vec2(inner_w, inner_h));
                         ui.vertical_centered(|ui| {
@@ -7937,10 +8253,10 @@ fn render_voice_view(
                             } else {
                                 None
                             };
-                            let tile = egui::Frame::none()
+                            let tile = egui::Frame::NONE
                                 .fill(WEB_CARD)
                                 .stroke(egui::Stroke::new(1.0, WEB_BORDER))
-                                .rounding(6.0)
+                                .corner_radius(6.0)
                                 .show(ui, |ui| {
                                     ui.set_min_size(egui::vec2(tile_w, tile_h));
                                     if let Some(url) = banner_url {
@@ -8143,14 +8459,26 @@ fn render_voice_view(
             } else {
                 1.0
             };
+            let pos = egui::pos2(base.x + dx, base.y - rise);
             let color = egui::Color32::from_rgba_unmultiplied(255, 255, 255, (alpha * 255.0) as u8);
-            clip_painter.text(
-                egui::pos2(base.x + dx, base.y - rise),
-                egui::Align2::CENTER_CENTER,
-                emoji_display(&burst.emoji),
-                egui::FontId::proportional(38.0 * pop),
-                color,
-            );
+            let tex = reaction_emoji_texture(state, images, ui.ctx(), cmd_tx, &burst.emoji);
+            if let Some(tex) = tex {
+                let side = 38.0 * pop;
+                clip_painter.image(
+                    tex,
+                    egui::Rect::from_center_size(pos, egui::vec2(side, side)),
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::from_white_alpha((alpha * 255.0) as u8),
+                );
+            } else {
+                clip_painter.text(
+                    pos,
+                    egui::Align2::CENTER_CENTER,
+                    emoji_display(&burst.emoji),
+                    egui::FontId::proportional(38.0 * pop),
+                    color,
+                );
+            }
         }
     }
     state.voice_frames = frames;
@@ -8180,8 +8508,7 @@ fn render_voice_view(
             let mut restore_mic = state.deafen_restores_mic;
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(
-                        !pending_sound,
+                    .add(
                         egui::Button::new(if pending_mic {
                             tr!("Mikrofon fra", "Microphone off")
                         } else {
@@ -8189,17 +8516,25 @@ fn render_voice_view(
                         })
                         .fill(if pending_mic { RED_BG } else { CARD }),
                     )
-                    .on_disabled_hover_text(tr!(
-                        "Slå lyden til for at bruge mikrofonen",
-                        "Undeafen to use the microphone"
-                    ))
-                    .on_hover_text(tr!("Vælg om din mikrofon skal være slået fra, når du deltager", "Choose whether your microphone is muted when you join"))
+                    .on_hover_text(if pending_mic && pending_sound {
+                        tr!(
+                            "Slå mikrofon og lyd til",
+                            "Unmute microphone and sound"
+                        )
+                    } else {
+                        tr!("Vælg om din mikrofon skal være slået fra, når du deltager", "Choose whether your microphone is muted when you join")
+                    })
                     .clicked()
                 {
-                    if let Some(next) =
-                        toggle_mic_state(pending_mic, pending_sound, false, &state.prefs)
-                    {
+                    if let Some(next) = toggle_mic_state(
+                        pending_mic,
+                        pending_sound,
+                        false,
+                        &mut restore_mic,
+                        &state.prefs,
+                    ) {
                         pending_mic = next.0;
+                        pending_sound = next.1;
                     }
                 }
                 if ui
@@ -8264,7 +8599,7 @@ fn voice_popover_area(
     width: f32,
     add: impl FnOnce(&mut egui::Ui),
 ) -> bool {
-    let screen = ctx.screen_rect();
+    let screen = ctx.content_rect();
     let fallback =
         egui::Rect::from_min_size(egui::pos2(screen.right() - 60.0, 48.0), egui::Vec2::ZERO);
     let anchor = anchor.unwrap_or(fallback);
@@ -8306,7 +8641,7 @@ fn render_voice_popups(
 ) {
     if state.voice_reaction_picker_open {
         let anchor = state.voice_reaction_anchor;
-        let screen = ctx.screen_rect();
+        let screen = ctx.content_rect();
         let (pos, pivot) = match anchor {
             Some(r) => (
                 egui::pos2(
@@ -8327,10 +8662,10 @@ fn render_voice_popups(
             .pivot(pivot)
             .fixed_pos(pos)
             .show(ctx, |ui| {
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(WEB_CARD)
                     .stroke(egui::Stroke::new(1.0, WEB_BORDER))
-                    .rounding(8.0)
+                    .corner_radius(8.0)
                     .inner_margin(egui::Margin::same(6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -8355,13 +8690,35 @@ fn render_voice_popups(
                                     ui.ctx()
                                         .set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
-                                ui.painter().text(
-                                    rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    emoji_display(code),
-                                    egui::FontId::proportional(20.0),
-                                    WEB_TEXT,
+                                let tex = reaction_emoji_texture(
+                                    state,
+                                    images,
+                                    ctx,
+                                    cmd_tx,
+                                    code,
                                 );
+                                if let Some(tex) = tex {
+                                    ui.painter().image(
+                                        tex,
+                                        egui::Rect::from_center_size(
+                                            rect.center(),
+                                            egui::vec2(22.0, 22.0),
+                                        ),
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(0.0, 0.0),
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        egui::Color32::WHITE,
+                                    );
+                                } else {
+                                    ui.painter().text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        emoji_display(code),
+                                        egui::FontId::proportional(20.0),
+                                        WEB_TEXT,
+                                    );
+                                }
                                 if resp.on_hover_text(code).clicked() {
                                     send_reaction = Some(code.to_string());
                                 }
@@ -8966,25 +9323,58 @@ fn aggregate_reactions(message: &Message, own_user_id: i64) -> Vec<ReactionSumma
     list
 }
 
+/// Picture for a reaction emoji, the same one the picker shows: a custom
+/// server emoji wins over a native emoji with the same name, and a custom
+/// emoji that is still loading or failed to load never turns into a native
+/// glyph. Returns `None` when the caller must fall back to plain text.
+fn reaction_emoji_texture(
+    state: &SessionState,
+    images: &mut ImageCache,
+    ctx: &egui::Context,
+    cmd_tx: &tokio::sync::mpsc::UnboundedSender<UiCommand>,
+    code: &str,
+) -> Option<egui::TextureId> {
+    if let Some(emoji) = images::find_custom_emoji(state, code) {
+        let url = images::emoji_file_url(&state.base_url, emoji)?;
+        return images.texture(ctx, cmd_tx, &url);
+    }
+    let glyph = native_emoji_glyph(code)?;
+    images.color_emoji_texture(ctx, &glyph)
+}
+
+/// Native (Unicode) emoji glyph for a reaction shortcode (like "+1" or "tada")
+/// or an already native emoji from another client. Returns `None` for unknown
+/// shortcodes and custom server emoji names, which have no native glyph.
+fn native_emoji_glyph(code: &str) -> Option<String> {
+    if code.is_empty() {
+        return None;
+    }
+    if code.chars().any(|c| !c.is_ascii_graphic()) {
+        return Some(code.to_string());
+    }
+    if let Some(glyph) = crate::emojis::glyph_for_shortcode(code) {
+        return Some(glyph.to_string());
+    }
+    match code {
+        "thumbsup" | "thumbs_up" => Some(
+            crate::emojis::glyph_for_shortcode("+1")
+                .unwrap_or("👍")
+                .to_string(),
+        ),
+        "thumbsdown" | "thumbs_down" => Some(
+            crate::emojis::glyph_for_shortcode("-1")
+                .unwrap_or("👎")
+                .to_string(),
+        ),
+        _ => None,
+    }
+}
+
 /// Show standard Sharkord shortcodes (like "+1" or "tada") as emoji.
 /// All GitHub/Discord shortcodes are in the emoji table; unknown codes fall
 /// back to `:code:`.
 fn emoji_display(code: &str) -> String {
-    if code.chars().any(|c| !c.is_ascii_graphic()) {
-        return code.to_string();
-    }
-    if let Some(glyph) = crate::emojis::glyph_for_shortcode(code) {
-        return glyph.to_string();
-    }
-    match code {
-        "thumbsup" | "thumbs_up" => crate::emojis::glyph_for_shortcode("+1")
-            .unwrap_or("👍")
-            .to_string(),
-        "thumbsdown" | "thumbs_down" => crate::emojis::glyph_for_shortcode("-1")
-            .unwrap_or("👎")
-            .to_string(),
-        _ => format!(":{code}:"),
-    }
+    native_emoji_glyph(code).unwrap_or_else(|| format!(":{code}:"))
 }
 
 enum PickerItem {
@@ -9160,10 +9550,10 @@ fn emoji_picker_ui(
         .pivot(pivot)
         .fixed_pos(pos)
         .show(ctx, |ui| {
-            egui::Frame::none()
+            egui::Frame::NONE
                 .fill(WEB_CARD)
                 .stroke(egui::Stroke::new(1.0, WEB_BORDER))
-                .rounding(8.0)
+                .corner_radius(8.0)
                 .show(ui, |ui| {
                     ui.set_width(PICKER_W);
                     ui.set_min_height(PICKER_H);
@@ -9172,7 +9562,7 @@ fn emoji_picker_ui(
                     // Search field: web style, dark translucent fill and 8 px
                     // radius, with 12 px padding above the divider.
                     let search_id = egui::Id::new(("emoji_picker_search", id_salt));
-                    egui::Frame::none()
+                    egui::Frame::NONE
                         .inner_margin(egui::Margin {
                             left: 12,
                             right: 12,
@@ -9180,16 +9570,16 @@ fn emoji_picker_ui(
                             bottom: 11,
                         })
                         .show(ui, |ui| {
-                            egui::Frame::none()
+                            egui::Frame::NONE
                                 .fill(white_alpha(12))
-                                .rounding(8.0)
+                                .corner_radius(8.0)
                                 .inner_margin(egui::Margin::symmetric(10, 8))
                                 .show(ui, |ui| {
                                     ui.add_sized(
                                         [ui.available_width(), 20.0],
                                         egui::TextEdit::singleline(&mut search)
                                             .id(search_id)
-                                            .frame(false)
+                                            .frame(egui::Frame::NONE)
                                             .hint_text(
                                                 egui::RichText::new(tr!("Søg alle emojis...", "Search all emojis..."))
                                                     .color(WEB_MUTED),
@@ -9235,7 +9625,7 @@ fn emoji_picker_ui(
                     } else {
                         // Emoji / Server-emojis tabs, like the web picker.
                         let mut new_category: Option<usize> = None;
-                        egui::Frame::none()
+                        egui::Frame::NONE
                             .inner_margin(egui::Margin::symmetric(4, 4))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
@@ -9306,7 +9696,7 @@ fn emoji_picker_ui(
                             }
                         } else {
                             let mut picked_category: Option<usize> = None;
-                            egui::Frame::none()
+                            egui::Frame::NONE
                                 .fill(white_alpha(8))
                                 .inner_margin(egui::Margin::symmetric(12, 8))
                                 .show(ui, |ui| {
@@ -9498,9 +9888,9 @@ fn render_link_preview(ui: &mut egui::Ui, message: &Message) {
         if title.is_empty() && description.is_empty() {
             continue;
         }
-        let frame = egui::Frame::none()
+        let frame = egui::Frame::NONE
             .fill(CARD_DARK)
-            .rounding(4.0)
+            .corner_radius(4.0)
             .stroke(egui::Stroke::new(1.0, BORDER))
             .inner_margin(10.0)
             .show(ui, |ui| {
@@ -9792,10 +10182,17 @@ fn render_message_ex(
                             1.0,
                             if reaction.reacted_by_me { BLURPLE } else { BORDER },
                         );
-                        let custom_tex = images::find_custom_emoji(state, &reaction.emoji)
-                            .and_then(|e| images::emoji_file_url(&state.base_url, e))
-                            .and_then(|url| images.texture(ctx, cmd_tx, &url));
-                        let clicked = if let Some(tex) = custom_tex {
+                        // Same picture as in the picker: custom server emoji
+                        // first, then the colour texture of a native emoji. The
+                        // old text fallback painted a white outline glyph.
+                        let emoji_tex = reaction_emoji_texture(
+                            state,
+                            images,
+                            ctx,
+                            cmd_tx,
+                            &reaction.emoji,
+                        );
+                        let clicked = if let Some(tex) = emoji_tex {
                             ui.add(
                                 egui::Button::image_and_text(
                                     egui::load::SizedTexture::new(tex, egui::vec2(16.0, 16.0)),
@@ -9882,19 +10279,34 @@ fn render_message_ex(
         });
     });
 
-    // Discord-style hover toolbar: actions only show for the message under the pointer.
+    // Discord-style hover toolbar: actions show for the message row under the pointer.
     let can_actions = can_manage || can_edit || can_pin || can_react || can_send;
     let msg_rect = msg_resp.response.rect;
-    // `contains_pointer()` and not `hovered()`: clickable embeds, link previews and
-    // images inside the row sit above the row widget in egui's hit-test order, so
-    // `hovered()` is false while the pointer is over them. `!is_using_pointer()`
-    // keeps the toolbar hidden while the scrollbar or text is being dragged.
-    let direct_hover = msg_resp.response.contains_pointer() && !ctx.is_using_pointer();
+    let clip = ui.clip_rect();
+    // The hover target is the whole row across the chat column, not just the
+    // text/card box: the toolbar must also open in the empty space to the right
+    // of an embed, a preview or a short line. `rect_contains_pointer` ignores
+    // child widgets in the same layer (clickable embeds and previews make
+    // `hovered()` false over them) but still ignores the row while a dialog,
+    // popup or the toolbar itself is on top. `!egui_is_using_pointer()` keeps
+    // it hidden while the scrollbar or text is being dragged.
+    const TOOLBAR_GAP: f32 = 8.0;
+    const TOOLBAR_EDGE: f32 = 6.0;
+    let toolbar_bounds = egui::Rect::from_min_max(
+        clip.min,
+        egui::pos2((clip.right() - TOOLBAR_EDGE).max(clip.left()), clip.bottom()),
+    );
+    let hover_rect = egui::Rect::from_min_max(
+        msg_rect.min,
+        egui::pos2(clip.right().max(msg_rect.right()), msg_rect.bottom()),
+    )
+    .intersect(clip);
+    let direct_hover =
+        ctx.rect_contains_pointer(ui.layer_id(), hover_rect) && !ctx.egui_is_using_pointer();
     let was_hovered = state.hovered_message == Some(message.id);
     if direct_hover {
         state.hovered_message = Some(message.id);
     }
-    let clip = ui.clip_rect();
     let visible = msg_rect.bottom() > clip.top() && msg_rect.top() < clip.bottom();
     let show_actions = visible
         && !editing_this
@@ -9910,11 +10322,14 @@ fn render_message_ex(
         let top = msg_rect
             .top()
             .clamp(clip.top() + 4.0, (clip.bottom() - 32.0).max(clip.top() + 4.0));
+        // Sit right next to the message content (text, attachment or embed);
+        // a full-width row falls back to the right edge of the pane.
+        let left = (msg_rect.right() + TOOLBAR_GAP).min(toolbar_bounds.right());
         let area = egui::Area::new(egui::Id::new(("msg_actions", message.id)))
             .order(egui::Order::Foreground)
-            .pivot(egui::Align2::RIGHT_TOP)
-            .fixed_pos(egui::pos2(clip.right() - 6.0, top))
-            .constrain_to(clip)
+            .pivot(egui::Align2::LEFT_TOP)
+            .fixed_pos(egui::pos2(left, top))
+            .constrain_to(toolbar_bounds)
             .show(ctx, |ui| {
                 ui.scope(|ui| {
                     let visuals = ui.visuals_mut();
@@ -9926,10 +10341,10 @@ fn render_message_ex(
                     visuals.widgets.hovered.bg_stroke = egui::Stroke::NONE;
                     visuals.widgets.active.bg_fill = SEL_BG;
                     visuals.widgets.active.weak_bg_fill = SEL_BG;
-                    egui::Frame::none()
+                    egui::Frame::NONE
                         .fill(CARD_DARK)
                         .stroke(egui::Stroke::new(1.0, BORDER))
-                        .rounding(6.0)
+                        .corner_radius(6.0)
                         .inner_margin(egui::Margin::symmetric(4, 2))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -9944,10 +10359,26 @@ fn render_message_ex(
                                 if can_react {
                                     for emoji_code in &quick_reacts {
                                         let glyph = emoji_display(emoji_code);
-                                        if ui
-                                            .add(egui::Button::new(
+                                        let tex = reaction_emoji_texture(
+                                            state,
+                                            images,
+                                            ctx,
+                                            cmd_tx,
+                                            emoji_code,
+                                        );
+                                        let resp = if let Some(tex) = tex {
+                                            ui.add(egui::Button::image(
+                                                egui::load::SizedTexture::new(
+                                                    tex,
+                                                    egui::vec2(16.0, 16.0),
+                                                ),
+                                            ))
+                                        } else {
+                                            ui.add(egui::Button::new(
                                                 egui::RichText::new(&glyph).size(14.0),
                                             ))
+                                        };
+                                        if resp
                                             .on_hover_text(tr_fmt!(
                                                 "Reager med {}",
                                                 "React with {}",
@@ -10010,7 +10441,7 @@ fn render_message_ex(
 
     if picking {
         let clip = ui.clip_rect();
-        let screen = ctx.screen_rect();
+        let screen = ctx.content_rect();
         let x = (clip.right() - 24.0).clamp(screen.left() + 360.0, screen.right() - 8.0);
         let y = (msg_rect.top() + 26.0).clamp(
             screen.top() + 60.0,
@@ -10433,11 +10864,10 @@ impl SharkordApp {
         } else if self.tray_pending_hide {
             self.tray_pending_hide = false;
             self.window_hidden = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            crate::tray::hide_main_window();
         }
         if show {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            crate::tray::show_main_window();
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             self.window_hidden = false;
             self.tray_pending_hide = false;
@@ -10493,7 +10923,7 @@ impl SharkordApp {
             && self.tray.is_some()
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            crate::tray::hide_main_window();
             self.window_hidden = true;
         }
         if !minimized {
@@ -10501,7 +10931,7 @@ impl SharkordApp {
         } else if !self.tray_minimized_latched {
             self.tray_minimized_latched = true;
             if self.config.prefs.minimize_to_tray && self.tray.is_some() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                crate::tray::hide_main_window();
                 self.window_hidden = true;
                 self.tray_pending_hide = false;
             }
@@ -10585,8 +11015,15 @@ impl SharkordApp {
 }
 
 impl eframe::App for SharkordApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx_owned = ui.ctx().clone();
+        let ctx: &egui::Context = &ctx_owned;
         self.handle_tray_and_window(ctx);
+        // One automatic, quiet update check per run; a newer release shows a banner.
+        if !self.update_check_started {
+            self.update_check_started = true;
+            let _ = self.cmd_tx.send(UiCommand::CheckUpdate { automatic: true });
+        }
         // Take the newest video frame per stream. The engine overwrites older
         // frames in this map, so a slow UI never builds up a frame queue.
         let ready = crate::voice_engine::take_frames(&self.pending_frames);
@@ -10622,7 +11059,7 @@ impl eframe::App for SharkordApp {
         }
 
         // In-app keyboard shortcuts (work while the window has focus).
-        if self.config.prefs.hotkeys_enabled && !ctx.wants_keyboard_input() {
+        if self.config.prefs.hotkeys_enabled && !ctx.egui_wants_keyboard_input() {
             if let Some(state) = self.state.as_mut() {
                 // A call running in another tab or device can only be changed
                 // there, so the hotkeys leave the hidden pending choices alone.
@@ -10641,6 +11078,7 @@ impl eframe::App for SharkordApp {
                             own.mic_muted,
                             own.sound_muted,
                             own.server_muted,
+                            &mut state.deafen_restores_mic,
                             &self.config.prefs,
                         );
                     } else if combo_matches(ctx, &self.config.prefs.hotkey_toggle_sound) {
@@ -10669,9 +11107,11 @@ impl eframe::App for SharkordApp {
                             state.pending_mic_muted,
                             state.pending_sound_muted,
                             false,
+                            &mut state.deafen_restores_mic,
                             &self.config.prefs,
                         ) {
                             state.pending_mic_muted = next.0;
+                            state.pending_sound_muted = next.1;
                         }
                     }
                     if combo_matches(ctx, &self.config.prefs.hotkey_toggle_sound) {
@@ -10720,6 +11160,9 @@ impl eframe::App for SharkordApp {
                 let _ = self.cmd_tx.send(UiCommand::SetMicFilters(mic_filters_from_prefs(
                     &self.config.prefs,
                 )));
+                let _ = self
+                    .cmd_tx
+                    .send(UiCommand::SetAdaptiveBitrate(self.config.prefs.adaptive_bitrate));
             }
         }
 
@@ -10761,7 +11204,7 @@ impl eframe::App for SharkordApp {
         }
 
         if self.state.is_some() {
-            self.ui_session(ctx);
+            self.ui_session(ui);
             let cmd_tx = self.cmd_tx.clone();
             if let Some(state) = self.state.as_mut() {
                 if state.plugin_ui.panel.is_some() {
@@ -10781,7 +11224,7 @@ impl eframe::App for SharkordApp {
                 }
             }
         } else {
-            egui::CentralPanel::default().show(ctx, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 self.ui_connect(ui);
             });
         }
@@ -11094,11 +11537,197 @@ mod sound_toggle_tests {
     }
 
     #[test]
-    fn mic_cannot_be_unmuted_while_deafened_or_server_muted() {
-        assert_eq!(next_mic_state(true, true, false), None);
-        assert_eq!(next_mic_state(true, false, true), None);
-        assert_eq!(next_mic_state(true, false, false), Some((false, false)));
-        assert_eq!(next_mic_state(false, false, false), Some((true, false)));
+    fn unmuting_the_mic_while_deafened_turns_both_on() {
+        // Deafen muted the microphone and set the restore memory; clicking
+        // unmute on the mic must lift both the mic mute and the deafen.
+        let mut restore = true;
+        assert_eq!(
+            next_mic_state(true, true, false, &mut restore),
+            Some((false, false))
+        );
+        assert!(!restore, "nothing left to restore on a later undeafen");
+        // Deafening again afterwards mutes the mic again, like before.
+        let (mic, sound) = next_sound_state(false, false, false, &mut restore);
+        assert!(mic && sound && restore);
+    }
+
+    #[test]
+    fn mic_toggle_keeps_deafen_and_respects_moderator_mute() {
+        let mut restore = false;
+        // Muting the mic while deafened keeps the sound muted.
+        assert_eq!(
+            next_mic_state(false, true, false, &mut restore),
+            Some((true, true))
+        );
+        // A moderator mute cannot be lifted.
+        assert_eq!(next_mic_state(true, true, true, &mut restore), None);
+        assert_eq!(next_mic_state(true, false, true, &mut restore), None);
+        assert_eq!(
+            next_mic_state(true, false, false, &mut restore),
+            Some((false, false))
+        );
+        assert_eq!(
+            next_mic_state(false, false, false, &mut restore),
+            Some((true, false))
+        );
+    }
+
+    #[test]
+    fn mic_button_is_locked_only_by_a_moderator_mute() {
+        assert!(mic_button_policy(true, true, false).0);
+        assert!(mic_button_policy(false, true, false).0);
+        assert!(mic_button_policy(true, false, false).0);
+        assert!(mic_button_policy(false, false, false).0);
+        assert!(!mic_button_policy(true, true, true).0);
+        assert!(!mic_button_policy(false, false, true).0);
+        assert_eq!(
+            mic_button_policy(true, true, false).1,
+            tr!("Slå mikrofon og lyd til", "Unmute microphone and sound")
+        );
+        assert_eq!(
+            mic_button_policy(true, true, true).1,
+            tr!("Du er muted af en moderator", "You are muted by a moderator")
+        );
+    }
+}
+
+#[cfg(test)]
+mod mic_button_tests {
+    use super::*;
+    use sharkord_core::state::VoiceUserState;
+
+    /// Render the joined voice view (floating call bar) at 1000x700, click the
+    /// microphone button in the call bar and return the
+    /// `(mic_muted, sound_muted)` the UI sent to the worker, if any.
+    fn click_call_bar_mic(
+        mic_muted: bool,
+        sound_muted: bool,
+        server_muted: bool,
+        restore_before: bool,
+    ) -> (Option<(bool, bool)>, bool) {
+        let join = JoinData {
+            own_user_id: 1,
+            ..Default::default()
+        };
+        let mut state = SessionState::from_join(
+            join,
+            "https://chat.example".to_string(),
+            "token".to_string(),
+            Prefs::default(),
+        );
+        state.permissions = vec!["*".to_string()];
+        state.local_voice_channel = Some(10);
+        state.voice_users.insert(
+            10,
+            HashMap::from([(
+                1,
+                VoiceUserState {
+                    mic_muted,
+                    sound_muted,
+                    server_muted,
+                    ..Default::default()
+                },
+            )]),
+        );
+        state.prefs.always_show_voice_controls = true;
+        state.deafen_restores_mic = restore_before;
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut images = ImageCache::new();
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0));
+        // Same layout as the floating call bar in render_voice_view: a 70 px
+        // bottom strip, with the controls card and hang-up button centred.
+        let bar_w = 6.0
+            + 32.0
+            + 8.0
+            + 32.0
+            + 8.0
+            + 2.0
+            + 8.0
+            + 32.0
+            + 8.0
+            + 32.0
+            + 6.0
+            + 8.0
+            + 2.0
+            + 8.0
+            + 32.0;
+        let total_w = bar_w + 8.0 + 44.0;
+        let strip = egui::Rect::from_min_size(egui::pos2(0.0, 630.0), egui::vec2(1000.0, 70.0));
+        let bar = egui::Rect::from_min_size(
+            egui::pos2(
+                (strip.center().x - total_w / 2.0).round(),
+                (strip.center().y - 46.0 / 2.0).round(),
+            ),
+            egui::vec2(bar_w, 46.0),
+        );
+        let pos = egui::pos2(
+            bar.left() + 6.0 + 16.0,
+            bar.top() + (46.0 - 32.0) / 2.0 + 16.0,
+        );
+        for frame in 0..5 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            input.events.push(egui::Event::PointerMoved(pos));
+            if frame == 1 {
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+            if frame == 2 {
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+            let _ = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        render_voice_view(ui, &mut state, 10, &cmd_tx, &mut images);
+                    });
+            });
+        }
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if let UiCommand::UpdateVoiceState {
+                mic_muted,
+                sound_muted,
+                ..
+            } = cmd
+            {
+                return (
+                    Some((mic_muted, sound_muted)),
+                    state.deafen_restores_mic,
+                );
+            }
+        }
+        (None, state.deafen_restores_mic)
+    }
+
+    #[test]
+    fn mic_button_while_deafened_unmutes_mic_and_sound() {
+        let (sent, restore) = click_call_bar_mic(true, true, false, true);
+        assert_eq!(
+            sent,
+            Some((false, false)),
+            "one click on the muted mic while deafened turns both back on"
+        );
+        assert!(!restore, "the undeafen-restores-mic memory is cleared");
+        let (sent, _) = click_call_bar_mic(false, true, false, false);
+        assert_eq!(
+            sent,
+            Some((true, true)),
+            "muting the mic while deafened keeps the sound muted"
+        );
+        let (sent, _) = click_call_bar_mic(true, true, true, false);
+        assert_eq!(sent, None, "a moderator mute still locks the mic button");
     }
 }
 
@@ -11318,10 +11947,8 @@ mod notification_tests {
 mod embed_hover_tests {
     use super::*;
 
-    /// Renders one message with an OpenGraph link preview in a headless egui
-    /// context, moves the pointer to `pointer` and returns the hovered message id.
-    fn hovered_message_at(pointer: egui::Pos2) -> Option<i64> {
-        let message = Message {
+    fn embed_message() -> Message {
+        Message {
             id: 7,
             channel_id: 1,
             user_id: Some(1),
@@ -11335,7 +11962,17 @@ mod embed_hover_tests {
                 "siteName": "Sharkord"
             }])),
             ..Default::default()
-        };
+        }
+    }
+
+    /// Renders one message in a headless egui context, moves the pointer to
+    /// `pointer`, optionally covers the pane with a foreground area, and
+    /// returns the hovered message id and the toolbar rect (when it is shown).
+    fn hover_state(
+        message: &Message,
+        pointer: egui::Pos2,
+        cover: Option<egui::Rect>,
+    ) -> (Option<i64>, Option<egui::Rect>) {
         let users: HashMap<i64, User> = HashMap::new();
         let (cmd_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0));
@@ -11358,11 +11995,13 @@ mod embed_hover_tests {
                 ..Default::default()
             };
             input.events.push(egui::Event::PointerMoved(pointer));
-            let _ = ctx.run(input, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = ctx.run_ui(input, |ui| {
+                let ctx_owned = ui.ctx().clone();
+                let ctx: &egui::Context = &ctx_owned;
+                egui::CentralPanel::default().show(ui, |ui| {
                     render_message_ex(
                         ui,
-                        &message,
+                        message,
                         &users,
                         &mut state,
                         ctx,
@@ -11371,20 +12010,200 @@ mod embed_hover_tests {
                         false,
                     );
                 });
+                if let Some(rect) = cover {
+                    egui::Area::new(egui::Id::new("test_cover"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(rect.min)
+                        .show(ctx, |ui| {
+                            ui.allocate_response(rect.size(), egui::Sense::click());
+                        });
+                }
             });
         }
-        state.hovered_message
+        let toolbar = ctx.memory(|m| m.area_rect(egui::Id::new(("msg_actions", 7))));
+        (state.hovered_message, toolbar)
+    }
+
+    fn hover_state_at(pointer: egui::Pos2) -> (Option<i64>, Option<egui::Rect>) {
+        hover_state(&embed_message(), pointer, None)
+    }
+
+    fn hovered_message_at(pointer: egui::Pos2) -> Option<i64> {
+        hover_state_at(pointer).0
     }
 
     #[test]
     fn the_action_toolbar_shows_over_a_link_preview_embed() {
         // Headless 1000x700 layout: the OpenGraph card covers roughly
-        // x 60..307, y 50..139 in the message column. The card senses clicks,
+        // x 60..277, y 50..139 in the message column. The card senses clicks,
         // which makes the row's hovered() false there.
         assert_eq!(hovered_message_at(egui::pos2(180.0, 100.0)), Some(7));
         // Plain text at the top of the message column still works.
         assert_eq!(hovered_message_at(egui::pos2(120.0, 28.0)), Some(7));
         // Empty space below the message must not activate the toolbar.
         assert_eq!(hovered_message_at(egui::pos2(180.0, 300.0)), None);
+    }
+
+    #[test]
+    fn the_action_toolbar_opens_right_of_the_embed_and_across_the_row() {
+        // To the right of the embed card, on the same row: the row owns the
+        // whole column width, so the toolbar must open there too.
+        let (hovered, toolbar) = hover_state_at(egui::pos2(600.0, 100.0));
+        assert_eq!(hovered, Some(7));
+        let toolbar = toolbar.expect("toolbar right of embed");
+        // The toolbar sits right next to the embed card (which ends just past
+        // x 277), not at the far right edge of the 1000 px pane.
+        assert!(
+            toolbar.left() > 277.0 && toolbar.left() <= 300.0,
+            "toolbar not next to embed: {toolbar:?}"
+        );
+        // Same placement when the pointer is on the embed itself.
+        let (hovered, on_embed) = hover_state_at(egui::pos2(180.0, 100.0));
+        assert_eq!(hovered, Some(7));
+        assert_eq!(on_embed.map(|r| r.left()), Some(toolbar.left()));
+        // Far right of the row is still the same message row.
+        assert_eq!(hovered_message_at(egui::pos2(900.0, 100.0)), Some(7));
+        // Below the row is still empty space.
+        assert_eq!(hovered_message_at(egui::pos2(600.0, 300.0)), None);
+        assert_eq!(hovered_message_at(egui::pos2(180.0, 300.0)), None);
+    }
+
+    #[test]
+    fn the_action_toolbar_hides_when_another_layer_covers_the_row() {
+        // An open dialog or popup (a foreground area) over the message
+        // suppresses the hover toolbar; the uncovered part of the row still
+        // opens it.
+        let cover = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(700.0, 200.0));
+        let msg = embed_message();
+        // The area rect stays in memory after the toolbar stops drawing, so
+        // only the hover state is checked here.
+        let (hovered, _) = hover_state(&msg, egui::pos2(180.0, 100.0), Some(cover));
+        assert_eq!(hovered, None);
+        assert_eq!(
+            hover_state(&msg, egui::pos2(900.0, 100.0), Some(cover)).0,
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn the_action_toolbar_stays_inside_the_pane_on_a_full_width_message() {
+        // A wrapped, long message fills the column. The toolbar may not stick
+        // out past the right edge (1000 - 6 px margin) of the pane.
+        let mut msg = embed_message();
+        msg.metadata = None;
+        msg.content = Some("hej ".repeat(300));
+        let (hovered, toolbar) = hover_state(&msg, egui::pos2(500.0, 20.0), None);
+        assert_eq!(hovered, Some(7));
+        let toolbar = toolbar.expect("toolbar on full-width row");
+        assert!(
+            toolbar.right() <= 994.5 && toolbar.right() >= 990.0,
+            "toolbar not clamped to the pane edge: {toolbar:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod reaction_emoji_tests {
+    use super::*;
+
+    #[test]
+    fn native_emoji_glyph_resolves_shortcodes_and_raw_glyphs() {
+        assert_eq!(native_emoji_glyph("joy").as_deref(), Some("😂"));
+        assert_eq!(native_emoji_glyph("grinning").as_deref(), Some("😀"));
+        assert_eq!(native_emoji_glyph("😂").as_deref(), Some("😂"));
+        assert_eq!(native_emoji_glyph("❤️").as_deref(), Some("❤️"));
+        assert_eq!(native_emoji_glyph("+1").as_deref(), Some("👍"));
+        assert_eq!(native_emoji_glyph("thumbsup").as_deref(), Some("👍"));
+        assert_eq!(native_emoji_glyph("thumbs_down").as_deref(), Some("👎"));
+        assert_eq!(native_emoji_glyph("finnes_ikke"), None);
+        assert_eq!(native_emoji_glyph(""), None);
+    }
+
+    #[test]
+    fn emoji_display_falls_back_to_code_for_unknown_shortcodes() {
+        assert_eq!(emoji_display("joy"), "😂");
+        assert_eq!(emoji_display("😂"), "😂");
+        assert_eq!(emoji_display("finnes_ikke"), ":finnes_ikke:");
+    }
+
+    /// The reaction chip must draw native emoji with the same colour texture
+    /// as the picker; before, it fell back to egui's white outline glyph.
+    #[test]
+    fn reaction_chip_uses_the_colour_emoji_texture() {
+        let message = Message {
+            id: 7,
+            channel_id: 1,
+            user_id: Some(1),
+            content: Some("<p>hej</p>".to_string()),
+            created_at: 1_700_000_000_000,
+            reactions: vec![serde_json::json!({ "emoji": "joy", "userId": 1 })],
+            ..Default::default()
+        };
+        let users: HashMap<i64, User> = HashMap::new();
+        let (cmd_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0));
+        let ctx = egui::Context::default();
+        let join = JoinData {
+            own_user_id: 1,
+            ..Default::default()
+        };
+        let mut state = SessionState::from_join(
+            join,
+            "https://chat.example".to_string(),
+            "token".to_string(),
+            Prefs::default(),
+        );
+        state.permissions = vec!["*".to_string()];
+        let mut images = ImageCache::new();
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        input.events.push(egui::Event::PointerMoved(egui::pos2(120.0, 28.0)));
+        let _ = ctx.run_ui(input, |ui| {
+            let ctx_owned = ui.ctx().clone();
+            let ctx: &egui::Context = &ctx_owned;
+            egui::CentralPanel::default().show(ui, |ui| {
+                render_message_ex(
+                    ui,
+                    &message,
+                    &users,
+                    &mut state,
+                    ctx,
+                    &cmd_tx,
+                    &mut images,
+                    false,
+                );
+            });
+        });
+        assert!(images.has_color_emoji_texture("😂"));
+    }
+
+    /// A custom server emoji with the same name as a native one ("fire") must
+    /// never be drawn as the native emoji, even before its image has loaded.
+    #[test]
+    fn custom_emoji_wins_over_a_native_emoji_with_the_same_name() {
+        let ctx = egui::Context::default();
+        let (cmd_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut images = ImageCache::new();
+        let join = JoinData {
+            own_user_id: 1,
+            ..Default::default()
+        };
+        let mut state = SessionState::from_join(
+            join,
+            "https://chat.example".to_string(),
+            "token".to_string(),
+            Prefs::default(),
+        );
+        state.emojis = vec![serde_json::json!({
+            "name": "fire",
+            "file": { "name": "fire.png" }
+        })];
+        assert_eq!(
+            reaction_emoji_texture(&state, &mut images, &ctx, &cmd_tx, "fire"),
+            None
+        );
+        assert!(!images.has_color_emoji_texture("🔥"));
     }
 }

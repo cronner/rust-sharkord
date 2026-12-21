@@ -181,6 +181,23 @@ pub fn send_message_input_full(
     input
 }
 
+/// Build `messages.send` input with uploaded file ids from `POST /upload`.
+/// The server expects `files` as an array of file ids.
+pub fn send_message_input_with_files(
+    channel_id: i64,
+    text: &str,
+    reply_to_message_id: Option<i64>,
+    parent_message_id: Option<i64>,
+    files: &[String],
+) -> Value {
+    let mut input =
+        send_message_input_full(channel_id, text, reply_to_message_id, parent_message_id);
+    if !files.is_empty() {
+        input["files"] = json!(files);
+    }
+    input
+}
+
 pub fn get_thread_input(parent_message_id: i64) -> Value {
     json!({ "parentMessageId": parent_message_id })
 }
@@ -297,6 +314,17 @@ mod tests {
         let input = edit_message_input(7, "ny tekst");
         assert_eq!(input["messageId"], 7);
         assert!(input["content"].as_str().unwrap().contains("ny tekst"));
+    }
+
+    #[test]
+    fn send_message_input_with_files_sets_file_ids() {
+        let input = send_message_input_with_files(5, "", None, None, &["file-id-1".to_string()]);
+        assert_eq!(input["channelId"], 5);
+        assert_eq!(input["files"], json!(["file-id-1"]));
+        assert_eq!(input["content"], "");
+        let plain = send_message_input_with_files(5, "hej", Some(2), None, &[]);
+        assert_eq!(plain["files"], json!([]));
+        assert_eq!(plain["replyToMessageId"], 2);
     }
 
     #[test]
