@@ -382,11 +382,16 @@ pub fn save(config: &StoredConfig) {
     };
     // Write to a temporary file first so a crash cannot leave a half config.
     let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, text).is_ok() {
-        if std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&path);
-            let _ = std::fs::rename(&tmp, &path);
-        }
+    if let Err(e) = std::fs::write(&tmp, text) {
+        eprintln!("sharkord: kunne ikke skrive {}: {e}", tmp.display());
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    // On Windows, rename replaces an existing file (MOVEFILE_REPLACE_EXISTING),
+    // so the old config is never removed before the new one is in place.
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        eprintln!("sharkord: kunne ikke gemme config: {e}");
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
