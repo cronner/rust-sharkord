@@ -1304,13 +1304,17 @@ impl SharkordApp {
         if self.loading || self.state.is_some() {
             return;
         }
-        // Prefer the saved (normalized) server address; fall back to the field.
-        let base_url = if self.config.base_url.trim().is_empty() {
-            self.base_url.trim().to_string()
-        } else {
-            self.config.base_url.trim().to_string()
-        };
+        // The saved token belongs only to the server it was issued for. Never
+        // fall back to the address typed in the form, or the token would be
+        // sent to a server the user has not logged in to.
+        let base_url = self.config.base_url.trim().to_string();
         if base_url.is_empty() {
+            return;
+        }
+        if !self.config.token_base_url.is_empty()
+            && sharkord_core::url::normalize_base_url(&self.config.token_base_url)
+                != sharkord_core::url::normalize_base_url(&base_url)
+        {
             return;
         }
         self.loading = true;
