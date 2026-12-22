@@ -827,6 +827,9 @@ impl ClientState {
                 if let Some(name) = settings.get("name").and_then(Value::as_str) {
                     self.server_name = name.to_string();
                 }
+                // The event carries the full public settings. The logo is not
+                // part of it; the client reloads /info for that.
+                self.public_settings = settings.clone();
             }
             SessionEvent::VoiceUserJoined {
                 channel_id,
@@ -1037,6 +1040,14 @@ mod tests {
             SubscriptionKind::ServerSettings.map(json!({ "name": "Nyt navn" })),
             Some(SessionEvent::ServerSettingsUpdated(_))
         ));
+        // Server settings updates replace the public settings snapshot too.
+        let mut state = ClientState::default();
+        state.apply(SessionEvent::ServerSettingsUpdated(json!({
+            "name": "Nyt navn",
+            "allowRecoveryCodes": false
+        })));
+        assert_eq!(state.server_name, "Nyt navn");
+        assert_eq!(state.public_settings["allowRecoveryCodes"], json!(false));
         assert!(matches!(
             SubscriptionKind::CategoryDelete.map(json!(4)),
             Some(SessionEvent::CategoryDeleted(4))

@@ -21,6 +21,21 @@ pub enum UiCommand {
         server_password: Option<String>,
         saved_token: Option<String>,
     },
+    /// Connect with a token obtained just before (login, password reset or the
+    /// server-password step), skipping the saved-token server check.
+    ConnectWithToken {
+        base_url: String,
+        token: String,
+        server_password: Option<String>,
+        recovery_code: Option<String>,
+    },
+    /// Reset a forgotten password with a recovery or reset code, then sign in.
+    ResetPassword {
+        base_url: String,
+        identity: String,
+        code: String,
+        password: String,
+    },
     SelectChannel {
         channel_id: i64,
     },
@@ -100,6 +115,13 @@ pub enum UiCommand {
         path: String,
         input: Option<Value>,
         ok: String,
+    },
+    /// Generic tRPC mutation whose returned data is routed back by `key`
+    /// (for actions that return a value, such as new recovery codes).
+    RpcMutateForData {
+        key: String,
+        path: String,
+        input: Option<Value>,
     },
     /// Upload an avatar/banner (`kind` = "avatar" | "banner"); `file_path = None` removes it.
     UploadProfileImage {
@@ -192,6 +214,8 @@ pub enum UiEvent {
         base_url: String,
         token: String,
         logo: Option<Value>,
+        /// Recovery code issued to a new account or after a password reset.
+        recovery_code: Option<String>,
     },
     ConnectError {
         message: String,
@@ -201,6 +225,8 @@ pub enum UiEvent {
     NeedsServerPassword {
         base_url: String,
         token: String,
+        /// Recovery code waiting to be shown after the server password step.
+        recovery_code: Option<String>,
     },
     Messages {
         channel_id: i64,
@@ -362,6 +388,7 @@ async fn do_connect(
     saved_token: Option<String>,
 ) -> Option<ActiveSession> {
     let base = sharkord_core::url::normalize_base_url(&base_url);
+    let mut recovery_code: Option<String> = None;
 
     let token = match saved_token {
         Some(t) if !t.is_empty() => {
@@ -382,8 +409,11 @@ async fn do_connect(
             }
             t
         }
-        _ => match http::login(&base, &identity, &password, Some(&invite)).await {
-            Ok(t) => t,
+        _ => match http::login_full(&base, &identity, &password, Some(&invite)).await {
+            Ok(ok) => {
+                recovery_code = ok.recovery_code;
+                ok.token
+            }
             Err(e) => {
                 let text = e.to_string();
                 let _ = ev.send(UiEvent::ConnectError {
@@ -395,6 +425,18 @@ async fn do_connect(
         },
     };
 
+    connect_with_token(ev, base, token, server_password, recovery_code).await
+}
+
+/// Open a session with an already obtained token. A recovery code issued by the
+/// login or reset response is passed on to the UI so it can be shown once.
+async fn connect_with_token(
+    ev: &UiSender,
+    base: String,
+    token: String,
+    server_password: Option<String>,
+    recovery_code: Option<String>,
+) -> Option<ActiveSession> {
     match Session::connect(&base, &token, server_password.as_deref(), "en").await {
         Ok((session, events, closed)) => {
             let join = session.join.clone();
@@ -404,11 +446,16 @@ async fn do_connect(
                 base_url: base,
                 token,
                 logo,
+                recovery_code,
             });
             Some((session, events, closed))
         }
         Err(NetError::Core(sharkord_core::CoreError::NeedsServerPassword { .. })) => {
-            let _ = ev.send(UiEvent::NeedsServerPassword { base_url: base, token });
+            let _ = ev.send(UiEvent::NeedsServerPassword {
+                base_url: base,
+                token,
+                recovery_code,
+            });
             None
         }
         Err(e) => {
@@ -791,6 +838,52 @@ async fn worker_main(
                             closed = Some(c);
                         }
                     }
+                    UiCommand::ConnectWithToken { base_url, token, server_password, recovery_code } => {
+                        session = None;
+                        events = None;
+                        closed = None;
+                        let base = sharkord_core::url::normalize_base_url(&base_url);
+                        if let Some((s, e, c)) =
+                            connect_with_token(ev_tx, base, token, server_password, recovery_code)
+                                .await
+                        {
+                            session = Some(s);
+                            events = Some(e);
+                            closed = Some(c);
+                        }
+                    }
+                    UiCommand::ResetPassword { base_url, identity, code, password } => {
+                        session = None;
+                        events = None;
+                        closed = None;
+                        let base = sharkord_core::url::normalize_base_url(&base_url);
+                        match http::reset_password(&base, &identity, &code, &password).await {
+                            Ok(ok) => {
+                                if let Some((s, e, c)) = connect_with_token(
+                                    ev_tx,
+                                    base,
+                                    ok.token,
+                                    None,
+                                    ok.recovery_code,
+                                )
+                                .await
+                                {
+                                    session = Some(s);
+                                    events = Some(e);
+                                    closed = Some(c);
+                                }
+                            }
+                            Err(e) => {
+                                // The reset error is shown as-is on the login
+                                // screen; it must not be mistaken for a failed
+                                // saved-token login.
+                                let _ = ev_tx.send(UiEvent::ConnectError {
+                                    auth_failed: false,
+                                    message: e.to_string(),
+                                });
+                            }
+                        }
+                    }
                     UiCommand::SelectChannel { channel_id } => {
                         if let Some(s) = session.as_ref() {
                             let trpc = s.trpc().clone();
@@ -922,6 +1015,14 @@ async fn worker_main(
                                         noise_gate_threshold_db: prefs.noise_gate_threshold_db as f32,
                                         auto_gain_control: prefs.auto_gain_control,
                                     };
+                                    let voice_options = voice_engine::VoiceOptions {
+                                        mic_bitrate_kbps: prefs.microphone_bitrate_kbps,
+                                        stereo_input: prefs.stereo_input,
+                                        screen_audio_bitrate_kbps: prefs.screen_audio_bitrate_kbps,
+                                        screen_degradation: voice_engine::ScreenDegradation::from_pref(
+                                            &prefs.screen_degradation,
+                                        ),
+                                    };
                                     match voice_engine::spawn_with_state(
                                         s.trpc().clone(),
                                         s.join.own_user_id,
@@ -931,6 +1032,7 @@ async fn worker_main(
                                         Some(prefs.playback_id).filter(|v| !v.is_empty()),
                                         prefs.hardware_acceleration,
                                         prefs.adaptive_bitrate,
+                                        voice_options,
                                         mic_filters,
                                         mic_muted,
                                         sound_muted,
@@ -1359,6 +1461,30 @@ async fn worker_main(
                                     });
                                 }
                             }
+                        } else {
+                            let _ = ev_tx.send(UiEvent::RpcError {
+                                key,
+                                error: tr!("ikke forbundet", "not connected").to_string(),
+                            });
+                        }
+                    }
+                    UiCommand::RpcMutateForData { key, path, input } => {
+                        if let Some(s) = session.as_ref() {
+                            let trpc = s.trpc().clone();
+                            let ev_tx = ev_tx.clone();
+                            tokio::spawn(async move {
+                                match trpc.mutate(&path, input).await {
+                                    Ok(value) => {
+                                        let _ = ev_tx.send(UiEvent::RpcData { key, value });
+                                    }
+                                    Err(e) => {
+                                        let _ = ev_tx.send(UiEvent::RpcError {
+                                            key,
+                                            error: e.to_string(),
+                                        });
+                                    }
+                                }
+                            });
                         } else {
                             let _ = ev_tx.send(UiEvent::RpcError {
                                 key,

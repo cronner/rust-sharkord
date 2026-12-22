@@ -37,6 +37,19 @@ pub struct Prefs {
     /// Lower the video bitrate automatically when the viewers' network cannot
     /// carry the chosen quality. On by default.
     pub adaptive_bitrate: bool,
+    /// Bitrate for the microphone Opus encoder, in kbit/s (one of
+    /// `AUDIO_BITRATES_KBPS`). 128 is the default.
+    pub microphone_bitrate_kbps: u32,
+    /// Send the microphone as stereo (two channels). Off by default; only
+    /// useful for a stereo source such as a mixer or a two-channel interface.
+    pub stereo_input: bool,
+    /// Bitrate for the Opus encoder used for shared screen sound, in kbit/s.
+    pub screen_audio_bitrate_kbps: u32,
+    /// What to lower first when the viewers' bandwidth is low: `"auto"`,
+    /// `"balanced"`, `"framerate"` (keep fps, lower resolution) or
+    /// `"resolution"` (keep resolution, lower fps). Only used together with
+    /// `adaptive_bitrate`.
+    pub screen_degradation: String,
     // Hotkeys
     pub hotkeys_enabled: bool,
     pub hotkey_toggle_mic: String,
@@ -115,6 +128,10 @@ impl Default for Prefs {
             screen_cursor: "always".to_string(),
             screen_optimize: "detail".to_string(),
             adaptive_bitrate: true,
+            microphone_bitrate_kbps: 128,
+            stereo_input: false,
+            screen_audio_bitrate_kbps: 128,
+            screen_degradation: "auto".to_string(),
             hotkeys_enabled: false,
             hotkey_toggle_mic: String::new(),
             hotkey_toggle_sound: String::new(),
@@ -153,6 +170,19 @@ impl Default for Prefs {
             last_voice_channel_id: None,
         }
     }
+}
+
+/// Bitrates in kbit/s offered for voice audio (microphone and screen sound),
+/// the same choices as the web client.
+pub const AUDIO_BITRATES_KBPS: [u32; 6] = [64, 96, 128, 192, 256, 320];
+
+/// Clamp a stored audio bitrate to the nearest choice in `AUDIO_BITRATES_KBPS`.
+pub fn audio_bitrate_kbps(value: u32) -> u32 {
+    AUDIO_BITRATES_KBPS
+        .iter()
+        .copied()
+        .min_by_key(|k| k.abs_diff(value))
+        .unwrap_or(128)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -458,6 +488,34 @@ mod compat_tests {
         let off: StoredConfig = serde_json::from_str(r#"{"prefs":{"adaptive_bitrate":false}}"#)
             .expect("explicit adaptive_bitrate loads");
         assert!(!off.prefs.adaptive_bitrate);
+    }
+
+    #[test]
+    fn audio_and_degradation_prefs_default_and_roundtrip() {
+        let defaults: StoredConfig =
+            serde_json::from_str(r#"{"prefs":{}}"#).expect("prefs defaults load");
+        assert_eq!(defaults.prefs.microphone_bitrate_kbps, 128);
+        assert!(!defaults.prefs.stereo_input);
+        assert_eq!(defaults.prefs.screen_audio_bitrate_kbps, 128);
+        assert_eq!(defaults.prefs.screen_degradation, "auto");
+
+        let custom: StoredConfig = serde_json::from_str(
+            r#"{"prefs":{"microphone_bitrate_kbps":256,"stereo_input":true,"screen_audio_bitrate_kbps":64,"screen_degradation":"framerate"}}"#,
+        )
+        .expect("custom audio prefs load");
+        assert_eq!(custom.prefs.microphone_bitrate_kbps, 256);
+        assert!(custom.prefs.stereo_input);
+        assert_eq!(custom.prefs.screen_audio_bitrate_kbps, 64);
+        assert_eq!(custom.prefs.screen_degradation, "framerate");
+    }
+
+    #[test]
+    fn audio_bitrate_is_clamped_to_offered_choices() {
+        assert_eq!(audio_bitrate_kbps(128), 128);
+        assert_eq!(audio_bitrate_kbps(0), 64);
+        assert_eq!(audio_bitrate_kbps(70), 64);
+        assert_eq!(audio_bitrate_kbps(180), 192);
+        assert_eq!(audio_bitrate_kbps(9999), 320);
     }
 
     #[test]

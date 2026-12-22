@@ -403,14 +403,16 @@ struct FrameEncoder {
 }
 
 impl FrameEncoder {
-    fn new(tx: Sender<Vec<u8>>) -> Result<Self, String> {
+    fn new(tx: Sender<Vec<u8>>, bitrate_bps: u32) -> Result<Self, String> {
         let mut encoder = opus::Encoder::new(
             SAMPLE_RATE,
             opus::Channels::Mono,
             opus::Application::Audio,
         )
         .map_err(|e| tr_fmt!("opus-koder: {e}", "Opus encoder: {e}"))?;
-        let _ = encoder.set_bitrate(opus::Bitrate::Bits(64_000));
+        let _ = encoder.set_bitrate(opus::Bitrate::Bits(
+            bitrate_bps.clamp(16_000, 320_000) as i32,
+        ));
         let _ = encoder.set_inband_fec(false);
         let _ = encoder.set_dtx(false);
         Ok(FrameEncoder {
@@ -446,6 +448,7 @@ fn capture_thread(
     pid: Option<u32>,
     stop: Arc<AtomicBool>,
     tx: Sender<Vec<u8>>,
+    bitrate_bps: u32,
     ready: Sender<Result<(), String>>,
 ) {
     unsafe {
@@ -548,7 +551,7 @@ fn capture_thread(
             return;
         }
 
-        let mut encoder = match FrameEncoder::new(tx.clone()) {
+        let mut encoder = match FrameEncoder::new(tx.clone(), bitrate_bps) {
             Ok(e) => e,
             Err(_) => {
                 let _ = client.Stop();
@@ -637,16 +640,18 @@ fn capture_thread(
 /// * `pid == Some(p)`: only the process tree of `p`.
 ///
 /// Encoded Opus packets (20 ms, 48 kHz mono) are sent on `tx`.
+/// `bitrate_bps` is the Opus target bitrate for the stream.
 pub fn start_screen_audio(
     pid: Option<u32>,
     tx: Sender<Vec<u8>>,
+    bitrate_bps: u32,
 ) -> Result<ScreenAudioHandle, String> {
     let stop = Arc::new(AtomicBool::new(false));
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
     let stop_thread = stop.clone();
     let join = thread::Builder::new()
         .name("sharkord-screen-audio".to_string())
-        .spawn(move || capture_thread(pid, stop_thread, tx, ready_tx))
+        .spawn(move || capture_thread(pid, stop_thread, tx, bitrate_bps, ready_tx))
         .map_err(|e| tr_fmt!("kunne ikke starte lydoptagelsestråd: {e}", "could not start audio capture thread: {e}"))?;
 
     match ready_rx.recv_timeout(Duration::from_secs(8)) {
@@ -915,7 +920,7 @@ mod tests {
     fn system_capture_produces_packets() {
         let tone = spawn_tone(Duration::from_secs(2));
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
-        let handle = match start_screen_audio(None, tx) {
+        let handle = match start_screen_audio(None, tx, 128_000) {
             Ok(h) => h,
             Err(e) => {
                 println!("systemlyd ikke tilgængelig i test: {e}");
@@ -942,7 +947,7 @@ mod tests {
             return;
         }
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
-        let handle = match start_screen_audio(Some(std::process::id()), tx) {
+        let handle = match start_screen_audio(Some(std::process::id()), tx, 128_000) {
             Ok(h) => h,
             Err(e) => {
                 println!("proces-loopback ikke tilgængelig i test: {e}");

@@ -1,4 +1,4 @@
-//! Microphone capture and speaker playback with Opus (48 kHz mono).
+//! Microphone capture and speaker playback with Opus (48 kHz mono, or stereo for the microphone).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +12,24 @@ use cpal::{SampleFormat, SampleRate, StreamConfig};
 
 const SAMPLE_RATE: u32 = 48_000;
 const FRAME_SAMPLES: usize = 960; // 20 ms at 48 kHz
+
+/// Opus encoding options for the microphone stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MicEncodeOptions {
+    /// Target bitrate in bits per second (clamped to 64-320 kbit/s).
+    pub bitrate_bps: u32,
+    /// Send two channels when the input device offers them.
+    pub stereo: bool,
+}
+
+impl Default for MicEncodeOptions {
+    fn default() -> Self {
+        MicEncodeOptions {
+            bitrate_bps: 128_000,
+            stereo: false,
+        }
+    }
+}
 
 /// Microphone processing settings applied before Opus encoding.
 #[derive(Debug, Clone, Copy)]
@@ -238,9 +256,29 @@ impl Resampler {
     }
 }
 
-fn choose_input(device: &cpal::Device) -> Result<(SampleFormat, u32, u16), String> {
+fn choose_input(device: &cpal::Device, stereo: bool) -> Result<(SampleFormat, u32, u16), String> {
     if let Ok(ranges) = device.supported_input_configs() {
         let list: Vec<_> = ranges.collect();
+        // With stereo input on, prefer a two-channel f32 source at 48 kHz.
+        if stereo {
+            for r in &list {
+                if r.sample_format() == SampleFormat::F32
+                    && r.channels() == 2
+                    && r.min_sample_rate().0 <= SAMPLE_RATE
+                    && r.max_sample_rate().0 >= SAMPLE_RATE
+                {
+                    return Ok((SampleFormat::F32, SAMPLE_RATE, 2));
+                }
+            }
+            for r in &list {
+                if r.channels() == 2
+                    && r.min_sample_rate().0 <= SAMPLE_RATE
+                    && r.max_sample_rate().0 >= SAMPLE_RATE
+                {
+                    return Ok((r.sample_format(), SAMPLE_RATE, 2));
+                }
+            }
+        }
         // Prefer f32 mono at 48 kHz.
         for r in &list {
             if r.sample_format() == SampleFormat::F32
@@ -276,13 +314,61 @@ fn mic_encode_thread(
     rate: u32,
     filters_shared: Arc<Mutex<MicFilterConfig>>,
     initial_filters: MicFilterConfig,
+    stereo: bool,
 ) {
-    let mut resampler = Resampler::new(rate);
-    let mut filter = MicFilter::new(initial_filters);
-    let mut mono48: Vec<f32> = Vec::new();
+    let mut filter_l = MicFilter::new(initial_filters);
+    let mut filter_r = MicFilter::new(initial_filters);
     let mut frame_buf: Vec<f32> = Vec::new();
+    let mut out = [0u8; 4000];
+    if stereo {
+        // Interleaved stereo: resample and filter each channel on its own.
+        let mut resampler_l = Resampler::new(rate);
+        let mut resampler_r = Resampler::new(rate);
+        let mut left_in: Vec<f32> = Vec::new();
+        let mut right_in: Vec<f32> = Vec::new();
+        let mut left48: Vec<f32> = Vec::new();
+        let mut right48: Vec<f32> = Vec::new();
+        let mut frame = vec![0.0f32; FRAME_SAMPLES * 2];
+        while let Ok(samples) = samples_rx.recv() {
+            left_in.clear();
+            right_in.clear();
+            for pair in samples.chunks_exact(2) {
+                left_in.push(pair[0]);
+                right_in.push(pair[1]);
+            }
+            left48.clear();
+            right48.clear();
+            resampler_l.process(&left_in, &mut left48);
+            resampler_r.process(&right_in, &mut right48);
+            let n = left48.len().min(right48.len());
+            frame_buf.reserve(n * 2);
+            for i in 0..n {
+                frame_buf.push(left48[i]);
+                frame_buf.push(right48[i]);
+            }
+            while frame_buf.len() >= FRAME_SAMPLES * 2 {
+                frame.copy_from_slice(&frame_buf[..FRAME_SAMPLES * 2]);
+                frame_buf.drain(..FRAME_SAMPLES * 2);
+                // UI settings apply live, also during a call.
+                if let Ok(cfg) = filters_shared.lock() {
+                    filter_l.set_config(*cfg);
+                    filter_r.set_config(*cfg);
+                }
+                let (left, right) = frame.split_at_mut(FRAME_SAMPLES);
+                filter_l.process(left);
+                filter_r.process(right);
+                if let Ok(n) = encoder.encode_float(&frame, &mut out) {
+                    if tx.send(out[..n].to_vec()).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    let mut resampler = Resampler::new(rate);
+    let mut mono48: Vec<f32> = Vec::new();
     let mut frame = vec![0.0f32; FRAME_SAMPLES];
-    let mut out = [0u8; 400];
     while let Ok(samples) = samples_rx.recv() {
         mono48.clear();
         resampler.process(&samples, &mut mono48);
@@ -292,9 +378,9 @@ fn mic_encode_thread(
             frame_buf.drain(..FRAME_SAMPLES);
             // UI settings apply live, also during a call.
             if let Ok(cfg) = filters_shared.lock() {
-                filter.set_config(*cfg);
+                filter_l.set_config(*cfg);
             }
-            filter.process(&mut frame);
+            filter_l.process(&mut frame);
             if let Ok(n) = encoder.encode_float(&frame, &mut out) {
                 if tx.send(out[..n].to_vec()).is_err() {
                     return;
@@ -305,11 +391,13 @@ fn mic_encode_thread(
 }
 
 /// Start capturing from the default microphone. Sends Opus packets
-/// (20 ms, 48 kHz mono) on `tx`.
+/// (20 ms, 48 kHz mono, or stereo when `options.stereo` is on and the device
+/// has two channels) on `tx`.
 pub fn start_mic(
     tx: Sender<Vec<u8>>,
     device_name: Option<String>,
     filters: MicFilterConfig,
+    options: MicEncodeOptions,
     initial_muted: bool,
 ) -> Result<MicHandle, String> {
     let muted = Arc::new(AtomicBool::new(initial_muted));
@@ -339,21 +427,25 @@ pub fn start_mic(
                 let _ = ready_tx.send(Err(tr!("ingen mikrofon fundet", "no microphone found").to_string()));
                 return;
             };
-            let (format, rate, channels) = match choose_input(&device) {
+            let (format, rate, channels) = match choose_input(&device, options.stereo) {
                 Ok(v) => v,
                 Err(e) => {
                     let _ = ready_tx.send(Err(e));
                     return;
                 }
             };
-            let encoder = opus::Encoder::new(
-                SAMPLE_RATE,
-                opus::Channels::Mono,
-                opus::Application::Voip,
-            )
+            let encode_stereo = options.stereo && channels >= 2;
+            let opus_channels = if encode_stereo {
+                opus::Channels::Stereo
+            } else {
+                opus::Channels::Mono
+            };
+            let encoder = opus::Encoder::new(SAMPLE_RATE, opus_channels, opus::Application::Voip)
             .map_err(|e| e.to_string())
             .and_then(|mut enc| {
-                let _ = enc.set_bitrate(opus::Bitrate::Bits(40_000));
+                let _ = enc.set_bitrate(opus::Bitrate::Bits(
+                    options.bitrate_bps.clamp(64_000, 320_000) as i32,
+                ));
                 let _ = enc.set_inband_fec(true);
                 let _ = enc.set_dtx(false);
                 Ok(enc)
@@ -371,7 +463,9 @@ pub fn start_mic(
             let (samples_tx, samples_rx) = mpsc::sync_channel::<Vec<f32>>(32);
             let encode_handle = match thread::Builder::new()
                 .name("sharkord-mic-encode".to_string())
-                .spawn(move || mic_encode_thread(samples_rx, tx, encoder, rate, filters_cb, filters))
+                .spawn(move || {
+                    mic_encode_thread(samples_rx, tx, encoder, rate, filters_cb, filters, encode_stereo)
+                })
             {
                 Ok(h) => h,
                 Err(e) => {
@@ -389,12 +483,28 @@ pub fn start_mic(
                 buffer_size: cpal::BufferSize::Default,
             };
 
-            // Downmix channels to mono and hand the samples to the encoder
-            // thread. A full buffer is dropped: fresh audio matters more.
+            // Hand the samples to the encoder thread: interleaved stereo when
+            // stereo is on and the device has two or more channels, otherwise
+            // downmixed to mono. A full buffer is dropped: fresh audio matters more.
             let channels_usize = channels as usize;
             let mut mono_scratch: Vec<f32> = Vec::new();
+            let mut stereo_scratch: Vec<f32> = Vec::new();
             let mut downmix = move |input: &[f32]| {
                 if muted_clone.load(Ordering::Relaxed) {
+                    return;
+                }
+                if encode_stereo {
+                    if channels_usize == 2 {
+                        let _ = samples_tx.try_send(input.to_vec());
+                    } else {
+                        stereo_scratch.clear();
+                        stereo_scratch.reserve(input.len() / channels_usize * 2);
+                        for chunk in input.chunks_exact(channels_usize) {
+                            stereo_scratch.push(chunk[0]);
+                            stereo_scratch.push(chunk[1]);
+                        }
+                        let _ = samples_tx.try_send(stereo_scratch.clone());
+                    }
                     return;
                 }
                 if channels_usize <= 1 {
@@ -1118,6 +1228,7 @@ mod tests {
                 SAMPLE_RATE,
                 filters,
                 MicFilterConfig::default(),
+                false,
             )
         });
         let samples: Vec<f32> = (0..FRAME_SAMPLES)
@@ -1132,6 +1243,62 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("second packet");
         assert!(!first.is_empty() && !second.is_empty());
+        drop(samples_tx);
+        drop(pkt_rx);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn mic_encode_thread_emits_stereo_packets() {
+        let encoder =
+            opus::Encoder::new(SAMPLE_RATE, opus::Channels::Stereo, opus::Application::Voip)
+                .expect("encoder");
+        let (samples_tx, samples_rx) = mpsc::channel::<Vec<f32>>();
+        let (pkt_tx, pkt_rx) = mpsc::channel::<Vec<u8>>();
+        let filters = Arc::new(Mutex::new(MicFilterConfig {
+            noise_suppression: false,
+            noise_gate_enabled: false,
+            noise_gate_threshold_db: -45.0,
+            auto_gain_control: false,
+        }));
+        let handle = thread::spawn(move || {
+            mic_encode_thread(
+                samples_rx,
+                pkt_tx,
+                encoder,
+                SAMPLE_RATE,
+                filters,
+                MicFilterConfig {
+                    noise_suppression: false,
+                    noise_gate_enabled: false,
+                    noise_gate_threshold_db: -45.0,
+                    auto_gain_control: false,
+                },
+                true,
+            )
+        });
+        // Interleaved stereo: 440 Hz left, 880 Hz right.
+        let samples: Vec<f32> = (0..FRAME_SAMPLES)
+            .flat_map(|i| {
+                let t = i as f32 / SAMPLE_RATE as f32;
+                [
+                    (t * 440.0 * std::f32::consts::TAU).sin() * 0.3,
+                    (t * 880.0 * std::f32::consts::TAU).sin() * 0.3,
+                ]
+            })
+            .collect();
+        samples_tx.send(samples).unwrap();
+        let packet = pkt_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stereo packet");
+        assert!(!packet.is_empty());
+        // Opus reports decoded samples per channel; stereo gives two channels
+        // of interleaved samples in pcm.
+        let mut dec = opus::Decoder::new(SAMPLE_RATE, opus::Channels::Stereo).expect("decoder");
+        let mut pcm = vec![0f32; 5760];
+        let decoded = dec.decode_float(&packet, &mut pcm, false).expect("decode");
+        assert_eq!(decoded, FRAME_SAMPLES);
+        assert!(pcm[..decoded * 2].iter().any(|s| s.abs() > 0.01));
         drop(samples_tx);
         drop(pkt_rx);
         handle.join().unwrap();
@@ -1163,7 +1330,13 @@ mod tests {
     #[test]
     fn mic_and_player_are_safe_to_try() {
         let (tx, _rx) = mpsc::channel();
-        match start_mic(tx, None, MicFilterConfig::default(), false) {
+        match start_mic(
+            tx,
+            None,
+            MicFilterConfig::default(),
+            MicEncodeOptions::default(),
+            false,
+        ) {
             Ok(handle) => {
                 handle.set_muted(true);
                 handle.stop();

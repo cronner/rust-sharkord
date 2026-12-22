@@ -68,13 +68,14 @@ pub async fn fetch_info(base: &str) -> Result<ServerInfo, NetError> {
     Ok(info)
 }
 
-/// Log in (or register, when the server allows it) and return the JWT token.
-pub async fn login(
+/// Log in (or register, when the server allows it) and return the token and
+/// any recovery code issued to a newly created account.
+pub async fn login_full(
     base: &str,
     identity: &str,
     password: &str,
     invite: Option<&str>,
-) -> Result<String, NetError> {
+) -> Result<protocol::AuthSuccess, NetError> {
     let base = normalize_base_url(base);
     let body = protocol::login_body(identity, password, invite);
 
@@ -91,7 +92,44 @@ pub async fn login(
         .await
         .map_err(|e| NetError::Http(e.to_string()))?;
 
-    protocol::parse_login_response(status, &text).map_err(NetError::Login)
+    protocol::parse_login_result(status, &text).map_err(NetError::Login)
+}
+
+/// Log in (or register, when the server allows it) and return the JWT token.
+pub async fn login(
+    base: &str,
+    identity: &str,
+    password: &str,
+    invite: Option<&str>,
+) -> Result<String, NetError> {
+    Ok(login_full(base, identity, password, invite).await?.token)
+}
+
+/// Reset a forgotten password with a recovery code or a code from an admin.
+/// Returns a fresh token and any new recovery code from the server.
+pub async fn reset_password(
+    base: &str,
+    identity: &str,
+    code: &str,
+    password: &str,
+) -> Result<protocol::AuthSuccess, NetError> {
+    let base = normalize_base_url(base);
+    let body = protocol::reset_password_body(identity, code, password);
+
+    let res = client()?
+        .post(format!("{base}/reset-password"))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| NetError::Http(e.to_string()))?;
+
+    let status = res.status().as_u16();
+    let text = res
+        .text()
+        .await
+        .map_err(|e| NetError::Http(e.to_string()))?;
+
+    protocol::parse_reset_password_result(status, &text).map_err(NetError::ResetPassword)
 }
 
 /// Upper limit for files fetched into memory (images, registry JSON, ...).

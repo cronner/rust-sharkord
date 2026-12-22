@@ -82,7 +82,9 @@ impl AdminTab {
             AdminTab::Roles => has("MANAGE_ROLES"),
             AdminTab::Emojis => has("MANAGE_EMOJIS"),
             AdminTab::Storage => has("MANAGE_STORAGE"),
-            AdminTab::RateLimits => has("MANAGE_SETTINGS"),
+            // MANAGE_RATE_LIMITS exists from server 0.0.35; older servers
+            // still use MANAGE_SETTINGS for the same tab.
+            AdminTab::RateLimits => has("MANAGE_RATE_LIMITS") || has("MANAGE_SETTINGS"),
             AdminTab::Users => has("MANAGE_USERS"),
             AdminTab::Invites => has("MANAGE_INVITES"),
             AdminTab::Updates => has("MANAGE_UPDATES"),
@@ -101,6 +103,18 @@ fn has_permission(permissions: &[String], permission: &str) -> bool {
     permissions
         .iter()
         .any(|p| p == "*" || p == permission)
+}
+
+/// True when the own role may make an admin reset code for a user: it needs
+/// `RESET_USER_PASSWORDS` and never applies to oneself, the owner or an
+/// account without a Sharkord password.
+fn can_generate_reset_code(
+    permissions: &[String],
+    is_self: bool,
+    is_owner: bool,
+    has_password: bool,
+) -> bool {
+    has_permission(permissions, "RESET_USER_PASSWORDS") && !is_self && !is_owner && has_password
 }
 
 fn plugin_color(seed: &str) -> egui::Color32 {
@@ -130,7 +144,7 @@ enum DeleteTarget {
     Channel(i64),
 }
 
-const ALL_PERMISSIONS: [(&str, &str, &str); 22] = [
+const ALL_PERMISSIONS: [(&str, &str, &str); 24] = [
     ("SEND_MESSAGES", "Send beskeder", "Send messages"),
     ("REACT_TO_MESSAGES", "Reagér på beskeder", "React to messages"),
     ("PIN_MESSAGES", "Pin beskeder", "Pin messages"),
@@ -146,7 +160,9 @@ const ALL_PERMISSIONS: [(&str, &str, &str); 22] = [
     ("MANAGE_ROLES", "Administrer roller", "Manage roles"),
     ("MANAGE_EMOJIS", "Administrer emojis", "Manage emojis"),
     ("MANAGE_SETTINGS", "Administrer serverindstillinger", "Manage server settings"),
+    ("MANAGE_RATE_LIMITS", "Administrer hastighedsgrænser", "Manage rate limits"),
     ("MANAGE_USERS", "Administrer brugere", "Manage users"),
+    ("RESET_USER_PASSWORDS", "Nulstil brugeres adgangskoder", "Reset user passwords"),
     ("MOVE_MEMBERS", "Flyt medlemmer", "Move members"),
     ("MANAGE_MESSAGES", "Administrer beskeder", "Manage messages"),
     ("MANAGE_STORAGE", "Administrer lager", "Manage storage"),
@@ -172,7 +188,9 @@ fn permission_hint(perm: &str) -> &'static str {
         "MANAGE_ROLES" => tr!("Lad brugeren oprette og ændre roller og hvad de må.", "Let the user create and edit roles and their permissions."),
         "MANAGE_EMOJIS" => tr!("Lad brugeren tilføje og fjerne serverens egne emojis.", "Let the user add and remove the server's custom emojis."),
         "MANAGE_SETTINGS" => tr!("Lad brugeren ændre serverens grundindstillinger.", "Let the user change the server's basic settings."),
+        "MANAGE_RATE_LIMITS" => tr!("Lad brugeren se og ændre, hvor ofte folk må sende forespørgsler til serveren.", "Let the user see and change how often people may send requests to the server."),
         "MANAGE_USERS" => tr!("Lad brugeren give roller, banne og fjerne andre brugere.", "Let the user assign roles, ban and remove other users."),
+        "RESET_USER_PASSWORDS" => tr!("Lad brugeren lave en engangskode, så en anden bruger kan nulstille sin adgangskode. Virker ikke på ejeren og ikke på brugere med flere rettigheder end en selv.", "Let the user make a one-time code so another user can reset their password. Does not work on the owner or on users with more permissions than yourself."),
         "MOVE_MEMBERS" => tr!("Lad brugeren flytte andre brugere til en anden stemmekanal.", "Let the user move other users to another voice channel."),
         "MANAGE_MESSAGES" => tr!("Lad brugeren slette andres beskeder.", "Let the user delete other users' messages."),
         "MANAGE_STORAGE" => tr!("Lad brugeren ændre hvor meget lagerplads og hvor store filer der må bruges.", "Let the user change how much storage and how large files may be used."),
@@ -272,6 +290,7 @@ pub struct AdminPanel {
     link_previews: bool,
     welcome_dialog: bool,
     metrics: bool,
+    allow_recovery_codes: bool,
     server_id: String,
     logo_name: String,
     logo_path: String,
@@ -306,6 +325,11 @@ pub struct AdminPanel {
     user_sessions: Option<Vec<Value>>,
     sessions_for: Option<i64>,
     sessions_loading: bool,
+    // Reset code for another user (kept until the panel is reopened)
+    reset_code_pending_for: Option<i64>,
+    reset_code_for: Option<i64>,
+    reset_code: Option<(String, Option<i64>)>,
+    confirm_reset_code: bool,
     // Invites
     invite_max_uses: String,
     invite_days: String,
@@ -380,6 +404,7 @@ impl AdminPanel {
             link_previews: true,
             welcome_dialog: true,
             metrics: true,
+            allow_recovery_codes: true,
             server_id: String::new(),
             logo_name: String::new(),
             logo_path: String::new(),
@@ -409,6 +434,10 @@ impl AdminPanel {
             user_sessions: None,
             sessions_for: None,
             sessions_loading: false,
+            reset_code_pending_for: None,
+            reset_code_for: None,
+            reset_code: None,
+            confirm_reset_code: false,
             invite_max_uses: String::new(),
             invite_days: String::new(),
             invite_code: String::new(),
@@ -457,6 +486,10 @@ impl AdminPanel {
         self.confirm_delete = None;
         self.confirm_delete_role = false;
         self.confirm_delete_user = false;
+        self.reset_code_pending_for = None;
+        self.reset_code_for = None;
+        self.reset_code = None;
+        self.confirm_reset_code = false;
         self.confirm_delete_emoji = None;
         self.confirm_delete_invite = None;
         self.confirm_remove_plugin = None;
@@ -512,6 +545,10 @@ impl AdminPanel {
         self.user_reason.clear();
         self.user_wipe = false;
         self.confirm_delete_user = false;
+        self.reset_code_pending_for = None;
+        self.reset_code_for = None;
+        self.reset_code = None;
+        self.confirm_reset_code = false;
         self.confirm_delete = None;
         self.confirm_delete_role = false;
         self.confirm_delete_emoji = None;
@@ -817,6 +854,19 @@ impl AdminPanel {
                 self.rl_form = Some(rl);
                 self.data.insert(key.to_string(), value);
             }
+            "admin.usercode" => {
+                let code = value
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let expires = value.get("expiresAt").and_then(Value::as_i64);
+                if !code.is_empty() {
+                    let user = self.reset_code_pending_for.take().or(self.selected_user);
+                    self.reset_code_for = user;
+                    self.reset_code = Some((code, expires));
+                }
+            }
             "admin.users" => {
                 self.data.insert(key.to_string(), value);
             }
@@ -857,6 +907,7 @@ impl AdminPanel {
         self.link_previews = flag("enableLinkPreviews", true);
         self.welcome_dialog = flag("showWelcomeDialog", true);
         self.metrics = flag("metricsEnabled", true);
+        self.allow_recovery_codes = flag("allowRecoveryCodes", true);
         self.server_id = text("serverId");
         self.logo_name = value
             .get("logo")
@@ -1393,7 +1444,7 @@ impl AdminPanel {
                                         AdminTab::Storage => self.ui_storage(ui, cmd_tx),
                                         AdminTab::RateLimits => self.ui_rate_limits(ui, cmd_tx),
                                         AdminTab::Users => {
-                                            self.ui_users(ui, state, base_url, cmd_tx, images)
+                                            self.ui_users(ui, state, permissions, base_url, cmd_tx, images)
                                         }
                                         AdminTab::Invites => {
                                             self.ui_invites(ui, state, base_url, cmd_tx)
@@ -2520,6 +2571,8 @@ impl AdminPanel {
         hint(ui, tr!("Vis en lille velkomst til nye brugere første gang, de logger ind.", "Show a small welcome to new users the first time they log in."));
         crate::widgets::switch_row(ui, tr!("Indsaml statistik om serveren", "Collect server statistics"), &mut self.metrics);
         hint(ui, tr!("Gemmer tal om serverens forbrug, fx hvor hårdt computeren arbejder, og hvor mange beskeder der sendes. Tallene vises under fanen Statistik.", "Saves figures about server usage, such as how hard the computer works and how many messages are sent. The figures are shown on the Metrics tab."));
+        crate::widgets::switch_row(ui, tr!("Tillad gendannelseskoder", "Allow recovery codes"), &mut self.allow_recovery_codes);
+        hint(ui, tr!("Lad brugere lave en gendannelseskode, så de selv kan nulstille deres adgangskode, hvis de glemmer den.", "Let users make a recovery code so they can reset their own password if they forget it."));
         ui.add_space(12.0);
         if ui
             .add(
@@ -2550,6 +2603,7 @@ impl AdminPanel {
                     "enableLinkPreviews": self.link_previews,
                     "showWelcomeDialog": self.welcome_dialog,
                     "metricsEnabled": self.metrics,
+                    "allowRecoveryCodes": self.allow_recovery_codes,
                 });
                 self.mutate(
                     cmd_tx,
@@ -3341,6 +3395,7 @@ impl AdminPanel {
         &mut self,
         ui: &mut egui::Ui,
         state: &ClientState,
+        permissions: &[String],
         base_url: &str,
         cmd_tx: &UnboundedSender<UiCommand>,
         images: &mut ImageCache,
@@ -3455,6 +3510,7 @@ impl AdminPanel {
                                     self.user_sessions = None;
                                     self.sessions_for = None;
                                     self.confirm_delete_user = false;
+                                    self.confirm_reset_code = false;
                                     self.user_reason.clear();
                                     self.user_wipe = false;
                                 }
@@ -3653,6 +3709,102 @@ impl AdminPanel {
                                     );
                                 }
                             });
+                        }
+                    }
+                }
+                // Password reset code: lets the user pick a new password.
+                let can_reset = has_permission(permissions, "RESET_USER_PASSWORDS");
+                // users.getAll lists every role in roleIds; the owner role has id 1.
+                let is_owner = user
+                    .get("roleIds")
+                    .and_then(Value::as_array)
+                    .is_some_and(|ids| ids.iter().any(|id| id.as_i64() == Some(1)));
+                let has_password = user
+                    .get("passwordSet")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let may_reset =
+                    can_generate_reset_code(permissions, is_self, is_owner, has_password);
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(egui::RichText::new(tr!("Nulstilling af adgangskode", "Password reset")).color(TEXT).strong());
+                if !can_reset {
+                    hint(ui, tr!("Du mangler rettigheden 'Nulstil brugeres adgangskoder'.", "You lack the 'Reset user passwords' permission."));
+                } else if !may_reset {
+                    hint(ui, if is_self {
+                        tr!("Du kan nulstille din egen adgangskode under Dine indstillinger med en gendannelseskode.", "You can reset your own password under Your settings with a recovery code.")
+                    } else if is_owner {
+                        tr!("Serverens ejer kan ikke få en nulstillingskode.", "The server owner cannot get a reset code.")
+                    } else {
+                        tr!("Brugeren har ingen adgangskode på denne server (logger ind via en anden tjeneste).", "This user has no password on this server (signs in through another service).")
+                    });
+                } else {
+                    hint(ui, tr!("Lav en engangskode, som brugeren kan bruge til at vælge en ny adgangskode. Koden udløber efter kort tid.", "Make a one-time code the user can use to choose a new password. The code expires after a short while."));
+                    if ui
+                        .add_enabled(
+                            !self.loading.contains("admin.usercode"),
+                            egui::Button::new(tr!("Lav nulstillingskode", "Generate reset code")),
+                        )
+                        .clicked()
+                    {
+                        self.confirm_reset_code = true;
+                        self.reset_code = None;
+                        self.reset_code_for = None;
+                    }
+                    if self.confirm_reset_code {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(
+                                WARN,
+                                tr_fmt!("Lav en ny adgangskode-kode til {name}?", "Make a new password code for {name}?"),
+                            );
+                            if ui.button(tr!("Ja, lav koden", "Yes, make the code")).clicked() {
+                                self.confirm_reset_code = false;
+                                self.error = None;
+                                self.message = None;
+                                self.reset_code_pending_for = Some(selected);
+                                self.loading.insert("admin.usercode".to_string());
+                                let _ = cmd_tx.send(UiCommand::RpcMutateForData {
+                                    key: "admin.usercode".to_string(),
+                                    path: "users.generateResetCode".to_string(),
+                                    input: Some(json!({ "userId": selected })),
+                                });
+                            }
+                            if ui.button(tr!("Annuller", "Cancel")).clicked() {
+                                self.confirm_reset_code = false;
+                            }
+                        });
+                    }
+                    if self.reset_code_for == Some(selected) {
+                        if let Some((code, expires)) = self.reset_code.clone() {
+                            ui.add_space(4.0);
+                            egui::Frame::NONE
+                                .fill(BG)
+                                .corner_radius(6.0)
+                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(&code)
+                                                .monospace()
+                                                .strong()
+                                                .color(TEXT)
+                                                .size(15.0),
+                                        );
+                                        let copy = code.clone();
+                                        if ui.button(tr!("Kopiér", "Copy")).clicked() {
+                                            ui.ctx().copy_text(copy);
+                                        }
+                                    });
+                                    ui.label(
+                                        egui::RichText::new(tr_fmt!(
+                                            "Gælder til {} og kan kun bruges én gang.",
+                                            "Valid until {} and can be used only once.",
+                                            fmt_ms(expires)
+                                        ))
+                                        .color(MUTED)
+                                        .size(11.5),
+                                    );
+                                });
                         }
                     }
                 }
@@ -5516,6 +5668,34 @@ mod url_tests {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn permission_list_matches_server_and_rate_limit_tab() {
+        let names: Vec<&str> = ALL_PERMISSIONS.iter().map(|(name, _, _)| *name).collect();
+        assert_eq!(ALL_PERMISSIONS.len(), 24);
+        assert!(names.contains(&"MANAGE_RATE_LIMITS"));
+        assert!(names.contains(&"RESET_USER_PASSWORDS"));
+        // Saving a role sends exactly this list, so the new permissions survive.
+        let has = |p: &str| vec![p.to_string()];
+        assert!(AdminTab::RateLimits.allowed(&has("MANAGE_RATE_LIMITS")));
+        assert!(AdminTab::RateLimits.allowed(&has("*")));
+        // Older servers (before 0.0.35) have no MANAGE_RATE_LIMITS; keep the
+        // tab reachable for admins with MANAGE_SETTINGS there.
+        assert!(AdminTab::RateLimits.allowed(&has("MANAGE_SETTINGS")));
+        assert!(!AdminTab::RateLimits.allowed(&has("SEND_MESSAGES")));
+    }
+
+    #[test]
+    fn reset_code_gating_rules() {
+        let allowed = vec!["RESET_USER_PASSWORDS".to_string()];
+        assert!(can_generate_reset_code(&allowed, false, false, true));
+        assert!(!can_generate_reset_code(&allowed, true, false, true));
+        assert!(!can_generate_reset_code(&allowed, false, true, true));
+        assert!(!can_generate_reset_code(&allowed, false, false, false));
+        assert!(!can_generate_reset_code(&[], false, false, true));
+        assert!(can_generate_reset_code(&["*".to_string()], false, false, true));
+        assert!(!can_generate_reset_code(&["*".to_string()], false, true, true));
+    }
 
     #[test]
     fn admin_window_fits_small_screen() {

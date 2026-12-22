@@ -75,6 +75,8 @@ fn white_alpha(alpha: u8) -> egui::Color32 {
 struct ServerPrompt {
     base_url: String,
     token: String,
+    /// Recovery code from login/reset, shown after the server-password step.
+    recovery_code: Option<String>,
 }
 
 struct UserPopoverState {
@@ -396,6 +398,7 @@ fn has_permission(permissions: &[String], permission: &str) -> bool {
 fn can_open_admin(permissions: &[String]) -> bool {
     [
         "MANAGE_SETTINGS",
+        "MANAGE_RATE_LIMITS",
         "MANAGE_ROLES",
         "MANAGE_EMOJIS",
         "MANAGE_STORAGE",
@@ -819,6 +822,15 @@ pub struct SharkordApp {
     connect_error: Option<String>,
     server_prompt: Option<ServerPrompt>,
     server_password: String,
+    /// True while the login card shows the "forgot password" form.
+    forgot_mode: bool,
+    reset_code: String,
+    reset_password: String,
+    reset_confirm: String,
+    /// Recovery code issued at login or reset; shown once in a modal.
+    recovery_notice: Option<String>,
+    /// True after the recovery code was copied to the clipboard.
+    recovery_copied: bool,
     state: Option<SessionState>,
     admin: AdminPanel,
     user_settings: UserSettingsPanel,
@@ -1248,6 +1260,12 @@ impl SharkordApp {
             connect_error: None,
             server_prompt: None,
             server_password: String::new(),
+            forgot_mode: false,
+            reset_code: String::new(),
+            reset_password: String::new(),
+            reset_confirm: String::new(),
+            recovery_notice: None,
+            recovery_copied: false,
             state: None,
             admin: AdminPanel::new(),
             user_settings: UserSettingsPanel::new(),
@@ -1362,6 +1380,67 @@ impl SharkordApp {
         });
     }
 
+    /// Send the forgot-password form to the worker, which resets the password
+    /// and signs in with the new one.
+    fn submit_reset_password(&mut self) {
+        if self.loading {
+            return;
+        }
+        let identity = self.identity.trim().to_string();
+        let code = self.reset_code.trim().to_string();
+        if self.base_url.trim().is_empty()
+            || identity.is_empty()
+            || code.is_empty()
+            || self.reset_password.is_empty()
+        {
+            self.connect_error = Some(
+                tr!(
+                    "Udfyld serveradresse, brugernavn, kode og ny adgangskode.",
+                    "Fill in server address, username, code and new password."
+                )
+                .to_string(),
+            );
+            return;
+        }
+        if self.reset_password.len() < 4 {
+            self.connect_error = Some(
+                tr!(
+                    "Adgangskoden skal være mindst 4 tegn.",
+                    "The password must be at least 4 characters."
+                )
+                .to_string(),
+            );
+            return;
+        }
+        if self.reset_password != self.reset_confirm {
+            self.connect_error = Some(
+                tr!(
+                    "De to adgangskoder matcher ikke.",
+                    "The two passwords do not match."
+                )
+                .to_string(),
+            );
+            return;
+        }
+        self.loading = true;
+        self.auto_trying = false;
+        self.reconnect_at = None;
+        self.reconnect_attempts = 0;
+        self.connect_error = None;
+        self.config.identity = identity.clone();
+        self.config.base_url = self.base_url.trim().to_string();
+        // A fresh login always replaces the old token.
+        self.config.token = None;
+        self.config.token_base_url.clear();
+        config::save(&self.config);
+        let _ = self.cmd_tx.send(UiCommand::ResetPassword {
+            base_url: self.base_url.trim().to_string(),
+            identity,
+            code,
+            password: self.reset_password.clone(),
+        });
+    }
+
     fn on_event(&mut self, ctx: &egui::Context, ev: UiEvent) {
         match ev {
             UiEvent::Connected {
@@ -1369,6 +1448,7 @@ impl SharkordApp {
                 base_url,
                 token,
                 logo,
+                recovery_code,
             } => {
                 self.loading = false;
                 self.auto_trying = false;
@@ -1376,6 +1456,12 @@ impl SharkordApp {
                 self.reconnect_attempts = 0;
                 self.connect_error = None;
                 self.server_prompt = None;
+                self.forgot_mode = false;
+                self.reset_code.clear();
+                self.reset_password.clear();
+                self.reset_confirm.clear();
+                self.recovery_notice = recovery_code.filter(|c| !c.trim().is_empty());
+                self.recovery_copied = false;
                 self.admin.reset();
                 self.user_settings.reset();
                 self.images.clear();
@@ -1451,12 +1537,20 @@ impl SharkordApp {
                 }
                 self.connect_error = Some(friendly_connect_error(&message));
             }
-            UiEvent::NeedsServerPassword { base_url, token } => {
+            UiEvent::NeedsServerPassword {
+                base_url,
+                token,
+                recovery_code,
+            } => {
                 self.loading = false;
                 self.auto_trying = false;
                 self.connect_error = None;
                 self.server_password.clear();
-                self.server_prompt = Some(ServerPrompt { base_url, token });
+                self.server_prompt = Some(ServerPrompt {
+                    base_url,
+                    token,
+                    recovery_code,
+                });
             }
             UiEvent::Messages {
                 channel_id,
@@ -1959,6 +2053,7 @@ impl SharkordApp {
             }),
             _ => false,
         };
+        let settings_updated = matches!(&event, SessionEvent::ServerSettingsUpdated(_));
         if let Some(state) = self.state.as_mut() {
             let mut mark_read: Option<i64> = None;
             let mut restore_open_channel_unread: Option<(i64, i64, bool)> = None;
@@ -2196,6 +2291,16 @@ impl SharkordApp {
                 state.voice_reaction_anchor = None;
             }
         }
+        if settings_updated {
+            // The settings event has no logo; reload /info so a changed logo
+            // shows up at once.
+            if let Some(state) = self.state.as_ref() {
+                let _ = cmd_tx.send(UiCommand::FetchUrl {
+                    key: "server.info".to_string(),
+                    url: format!("{}/info", state.base_url.trim_end_matches('/')),
+                });
+            }
+        }
         self.sync_tray_unread();
         if let Some(n) = pending_notification {
             if let Some(tray) = self.tray.as_ref() {
@@ -2230,6 +2335,8 @@ impl SharkordApp {
                         ui.label(
                             egui::RichText::new(if self.server_prompt.is_some() {
                                 tr!("Serveren kræver en adgangskode.", "The server requires a password.")
+                            } else if self.forgot_mode {
+                                tr!("Nulstil din adgangskode med en gendannelseskode eller en kode fra en administrator.", "Reset your password with a recovery code or a code from an admin.")
                             } else {
                                 tr!("Velkommen tilbage! Log ind for at fortsætte.", "Welcome back! Log in to continue.")
                             })
@@ -2269,6 +2376,95 @@ impl SharkordApp {
                                 .clicked()
                             {
                                 submit = true;
+                            }
+                        } else if self.forgot_mode {
+                            field_label(ui, tr!("Serveradresse", "Server address"));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.base_url)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text(tr!("fx https://chat.eksempel.dk", "e.g. https://chat.example.com")),
+                            );
+                            if sharkord_core::url::is_insecure_remote(&self.base_url) {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        tr!("Advarsel: Forbindelsen er ikke krypteret (http). Brug https, så adgangskode og nøgle ikke sendes i klartekst.", "Warning: The connection is not encrypted (http). Use https so passwords and keys are not sent in clear text."),
+                                    )
+                                    .color(egui::Color32::from_rgb(230, 160, 60))
+                                    .size(11.5),
+                                );
+                            }
+                            ui.add_space(10.0);
+                            field_label(ui, tr!("Brugernavn", "Username"));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.identity)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add_space(10.0);
+                            field_label(ui, tr!("Gendannelseskode", "Recovery code"));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.reset_code)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text(tr!("Koden du fik ved oprettelsen eller af en administrator", "The code you got at signup or from an admin")),
+                            );
+                            ui.add_space(10.0);
+                            field_label(ui, tr!("Ny adgangskode", "New password"));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.reset_password)
+                                    .password(!self.show_password)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add_space(10.0);
+                            field_label(ui, tr!("Bekræft ny adgangskode", "Confirm new password"));
+                            let pw = ui.add(
+                                egui::TextEdit::singleline(&mut self.reset_confirm)
+                                    .password(!self.show_password)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            crate::widgets::switch_row(
+                                ui,
+                                tr!("Vis adgangskode", "Show password"),
+                                &mut self.show_password,
+                            );
+                            if pw.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                submit = true;
+                            }
+                            ui.add_space(14.0);
+                            if ui
+                                .add_enabled(
+                                    !self.loading
+                                        && !self.base_url.trim().is_empty()
+                                        && !self.identity.trim().is_empty()
+                                        && !self.reset_code.trim().is_empty()
+                                        && !self.reset_password.is_empty()
+                                        && !self.reset_confirm.is_empty(),
+                                    egui::Button::new(
+                                        egui::RichText::new(tr!("Nulstil adgangskode", "Reset password")).color(WHITE).strong(),
+                                    )
+                                    .fill(BLURPLE)
+                                    .min_size(egui::vec2(ui.available_width(), 38.0)),
+                                )
+                                .clicked()
+                            {
+                                submit = true;
+                            }
+                            ui.add_space(8.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(tr!("Tilbage til login", "Back to login")).color(TEXT),
+                                    )
+                                    .min_size(egui::vec2(ui.available_width(), 32.0)),
+                                )
+                                .clicked()
+                            {
+                                self.forgot_mode = false;
+                                self.connect_error = None;
+                                self.reset_code.clear();
+                                self.reset_password.clear();
+                                self.reset_confirm.clear();
                             }
                         } else {
                             field_label(ui, tr!("Serveradresse", "Server address"));
@@ -2347,13 +2543,42 @@ impl SharkordApp {
                                     retry_saved = true;
                                 }
                             }
+                            ui.add_space(4.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(tr!("Glemt adgangskode?", "Forgot password?"))
+                                            .color(MUTED),
+                                    )
+                                    .fill(egui::Color32::TRANSPARENT)
+                                    .stroke(egui::Stroke::NONE),
+                                )
+                                .clicked()
+                            {
+                                self.forgot_mode = true;
+                                self.connect_error = None;
+                                self.reset_code.clear();
+                                self.reset_password.clear();
+                                self.reset_confirm.clear();
+                                if self.base_url.trim().is_empty() {
+                                    self.base_url = "http://localhost:4991".to_string();
+                                }
+                            }
                         }
                     });
                     if self.loading {
                         ui.add_space(12.0);
                         ui.vertical_centered(|ui| {
                             ui.spinner();
-                            ui.label(egui::RichText::new(tr!("Forbinder...", "Connecting...")).color(MUTED).size(12.0));
+                            ui.label(
+                                egui::RichText::new(if self.forgot_mode {
+                                    tr!("Nulstiller...", "Resetting...")
+                                } else {
+                                    tr!("Forbinder...", "Connecting...")
+                                })
+                                .color(MUTED)
+                                .size(12.0),
+                            );
                         });
                     }
                     if let Some(err) = self.connect_error.clone() {
@@ -2390,24 +2615,24 @@ impl SharkordApp {
             self.retry_saved_login();
         }
         if submit && !self.loading {
-            if let Some((base_url, token)) = self
+            if let Some((base_url, token, recovery_code)) = self
                 .server_prompt
                 .as_ref()
-                .map(|p| (p.base_url.clone(), p.token.clone()))
+                .map(|p| (p.base_url.clone(), p.token.clone(), p.recovery_code.clone()))
             {
                 if !self.server_password.is_empty() {
                     let server_password = self.server_password.clone();
                     self.loading = true;
                     self.connect_error = None;
-                    let _ = self.cmd_tx.send(UiCommand::Connect {
+                    let _ = self.cmd_tx.send(UiCommand::ConnectWithToken {
                         base_url,
-                        identity: String::new(),
-                        password: String::new(),
-                        invite: String::new(),
+                        token,
                         server_password: Some(server_password),
-                        saved_token: Some(token),
+                        recovery_code,
                     });
                 }
+            } else if self.forgot_mode {
+                self.submit_reset_password();
             } else {
                 self.submit_connect();
             }
@@ -3079,6 +3304,21 @@ impl SharkordApp {
                     .show(ui, |ui| {
                         ui.set_height(48.0);
                         ui.horizontal_centered(|ui| {
+                            let logo_tex = state
+                                .server_logo
+                                .as_ref()
+                                .and_then(|logo| images::file_url(&state.base_url, logo))
+                                .and_then(|url| images.texture(ui.ctx(), &cmd_tx, &url));
+                            if let Some(tex) = logo_tex {
+                                ui.add(
+                                    egui::Image::new(egui::load::SizedTexture::new(
+                                        tex,
+                                        egui::vec2(24.0, 24.0),
+                                    ))
+                                    .corner_radius(6.0),
+                                );
+                                ui.add_space(2.0);
+                            }
                             let can_admin = can_open_admin(&state.permissions);
                             let server_btn = egui::Button::new(
                                 egui::RichText::new(truncate_chars(&state.server_name, 20))
@@ -5808,6 +6048,91 @@ fn transport_stats_section(ui: &mut egui::Ui, stats: &VoiceTransportStats) {
                 }
             }
         });
+}
+
+/// Show a recovery code issued at login or after a password reset. It is shown
+/// only in this run; the user is asked to store it safely.
+fn recovery_code_window(ctx: &egui::Context, notice: &mut Option<String>, copied: &mut bool) {
+    let Some(code) = notice.clone() else {
+        return;
+    };
+    let width = 420.0_f32.min((ctx.content_rect().width() - 80.0).max(260.0));
+    let mut close = false;
+    egui::Modal::new(egui::Id::new("recovery_code"))
+        .frame(
+            egui::Frame::new()
+                .fill(SIDEBAR)
+                .corner_radius(12.0)
+                .stroke(egui::Stroke::new(1.0, BORDER))
+                .inner_margin(egui::Margin::symmetric(20, 18)),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            ui.label(
+                egui::RichText::new(tr!("Gem din gendannelseskode", "Save your recovery code"))
+                    .strong()
+                    .size(17.0)
+                    .color(TEXT),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(tr!(
+                    "Hvis du glemmer din adgangskode, kan du nulstille den med denne kode. Den vises kun nu. Opbevar den et sikkert sted.",
+                    "If you forget your password, you can reset it with this code. It is shown only now. Keep it in a safe place."
+                ))
+                .color(MUTED)
+                .size(13.0),
+            );
+            ui.add_space(12.0);
+            egui::Frame::NONE
+                .fill(BG)
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&code)
+                                .monospace()
+                                .strong()
+                                .size(18.0)
+                                .color(TEXT),
+                        )
+                        .selectable(true)
+                        .wrap(),
+                    );
+                });
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(if *copied {
+                                tr!("Kopieret", "Copied")
+                            } else {
+                                tr!("Kopiér kode", "Copy code")
+                            })
+                            .color(WHITE)
+                            .strong(),
+                        )
+                        .fill(BLURPLE),
+                    )
+                    .clicked()
+                {
+                    ctx.copy_text(code.clone());
+                    *copied = true;
+                }
+                if ui.button(tr!("Jeg har gemt den", "I have saved it")).clicked() {
+                    close = true;
+                }
+            });
+        });
+    // Only the explicit button closes the modal, so Escape or a stray click
+    // cannot discard a code that is shown only now.
+    if close {
+        *notice = None;
+        *copied = false;
+    }
 }
 
 /// "Move call here?" confirmation, like the web client shows when the own
@@ -11227,6 +11552,7 @@ impl eframe::App for SharkordApp {
                     state.plugin_ui = plugin_ui;
                 }
             }
+            recovery_code_window(ctx, &mut self.recovery_notice, &mut self.recovery_copied);
         } else {
             egui::CentralPanel::default().show(ui, |ui| {
                 self.ui_connect(ui);
@@ -11842,6 +12168,18 @@ mod search_tests {
         assert_eq!(r.files[0].message_id, Some(12));
         assert!(r.truncated);
         assert!(!parse_search_results(&json!({})).truncated);
+    }
+}
+
+#[cfg(test)]
+mod admin_permission_tests {
+    use super::*;
+
+    #[test]
+    fn rate_limit_permission_opens_admin_panel() {
+        assert!(!can_open_admin(&["SEND_MESSAGES".to_string()]));
+        assert!(can_open_admin(&["MANAGE_RATE_LIMITS".to_string()]));
+        assert!(can_open_admin(&["*".to_string()]));
     }
 }
 

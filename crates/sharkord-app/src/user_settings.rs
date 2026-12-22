@@ -87,6 +87,9 @@ pub struct UserSettingsPanel {
     current_password: String,
     new_password: String,
     confirm_password: String,
+    recovery_password: String,
+    recovery_code: Option<String>,
+    recovery_loading: bool,
     sessions: Option<Vec<Value>>,
     sessions_loading: bool,
     disconnect_confirm: Option<String>,
@@ -125,6 +128,9 @@ impl UserSettingsPanel {
             current_password: String::new(),
             new_password: String::new(),
             confirm_password: String::new(),
+            recovery_password: String::new(),
+            recovery_code: None,
+            recovery_loading: false,
             sessions: None,
             sessions_loading: false,
             disconnect_confirm: None,
@@ -197,6 +203,9 @@ impl UserSettingsPanel {
         self.current_password.clear();
         self.new_password.clear();
         self.confirm_password.clear();
+        self.recovery_password.clear();
+        self.recovery_code = None;
+        self.recovery_loading = false;
         self.sessions = None;
         self.sessions_loading = false;
         self.disconnect_confirm = None;
@@ -273,6 +282,23 @@ impl UserSettingsPanel {
     }
 
     pub fn on_rpc_data(&mut self, key: &str, value: Value) {
+        if key == "user.recovery" {
+            self.recovery_loading = false;
+            self.recovery_code = value
+                .get("code")
+                .and_then(Value::as_str)
+                .filter(|c| !c.is_empty())
+                .map(str::to_string);
+            if self.recovery_code.is_some() {
+                self.message = Some(
+                    tr!(
+                        "Gendannelseskoden er lavet. Gem den nu.",
+                        "The recovery code was made. Save it now."
+                    )
+                    .to_string(),
+                );
+            }
+        }
         if key == "user.sessions" {
             self.sessions_loading = false;
             self.sessions = value.as_array().cloned().or_else(|| {
@@ -305,11 +331,17 @@ impl UserSettingsPanel {
             self.new_password.clear();
             self.confirm_password.clear();
         }
+        if key == "user.recovery" {
+            self.recovery_password.clear();
+        }
     }
 
     pub fn on_rpc_error(&mut self, key: &str, error: String) {
         if key.starts_with("user.") {
             self.message = None;
+            if key == "user.recovery" {
+                self.recovery_loading = false;
+            }
             self.sessions_loading = false;
             self.error = Some(error);
         }
@@ -817,6 +849,27 @@ impl UserSettingsPanel {
             });
         });
         hint(ui, tr!("Bestemmer hvor stille der skal være, før mikrofonen dæmpes. Lavere tal gør mikrofonen mere følsom.", "Sets how quiet it must be before the microphone is lowered. A lower number makes the microphone more sensitive."));
+        ui.label(tr!("Mikrofonkvalitet", "Microphone quality"));
+        let mic_kbps = crate::config::audio_bitrate_kbps(self.prefs.microphone_bitrate_kbps);
+        crate::widgets::with_combo_style(ui, |ui| {
+            egui::ComboBox::from_id_salt("dev_mic_bitrate")
+                .selected_text(format!("{mic_kbps} kbit/s"))
+                .width(120.0)
+                .show_ui(ui, |ui| {
+                    crate::widgets::style_combo_popup(ui);
+                    for kbps in crate::config::AUDIO_BITRATES_KBPS {
+                        ui.selectable_value(
+                            &mut self.prefs.microphone_bitrate_kbps,
+                            kbps,
+                            format!("{kbps} kbit/s"),
+                        );
+                    }
+                });
+        });
+        hint(ui, tr!("Højere tal giver fyldigere lyd til musik og stereo, men bruger mere internet for alle, der lytter. 128 kbit/s er rigeligt til tale.", "Higher numbers give fuller sound for music and stereo, but use more internet for everyone listening. 128 kbit/s is plenty for speech."));
+        crate::widgets::switch_row(ui, tr!("Stereo-mikrofon", "Stereo microphone"), &mut self.prefs.stereo_input);
+        hint(ui, tr!("Send mikrofonen i stereo. Virker kun med en stereo-kilde, fx et mixerpult eller et lydkort med to kanaler. En almindelig mikrofon i ét stik høres kun i det ene øre.", "Send the microphone in stereo. Works only with a stereo source, e.g. a mixer or a two-channel sound card. A normal microphone in one socket is heard in one ear only."));
+        paragraph(ui, tr!("Mikrofonkvalitet og stereo virker fra næste gang, du går ind i en stemmekanal. Støjfiltrene virker med det samme.", "Microphone quality and stereo take effect the next time you join a voice channel. The noise filters work at once."), MUTED, 11.0);
         ui.add_space(6.0);
         ui.label(egui::RichText::new(tr!("Mikrofontest", "Microphone test")).color(MUTED).size(12.0).strong());
         hint(ui, tr!("Vis mikrofonens niveau, så du kan se om den virker. Grøn betyder et godt niveau, og rød betyder, at lyden er for høj. Testen bruger de valgte filtre.", "Shows the microphone level so you can see if it works. Green means a good level and red means the sound is too loud. The test uses the selected filters."));
@@ -1161,10 +1214,52 @@ impl UserSettingsPanel {
             *saved = Some(self.prefs.clone());
         }
         hint(ui, tr!("Skruer automatisk ned for skærmdeling og kamera, hvis modtagerne ikke kan følge med, og op igen bagefter. Den går aldrig over det valgte maksimale internetbrug. Virker med det samme – også i et opkald, du er i nu.", "Automatically lowers the quality of screen sharing and camera when the viewers cannot keep up, and raises it again afterwards. It never goes above the chosen maximum internet use. Takes effect at once – also in a call you are in now."));
+        ui.label(tr!("Når internettet er langsomt", "When the internet is slow"));
+        let degradation_label = match self.prefs.screen_degradation.as_str() {
+            "balanced" => tr!("Balanceret", "Balanced"),
+            "framerate" => tr!("Behold billeder pr. sekund", "Keep frames per second"),
+            "resolution" => tr!("Behold opløsning", "Keep resolution"),
+            _ => tr!("Automatisk", "Automatic"),
+        };
+        crate::widgets::with_combo_style(ui, |ui| {
+            egui::ComboBox::from_id_salt("dev_screen_degrade")
+                .selected_text(degradation_label)
+                .width((ui.available_width() - 8.0).clamp(180.0, 360.0))
+                .show_ui(ui, |ui| {
+                    crate::widgets::style_combo_popup(ui);
+                    for (value, label) in [
+                        ("auto", tr!("Automatisk", "Automatic")),
+                        ("balanced", tr!("Balanceret", "Balanced")),
+                        ("framerate", tr!("Behold billeder pr. sekund", "Keep frames per second")),
+                        ("resolution", tr!("Behold opløsning", "Keep resolution")),
+                    ] {
+                        ui.selectable_value(&mut self.prefs.screen_degradation, value.to_string(), label);
+                    }
+                });
+        });
+        hint(ui, tr!("Bestemmer, hvad der skrues ned først, når internettet ikke kan følge med. Automatisk sænker kun internetbruget. Balanceret deler mellem opløsning og fart. Behold billeder pr. sekund sænker opløsningen. Behold opløsning sænker antallet af billeder. Virker kun sammen med 'Tilpas internetbrug automatisk'.", "Decides what is lowered first when the internet cannot keep up. Automatic only lowers the internet use. Balanced shares between resolution and smoothness. Keep frames per second lowers the resolution. Keep resolution lowers the frame rate. Works only together with 'Adjust internet use automatically'."));
         hint(ui, tr!("H.265 understøttes ikke af serveren, så det kan ikke vælges.", "H.265 is not supported by the server, so it cannot be chosen."));
         crate::widgets::switch_row(ui, tr!("Del systemlyd som standard", "Share system sound by default"), &mut self.prefs.share_system_audio);
         hint(ui, tr!("Del computerens lyd sammen med skærmen. Slå fra, hvis du kun vil dele billedet.", "Share the computer's sound together with the screen. Turn off if you only want to share the picture."));
-        paragraph(ui, tr!("Opløsning, billeder pr. sekund, billedformat og internetbrug virker med det samme. Støjfiltrene virker.", "Resolution, frames per second, image format and internet use take effect at once. The noise filters work."), MUTED, 11.5);
+        ui.label(tr!("Lydkvalitet for skærmdeling", "Screen sound quality"));
+        let screen_audio_kbps = crate::config::audio_bitrate_kbps(self.prefs.screen_audio_bitrate_kbps);
+        crate::widgets::with_combo_style(ui, |ui| {
+            egui::ComboBox::from_id_salt("dev_screen_audio_bitrate")
+                .selected_text(format!("{screen_audio_kbps} kbit/s"))
+                .width(120.0)
+                .show_ui(ui, |ui| {
+                    crate::widgets::style_combo_popup(ui);
+                    for kbps in crate::config::AUDIO_BITRATES_KBPS {
+                        ui.selectable_value(
+                            &mut self.prefs.screen_audio_bitrate_kbps,
+                            kbps,
+                            format!("{kbps} kbit/s"),
+                        );
+                    }
+                });
+        });
+        hint(ui, tr!("Hvor meget internet lyden fra skærmdelingen må bruge. 128 kbit/s er rigeligt til de fleste.", "How much internet the shared screen sound may use. 128 kbit/s is plenty for most."));
+        paragraph(ui, tr!("Opløsning, billeder pr. sekund, billedformat og internetbrug virker med det samme. Støjfiltrene virker. Lydkvalitet for skærmdeling virker fra næste gang, du går ind i en stemmekanal.", "Resolution, frames per second, image format and internet use take effect at once. The noise filters work. Screen sound quality takes effect the next time you join a voice channel."), MUTED, 11.5);
         ui.add_space(10.0);
         if ui
             .add(
@@ -1321,6 +1416,75 @@ impl UserSettingsPanel {
         }
         ui.add_space(6.0);
         paragraph(ui, tr!("Når adgangskoden ændres, afbrydes alle dine sessioner – også denne.", "When the password is changed, all your sessions are disconnected – including this one."), MUTED, 11.5);
+
+        // Recovery code: lets the user reset the password without an admin.
+        ui.add_space(16.0);
+        ui.separator();
+        ui.label(egui::RichText::new(tr!("Gendannelseskode", "Recovery code")).color(TEXT).strong());
+        let allow_recovery = state
+            .public_settings
+            .get("allowRecoveryCodes")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if !allow_recovery {
+            paragraph(ui, tr!("Serverens administrator har slået gendannelseskoder fra.", "The server admin has turned off recovery codes."), MUTED, 12.0);
+            return;
+        }
+        hint(ui, tr!("Lav en kode, du kan bruge til at nulstille din adgangskode, hvis du glemmer den. En ny kode erstatter den gamle.", "Make a code you can use to reset your password if you forget it. A new code replaces the old one."));
+        if let Some(code) = self.recovery_code.clone() {
+            ui.add_space(4.0);
+            egui::Frame::NONE
+                .fill(CARD)
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(&code)
+                                .monospace()
+                                .strong()
+                                .color(TEXT)
+                                .size(15.0),
+                        );
+                        let copy = code.clone();
+                        if ui.button(tr!("Kopiér", "Copy")).clicked() {
+                            ui.ctx().copy_text(copy);
+                        }
+                    });
+                });
+            paragraph(ui, tr!("Koden vises kun nu. Gem den et sikkert sted.", "The code is shown only now. Keep it in a safe place."), WARN, 11.5);
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.recovery_password)
+                    .password(true)
+                    .desired_width(field_w)
+                    .hint_text(tr!("Din nuværende adgangskode", "Your current password")),
+            );
+            if ui
+                .add_enabled(
+                    !self.recovery_password.is_empty() && !self.recovery_loading,
+                    egui::Button::new(tr!("Lav gendannelseskode", "Generate recovery code")),
+                )
+                .clicked()
+            {
+                let password = self.recovery_password.clone();
+                self.error = None;
+                self.message = Some(tr!("Laver gendannelseskode...", "Generating recovery code...").to_string());
+                self.recovery_code = None;
+                self.recovery_loading = true;
+                self.send(
+                    cmd_tx,
+                    UiCommand::RpcMutateForData {
+                        key: "user.recovery".to_string(),
+                        path: "users.generateRecoveryCode".to_string(),
+                        input: Some(json!({ "password": password })),
+                    },
+                );
+            }
+        });
+        hint(ui, tr!("Af sikkerhedshensyn skal du skrive din nuværende adgangskode for at lave en ny kode.", "For security, type your current password to make a new code."));
     }
 
     fn ui_sessions(&mut self, ui: &mut egui::Ui, cmd_tx: &UnboundedSender<UiCommand>) {

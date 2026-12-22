@@ -2,7 +2,8 @@
 //!
 //! Signaling (tRPC) runs in a tokio task. A dedicated std thread owns both
 //! str0m peers (producer transport + consumer transport) and their UDP sockets.
-//! Audio is Opus 48 kHz mono (PT 112); screen share is H.264 constrained
+//! Audio is Opus 48 kHz (mono, or stereo for the microphone when enabled; PT 112);
+//! screen share is H.264 constrained
 //! baseline (PT 102) with a selectable quality preset, packetized as RFC 6184
 //! single NAL / FU-A.
 
@@ -111,6 +112,56 @@ impl ScreenQuality {
 impl Default for ScreenQuality {
     fn default() -> Self {
         ScreenQuality::High
+    }
+}
+
+/// What adaptive mode lowers first when the viewers' bandwidth is low.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ScreenDegradation {
+    /// Only lower the bitrate; keep resolution and frame rate.
+    Auto,
+    /// Lower resolution and frame rate together.
+    Balanced,
+    /// Keep the frame rate and lower the resolution.
+    Framerate,
+    /// Keep the resolution and lower the frame rate.
+    Resolution,
+}
+
+impl ScreenDegradation {
+    /// Read the stored preference text (`"auto"`, `"balanced"`,
+    /// `"framerate"`, `"resolution"`); unknown values mean `Auto`.
+    pub fn from_pref(value: &str) -> Self {
+        match value {
+            "balanced" => ScreenDegradation::Balanced,
+            "framerate" => ScreenDegradation::Framerate,
+            "resolution" => ScreenDegradation::Resolution,
+            _ => ScreenDegradation::Auto,
+        }
+    }
+}
+
+/// Audio and screen-share options from the user's client preferences.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct VoiceOptions {
+    /// Microphone Opus bitrate in kbit/s (64-320).
+    pub mic_bitrate_kbps: u32,
+    /// Send the microphone as stereo.
+    pub stereo_input: bool,
+    /// Screen sound Opus bitrate in kbit/s (64-320).
+    pub screen_audio_bitrate_kbps: u32,
+    /// What adaptive mode lowers first.
+    pub screen_degradation: ScreenDegradation,
+}
+
+impl Default for VoiceOptions {
+    fn default() -> Self {
+        VoiceOptions {
+            mic_bitrate_kbps: 128,
+            stereo_input: false,
+            screen_audio_bitrate_kbps: 128,
+            screen_degradation: ScreenDegradation::Auto,
+        }
     }
 }
 
@@ -285,6 +336,85 @@ fn retune_encoder(
         base_bps
     };
     bitrate_should_change(enc.bitrate_bps(), want) && enc.set_bitrate(want)
+}
+
+/// Capture size and frame rate for the screen stream under the current
+/// bandwidth budget. `Auto` keeps the chosen size and frame rate (only the
+/// bitrate drops); the other modes lower resolution, frame rate or both in
+/// steps as the budget falls relative to `base_bps`. Width and height stay
+/// even and at least 160x90; the frame rate stays between 5 and `base_fps`.
+fn screen_degradation_plan(
+    pref: ScreenDegradation,
+    base_w: u32,
+    base_h: u32,
+    base_fps: u32,
+    base_bps: u32,
+    budget_bps: Option<u32>,
+) -> (u32, u32, u32) {
+    let even = |v: u32| v & !1;
+    let full_w = even(base_w.max(2));
+    let full_h = even(base_h.max(2));
+    let base_fps = base_fps.max(1);
+    if pref == ScreenDegradation::Auto || base_w < 2 || base_h < 2 || base_bps == 0 {
+        return (full_w, full_h, base_fps);
+    }
+    let Some(budget) = budget_bps else {
+        return (full_w, full_h, base_fps);
+    };
+    let ratio = budget as f64 / base_bps as f64;
+    let (res_pct, fps_pct) = match pref {
+        ScreenDegradation::Auto => (100, 100),
+        ScreenDegradation::Balanced => {
+            if ratio < 0.20 {
+                (40, 50)
+            } else if ratio < 0.40 {
+                (60, 66)
+            } else if ratio < 0.65 {
+                (75, 100)
+            } else {
+                (100, 100)
+            }
+        }
+        ScreenDegradation::Framerate => {
+            if ratio < 0.20 {
+                (35, 100)
+            } else if ratio < 0.40 {
+                (50, 100)
+            } else if ratio < 0.65 {
+                (70, 100)
+            } else {
+                (100, 100)
+            }
+        }
+        ScreenDegradation::Resolution => {
+            if ratio < 0.20 {
+                (100, 33)
+            } else if ratio < 0.40 {
+                (100, 50)
+            } else if ratio < 0.65 {
+                (100, 66)
+            } else {
+                (100, 100)
+            }
+        }
+    };
+    let scale = |v: u32, pct: u32, min: u32| -> u32 {
+        if pct >= 100 {
+            return v;
+        }
+        let scaled = ((v as u64 * pct as u64) / 100) as u32;
+        even(scaled.max(min.min(v))).min(v)
+    };
+    let w = scale(full_w, res_pct, 160);
+    let h = scale(full_h, res_pct, 90);
+    let fps = if fps_pct >= 100 {
+        base_fps
+    } else {
+        (((base_fps as u64 * fps_pct as u64) / 100) as u32)
+            .max(5.min(base_fps))
+            .min(base_fps)
+    };
+    (w, h, fps)
 }
 
 const VIDEO_MTU_PAYLOAD: usize = 1150;
@@ -553,6 +683,7 @@ pub fn spawn(
         output_device,
         hardware_acceleration,
         true,
+        VoiceOptions::default(),
         mic_filters,
         false,
         false,
@@ -573,6 +704,7 @@ pub fn spawn_with_state(
     output_device: Option<String>,
     hardware_acceleration: bool,
     adaptive_bitrate: bool,
+    voice_options: VoiceOptions,
     mic_filters: audio_engine::MicFilterConfig,
     initial_mic_muted: bool,
     initial_sound_muted: bool,
@@ -588,6 +720,7 @@ pub fn spawn_with_state(
         output_device,
         hardware_acceleration,
         adaptive_bitrate,
+        voice_options,
         mic_filters,
         initial_mic_muted,
         initial_sound_muted,
@@ -606,6 +739,7 @@ fn spawn_inner(
     output_device: Option<String>,
     hardware_acceleration: bool,
     adaptive_bitrate: bool,
+    voice_options: VoiceOptions,
     mic_filters: audio_engine::MicFilterConfig,
     initial_mic_muted: bool,
     initial_sound_muted: bool,
@@ -631,6 +765,7 @@ fn spawn_inner(
             output_device,
             hardware_acceleration,
             adaptive_bitrate,
+            voice_options,
             mic_filters,
             initial_mic_muted,
             initial_sound_muted,
@@ -2094,9 +2229,16 @@ fn capture_thread(
     force_key: Arc<AtomicBool>,
     shared_frames: Option<SharedFrames>,
     adaptive: AdaptiveBitrate,
+    degradation: ScreenDegradation,
 ) {
     let (max_w, max_h) = quality.max_size();
     let fps = quality.fps();
+    // Current capture size and frame rate. They start at the chosen quality and
+    // are lowered in steps by the adaptive degradation plan.
+    let mut cur_w = max_w;
+    let mut cur_h = max_h;
+    let mut cur_fps = fps;
+    let mut last_degrade_check = Instant::now();
     let mut grabber = match video_codec::CaptureGrabber::new_for_target(target) {
         Ok(g) => g,
         Err(e) => {
@@ -2110,7 +2252,6 @@ fn capture_thread(
     let mut frame_index: u32 = 0;
     let mut err_reported = false;
     let mut last_bitrate_check = Instant::now();
-    let keyframe_every = (fps * 2).max(1);
     let keyframe_interval = Duration::from_secs(2);
     let mut last_key: Option<Instant> = None;
     let preview_interval = Duration::from_millis(66);
@@ -2122,9 +2263,34 @@ fn capture_thread(
             break;
         }
         let started = Instant::now();
+        if last_degrade_check.elapsed() >= Duration::from_millis(1000) {
+            last_degrade_check = Instant::now();
+            // Without adaptive mode there is no budget, so the plan returns to
+            // the chosen quality (this also restores a reduced share).
+            let budget = if adaptive.enabled() {
+                adaptive.budget(VideoStream::Screen, quality.bitrate())
+            } else {
+                None
+            };
+            let (w, h, f) = screen_degradation_plan(
+                degradation,
+                max_w,
+                max_h,
+                fps,
+                quality.bitrate(),
+                budget,
+            );
+            if (w, h, f) != (cur_w, cur_h, cur_fps) {
+                cur_w = w;
+                cur_h = h;
+                cur_fps = f;
+                // A new size or frame rate needs a fresh encoder and a keyframe.
+                encoder = None;
+            }
+        }
         let want_preview = last_preview.elapsed() >= preview_interval;
         let mut new_frame = false;
-        match grabber.capture_video(max_w, max_h, want_preview) {
+        match grabber.capture_video(cur_w, cur_h, want_preview) {
             Ok(Some(cap)) => {
                 new_frame = true;
                 if let Some((_, lw, lh)) = &last_nv12 {
@@ -2143,25 +2309,6 @@ fn capture_thread(
                             height: ph,
                             rgba: prev,
                         });
-                    }
-                }
-                if encoder.is_none() {
-                    match H264Encoder::new_with_codec(
-                        codec,
-                        cap.width,
-                        cap.height,
-                        fps,
-                        quality.bitrate(),
-                        hardware_acceleration,
-                        Some(gpu_name),
-                    ) {
-                        Ok(e) => encoder = Some(e),
-                        Err(e) => {
-                            let _ = ev_tx
-                                .try_send(EngineEvent::Error(tr_fmt!("video-koder: {e}", "video encoder: {e}")));
-                            failed.store(true, Ordering::Relaxed);
-                            return;
-                        }
                     }
                 }
                 last_nv12 = Some((cap.nv12, cap.width, cap.height));
@@ -2188,9 +2335,49 @@ fn capture_thread(
         }
         // Only encode when the screen changed. A static screen still gets a
         // periodic keyframe so new viewers can start watching.
-        let ready = last_nv12.is_some() && encoder.is_some();
+        let ready = last_nv12.is_some();
         let mut retune_key = false;
+        let mut rebuilt = false;
         if ready {
+            // (Re)build the encoder when it is missing: after a size or frame
+            // rate change, or when the degradation plan lowers or restores the
+            // share. It is rebuilt from the last captured frame, so a static
+            // screen keeps sending keyframes without waiting for a change.
+            if encoder.is_none() {
+                if let Some((_, w, h)) = last_nv12.as_ref() {
+                    let bitrate = if adaptive.enabled() {
+                        adaptive_bitrate_target(
+                            quality.bitrate(),
+                            ADAPTIVE_MIN_SCREEN_BPS,
+                            adaptive.budget(VideoStream::Screen, quality.bitrate()),
+                        )
+                    } else {
+                        quality.bitrate()
+                    };
+                    match H264Encoder::new_with_codec(
+                        codec,
+                        *w,
+                        *h,
+                        cur_fps,
+                        bitrate,
+                        hardware_acceleration,
+                        Some(gpu_name),
+                    ) {
+                        Ok(e) => {
+                            encoder = Some(e);
+                            rebuilt = true;
+                        }
+                        Err(e) => {
+                            let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!(
+                                "video-koder: {e}",
+                                "video encoder: {e}"
+                            )));
+                            failed.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                }
+            }
             if let Some(enc) = encoder.as_mut() {
                 retune_key = retune_encoder(
                     enc,
@@ -2202,11 +2389,13 @@ fn capture_thread(
                 );
             }
         }
-        let forced_key = ready && (force_key.swap(false, Ordering::Relaxed) || retune_key);
+        let forced_key =
+            ready && (force_key.swap(false, Ordering::Relaxed) || retune_key || rebuilt);
         let key_due = forced_key || last_key.map_or(true, |t| t.elapsed() >= keyframe_interval);
         if new_frame || key_due {
             if let Some((nv12, _w, _h)) = last_nv12.as_ref() {
                 if let Some(enc) = encoder.as_mut() {
+                    let keyframe_every = (cur_fps * 2).max(1);
                     let force_keyframe =
                         forced_key || (new_frame && frame_index % keyframe_every == 0) || key_due;
                     match enc.encode_nv12(nv12, force_keyframe) {
@@ -2219,7 +2408,7 @@ fn capture_thread(
                                 let _ = media_tx.send(MediaMsg::VideoTx {
                                     ssrc,
                                     data: au.data,
-                                    fps,
+                                    fps: cur_fps,
                                     codec,
                                     keyframe: au.keyframe,
                                 });
@@ -2240,7 +2429,7 @@ fn capture_thread(
         }
         // Microseconds so 60 fps is 16666 µs, not 16 ms (which would send at
         // 62.5 fps and drift away from the 60 fps RTP timestamps).
-        let target = Duration::from_micros(1_000_000 / fps.max(1) as u64);
+        let target = Duration::from_micros(1_000_000 / cur_fps.max(1) as u64);
         let elapsed = started.elapsed();
         if elapsed < target {
             thread::sleep(target - elapsed);
@@ -2440,7 +2629,9 @@ fn rtp_capabilities() -> Value {
     })
 }
 
-fn audio_rtp_parameters(ssrc: u32, mid: &str) -> Value {
+fn audio_rtp_parameters(ssrc: u32, mid: &str, stereo: bool, bitrate_kbps: u32) -> Value {
+    let stereo_flag = if stereo { 1 } else { 0 };
+    let bitrate_kbps = crate::config::audio_bitrate_kbps(bitrate_kbps);
     json!({
         "mid": mid,
         "codecs": [{
@@ -2450,8 +2641,8 @@ fn audio_rtp_parameters(ssrc: u32, mid: &str) -> Value {
             "clockRate": 48000,
             "channels": 2,
             "parameters": {
-                "useinbandfec": 1, "usedtx": 1, "stereo": 0, "sprop-stereo": 0,
-                "maxplaybackrate": 48000, "maxaveragebitrate": 128000
+                "useinbandfec": 1, "usedtx": 0, "stereo": stereo_flag, "sprop-stereo": stereo_flag,
+                "maxplaybackrate": 48000, "maxaveragebitrate": bitrate_kbps * 1000
             },
             "rtcpFeedback": []
         }],
@@ -2517,6 +2708,7 @@ async fn run(
     output_device: Option<String>,
     hardware_acceleration: bool,
     adaptive_bitrate: bool,
+    voice_options: VoiceOptions,
     mic_filters: audio_engine::MicFilterConfig,
     initial_mic_muted: bool,
     initial_sound_muted: bool,
@@ -2619,7 +2811,12 @@ async fn run(
             Some(json!({
                 "transportId": pparams["id"],
                 "kind": "audio",
-                "rtpParameters": audio_rtp_parameters(ssrc_audio, MID_AUDIO)
+                "rtpParameters": audio_rtp_parameters(
+                    ssrc_audio,
+                    MID_AUDIO,
+                    voice_options.stereo_input,
+                    voice_options.mic_bitrate_kbps,
+                )
             })),
         )
         .await
@@ -2670,8 +2867,17 @@ async fn run(
 
     // Microphone capture -> media loop.
     let (mic_tx, mic_rx) = std_mpsc::channel::<Vec<u8>>();
-    let mic_handle: Option<MicHandle> =
-        match audio_engine::start_mic(mic_tx, mic_device, mic_filters, initial_mic_muted) {
+    let mic_options = audio_engine::MicEncodeOptions {
+        bitrate_bps: crate::config::audio_bitrate_kbps(voice_options.mic_bitrate_kbps) * 1000,
+        stereo: voice_options.stereo_input,
+    };
+    let mic_handle: Option<MicHandle> = match audio_engine::start_mic(
+        mic_tx,
+        mic_device,
+        mic_filters,
+        mic_options,
+        initial_mic_muted,
+    ) {
         Ok(h) => Some(h),
         Err(e) => {
             let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!("mikrofon: {e}", "microphone: {e}")));
@@ -2750,6 +2956,7 @@ async fn run(
                                         force_key,
                                         shared,
                                         adaptive_capture,
+                                        voice_options.screen_degradation,
                                     )
                                 });
                                 sharing_screen = true;
@@ -2764,7 +2971,9 @@ async fn run(
                                             "kind": "screen_audio",
                                             "rtpParameters": audio_rtp_parameters(
                                                 ssrc_screen_audio,
-                                                MID_SCREEN_AUDIO
+                                                MID_SCREEN_AUDIO,
+                                                false,
+                                                voice_options.screen_audio_bitrate_kbps,
                                             )
                                         })),
                                     )
@@ -2773,7 +2982,13 @@ async fn run(
                                     Ok(_) => {
                                         let (audio_tx, audio_rx) =
                                             std_mpsc::channel::<Vec<u8>>();
-                                        match screen_audio::start_screen_audio(audio_pid, audio_tx)
+                                        match screen_audio::start_screen_audio(
+                                            audio_pid,
+                                            audio_tx,
+                                            crate::config::audio_bitrate_kbps(
+                                                voice_options.screen_audio_bitrate_kbps,
+                                            ) * 1000,
+                                        )
                                         {
                                             Ok(handle) => {
                                                 screen_audio_handle = Some(handle);
@@ -3365,5 +3580,130 @@ mod rtp_tests {
         expected.extend_from_slice(&seq);
         expected.extend_from_slice(&frame);
         assert_eq!(data, expected);
+    }
+
+    #[test]
+    fn audio_rtp_parameters_follow_stereo_and_bitrate() {
+        let mono = audio_rtp_parameters(42, MID_AUDIO, false, 128);
+        let p = &mono["codecs"][0]["parameters"];
+        assert_eq!(p["stereo"], 0);
+        assert_eq!(p["sprop-stereo"], 0);
+        assert_eq!(p["usedtx"], 0);
+        assert_eq!(p["maxaveragebitrate"], 128_000);
+
+        let stereo = audio_rtp_parameters(43, MID_AUDIO, true, 320);
+        let p = &stereo["codecs"][0]["parameters"];
+        assert_eq!(p["stereo"], 1);
+        assert_eq!(p["sprop-stereo"], 1);
+        assert_eq!(p["maxaveragebitrate"], 320_000);
+
+        // Unlisted bitrates fall back to the nearest offered choice.
+        let odd = audio_rtp_parameters(44, MID_AUDIO, false, 999);
+        assert_eq!(odd["codecs"][0]["parameters"]["maxaveragebitrate"], 320_000);
+    }
+
+    #[test]
+    fn screen_degradation_auto_keeps_size_and_fps() {
+        // Auto only lowers the bitrate, even when the budget is tiny.
+        assert_eq!(
+            screen_degradation_plan(
+                ScreenDegradation::Auto,
+                1920,
+                1080,
+                30,
+                4_500_000,
+                Some(300_000)
+            ),
+            (1920, 1080, 30)
+        );
+        // With no estimate yet the chosen quality is kept in every mode.
+        for pref in [
+            ScreenDegradation::Auto,
+            ScreenDegradation::Balanced,
+            ScreenDegradation::Framerate,
+            ScreenDegradation::Resolution,
+        ] {
+            assert_eq!(
+                screen_degradation_plan(pref, 1280, 720, 60, 4_500_000, None),
+                (1280, 720, 60)
+            );
+            assert_eq!(
+                screen_degradation_plan(pref, 1280, 720, 60, 4_500_000, Some(9_000_000)),
+                (1280, 720, 60)
+            );
+        }
+    }
+
+    #[test]
+    fn screen_degradation_modes_lower_the_right_dimension() {
+        let base = 4_500_000;
+        let low = Some(1_500_000); // One third of the chosen bitrate.
+        // Framerate keeps the frame rate and lowers the resolution.
+        let (w, h, fps) =
+            screen_degradation_plan(ScreenDegradation::Framerate, 1920, 1080, 30, base, low);
+        assert!(w < 1920 && h < 1080);
+        assert_eq!((w % 2, h % 2), (0, 0));
+        assert_eq!(fps, 30);
+        // Resolution keeps the size and lowers the frame rate.
+        assert_eq!(
+            screen_degradation_plan(ScreenDegradation::Resolution, 1920, 1080, 30, base, low),
+            (1920, 1080, 15)
+        );
+        // Balanced lowers both.
+        let (w, h, fps) =
+            screen_degradation_plan(ScreenDegradation::Balanced, 1920, 1080, 30, base, low);
+        assert!(w < 1920 && h < 1080 && fps < 30);
+        // A healthy budget keeps everything.
+        assert_eq!(
+            screen_degradation_plan(
+                ScreenDegradation::Balanced,
+                1920,
+                1080,
+                30,
+                base,
+                Some(4_000_000)
+            ),
+            (1920, 1080, 30)
+        );
+        // A very low budget never drops below the floor nor to zero.
+        let (w, h, fps) = screen_degradation_plan(
+            ScreenDegradation::Resolution,
+            640,
+            360,
+            15,
+            base,
+            Some(100_000),
+        );
+        assert_eq!((w, h), (640, 360));
+        assert_eq!(fps, 5);
+        let (w, h, fps) = screen_degradation_plan(
+            ScreenDegradation::Framerate,
+            640,
+            360,
+            15,
+            base,
+            Some(100_000),
+        );
+        assert!(w >= 160 && h >= 90 && w < 640 && h < 360);
+        assert_eq!(fps, 15);
+    }
+
+    #[test]
+    fn screen_degradation_pref_parses() {
+        assert_eq!(ScreenDegradation::from_pref("auto"), ScreenDegradation::Auto);
+        assert_eq!(
+            ScreenDegradation::from_pref("balanced"),
+            ScreenDegradation::Balanced
+        );
+        assert_eq!(
+            ScreenDegradation::from_pref("framerate"),
+            ScreenDegradation::Framerate
+        );
+        assert_eq!(
+            ScreenDegradation::from_pref("resolution"),
+            ScreenDegradation::Resolution
+        );
+        assert_eq!(ScreenDegradation::from_pref("unknown"), ScreenDegradation::Auto);
+        assert_eq!(ScreenDegradation::from_pref(""), ScreenDegradation::Auto);
     }
 }
