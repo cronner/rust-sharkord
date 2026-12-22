@@ -35,6 +35,7 @@ A native desktop client for [Sharkord](https://github.com/Sharkord), written in 
 | `assets/` | App icon (`sharkord.ico`, `sharkord.png`) used by the exe, installer and shortcuts, plus `make_icon.py` that regenerates it from the logo in `branding.rs` |
 | `installer/` | Inno Setup script (`Sharkord.iss`) and build script (`build.ps1`) for the Windows installer |
 | `docs/` | Architecture and protocol notes; local analysis reports go in `docs/reports/` (ignored by git) |
+| `CHANGELOG.md` | Version history of the most important changes |
 
 ## Requirements
 
@@ -101,6 +102,8 @@ Get-FileHash .\Sharkord-Setup-*.exe -Algorithm SHA256
 ```
 
 The product name and product version (Product version / Produktversion) in the file properties show which release a file belongs to.
+
+See [CHANGELOG.md](CHANGELOG.md) for the most important changes in each version.
 
 ## Tests
 
