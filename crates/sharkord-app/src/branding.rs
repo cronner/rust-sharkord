@@ -78,12 +78,12 @@ fn sample(u: f32, v: f32) -> (f32, f32, f32, f32) {
     let mut r = TOP.0 as f32 + (BOTTOM.0 as f32 - TOP.0 as f32) * t;
     let mut g = TOP.1 as f32 + (BOTTOM.1 as f32 - TOP.1 as f32) * t;
     let mut b = TOP.2 as f32 + (BOTTOM.2 as f32 - TOP.2 as f32) * t;
-    let fin: f32 = if v <= 0.72 && v >= 0.24 && point_in_poly(u, v, &FIN) {
+    let fin: f32 = if (0.24..=0.72).contains(&v) && point_in_poly(u, v, &FIN) {
         1.0
     } else {
         0.0
     };
-    let wave: f32 = if u >= 0.22 && u <= 0.78 && (v - wave_y(u)).abs() <= 0.0225 {
+    let wave: f32 = if (0.22..=0.78).contains(&u) && (v - wave_y(u)).abs() <= 0.0225 {
         1.0
     } else {
         0.0

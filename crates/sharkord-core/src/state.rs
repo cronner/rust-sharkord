@@ -608,7 +608,7 @@ impl ClientState {
         let at_end = self
             .messages
             .last()
-            .map_or(true, |m| (m.created_at, m.id) <= key);
+            .is_none_or(|m| (m.created_at, m.id) <= key);
         self.messages.push(message);
         if !at_end {
             self.messages.sort_by_key(|m| (m.created_at, m.id));

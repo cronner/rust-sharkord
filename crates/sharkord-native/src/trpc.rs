@@ -63,7 +63,7 @@ impl TrpcClient {
         let (mut sink, mut stream) = ws.split();
 
         sink.send(WsMessage::Text(
-            protocol::connection_params_frame(token).into(),
+            protocol::connection_params_frame(token),
         ))
         .await
         .map_err(|e| TrpcError::Disconnected(e.to_string()))?;
@@ -252,7 +252,7 @@ impl TrpcClient {
         } else {
             protocol::query_frame(id, path, input)
         };
-        if self.out_tx.send(WsMessage::Text(frame.into())).is_err() {
+        if self.out_tx.send(WsMessage::Text(frame)).is_err() {
             self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             return Err(TrpcError::Disconnected("writer stopped".to_string()));
         }
@@ -282,7 +282,7 @@ impl TrpcClient {
         self.subs.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
 
         let frame = protocol::subscription_frame(id, path, input);
-        if self.out_tx.send(WsMessage::Text(frame.into())).is_err() {
+        if self.out_tx.send(WsMessage::Text(frame)).is_err() {
             self.subs.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             return Err(TrpcError::Disconnected("writer stopped".to_string()));
         }

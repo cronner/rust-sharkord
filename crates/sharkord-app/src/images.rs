@@ -73,7 +73,6 @@ impl ImageCache {
     /// Return the texture for `url`, starting a background fetch the first time.
     pub fn texture(
         &mut self,
-        ctx: &egui::Context,
         cmd_tx: &UnboundedSender<UiCommand>,
         url: &str,
     ) -> Option<egui::TextureId> {
@@ -257,6 +256,7 @@ pub fn find_custom_emoji<'a>(state: &'a ClientState, name: &str) -> Option<&'a V
 }
 
 /// Draw a circular avatar: image when available, otherwise the colored initial.
+#[allow(clippy::too_many_arguments)]
 pub fn paint_avatar(
     painter: &egui::Painter,
     center: egui::Pos2,

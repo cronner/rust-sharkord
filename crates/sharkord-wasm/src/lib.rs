@@ -445,29 +445,49 @@ pub extern "C" fn shark_alloc(len: usize) -> *mut u8 {
     ptr
 }
 
+/// # Safety
+///
+/// `ptr` must be null or a pointer returned by [`shark_alloc`] for the
+/// same `len`, and it must not be used again after this call.
 #[no_mangle]
 pub unsafe extern "C" fn shark_free(ptr: *mut u8, len: usize) {
     if !ptr.is_null() {
+        // SAFETY: shark_alloc allocated a Vec<u8> with this pointer and capacity
+        // `len` and leaked it; JS calls this once with the same pointer and length.
         drop(Vec::from_raw_parts(ptr, len, len));
     }
 }
 
+/// # Safety
+///
+/// `ptr` must be null or point to `len` initialized bytes from
+/// [`shark_alloc`] with the same `len`; the buffer is consumed (freed) by
+/// this call. The returned pointer must be freed with [`shark_free_result`].
 #[no_mangle]
 pub unsafe extern "C" fn shark_dispatch(ptr: *mut u8, len: usize) -> *mut u8 {
     let input = if ptr.is_null() || len == 0 {
         Vec::new()
     } else {
+        // SAFETY: the caller passes a buffer from shark_alloc(len) and gives
+        // ownership to this call; length and capacity are both `len`.
         Vec::from_raw_parts(ptr, len, len)
     };
     let text = String::from_utf8_lossy(&input);
     to_js(dispatch_json(&text))
 }
 
+/// # Safety
+///
+/// `ptr` must be null or a pointer returned by a previous call to
+/// [`shark_dispatch`], and it must not be used again after this call.
 #[no_mangle]
 pub unsafe extern "C" fn shark_free_result(ptr: *mut u8) {
     if ptr.is_null() {
         return;
     }
+    // SAFETY: to_js returned a Box<[u8]> whose first four bytes hold the payload
+    // length in little endian, so the pointer and total length match the boxed
+    // slice exactly; the box is reclaimed once here.
     let len = u32::from_le_bytes([*ptr, *ptr.add(1), *ptr.add(2), *ptr.add(3)]) as usize + 4;
     drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)));
 }

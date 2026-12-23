@@ -268,6 +268,8 @@ mod windows_impl {
 
     impl Drop for TrayShared {
         fn drop(&mut self) {
+            // SAFETY: both HICONs were created by create_hicon and are owned by this
+            // TrayShared; DestroyIcon frees each once.
             unsafe {
                 let _ = DestroyIcon(self.hicon);
                 let _ = DestroyIcon(self.hicon_badge);
@@ -303,55 +305,71 @@ mod windows_impl {
     }
 
     fn notify_icon(hwnd: HWND, hicon: HICON, unread: i64) -> NOTIFYICONDATAW {
-        let mut nid = NOTIFYICONDATAW::default();
-        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = hwnd;
-        nid.uID = TRAY_ICON_ID;
-        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        nid.uCallbackMessage = WM_TRAY_ICON;
-        nid.hIcon = hicon;
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_TRAY_ICON,
+            hIcon: hicon,
+            ..Default::default()
+        };
         set_wide_field(&mut nid.szTip, &tray_tip(unread));
         nid
     }
 
+    // SAFETY: `hwnd` must be the live tray window and `shared` its TrayShared;
+    // the NOTIFYICONDATAW is fully initialized for NIM_ADD.
     unsafe fn add_icon(hwnd: HWND, shared: &TrayShared) -> bool {
         let nid = notify_icon(hwnd, shared.current_hicon(), shared.unread);
         Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
     }
 
+    // SAFETY: same as add_icon: live tray window and its TrayShared; the icon
+    // handle belongs to `shared` and the struct size is set for NIM_MODIFY.
     unsafe fn modify_icon(hwnd: HWND, shared: &TrayShared) {
-        let mut nid = NOTIFYICONDATAW::default();
-        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = hwnd;
-        nid.uID = TRAY_ICON_ID;
-        nid.uFlags = NIF_ICON | NIF_TIP;
-        nid.hIcon = shared.current_hicon();
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_ICON | NIF_TIP,
+            hIcon: shared.current_hicon(),
+            ..Default::default()
+        };
         set_wide_field(&mut nid.szTip, &tray_tip(shared.unread));
         let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 
+    // SAFETY: `hwnd` must be the tray window; NIM_DELETE only needs the window,
+    // icon id and struct size.
     unsafe fn remove_icon(hwnd: HWND) {
-        let mut nid = NOTIFYICONDATAW::default();
-        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = hwnd;
-        nid.uID = TRAY_ICON_ID;
+        let nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            ..Default::default()
+        };
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
     }
 
+    // SAFETY: live tray window and TrayShared; the notification strings are
+    // copied into the fixed arrays of NOTIFYICONDATAW before the call.
     unsafe fn show_balloon(hwnd: HWND, shared: &TrayShared, notification: &TrayNotification) {
-        let mut nid = NOTIFYICONDATAW::default();
-        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = hwnd;
-        nid.uID = TRAY_ICON_ID;
-        nid.uFlags = NIF_INFO;
-        set_wide_field(&mut nid.szInfoTitle, &notification.title);
-        set_wide_field(&mut nid.szInfo, &notification.body);
         let mut flags = NIIF_USER | NIIF_LARGE_ICON | NIIF_RESPECT_QUIET_TIME;
         if !notification.sound {
             flags |= NIIF_NOSOUND;
         }
-        nid.dwInfoFlags = flags;
-        nid.hBalloonIcon = shared.current_hicon();
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_INFO,
+            dwInfoFlags: flags,
+            hBalloonIcon: shared.current_hicon(),
+            ..Default::default()
+        };
+        set_wide_field(&mut nid.szInfoTitle, &notification.title);
+        set_wide_field(&mut nid.szInfo, &notification.body);
         if !Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
             let mut fallback = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
             if !notification.sound {
@@ -363,6 +381,10 @@ mod windows_impl {
         }
     }
 
+    // SAFETY: the RGBA buffer is checked to hold `pixels * 4` bytes; the
+    // CreateDIBSection bits stay valid while the bitmap exists and are written
+    // for exactly that size, the mask bitmap reads `mask_bits` for its stride,
+    // and both GDI objects are deleted after CreateIconIndirect.
     unsafe fn create_hicon(rgba: &[u8], size: i32) -> Result<HICON, String> {
         let pixels = (size as usize) * (size as usize);
         if size <= 0 || rgba.len() < pixels * 4 {
@@ -422,6 +444,8 @@ mod windows_impl {
         icon.map_err(|e| format!("CreateIconIndirect: {e}"))
     }
 
+    // SAFETY: `shared.main_hwnd` is the main window saved at tray start (0 is
+    // skipped); PostMessageW only queues WM_PAINT to it.
     unsafe fn send_event(shared: &TrayShared, event: TrayEvent) {
         let _ = shared.tx.send(event);
         shared.ctx.request_repaint();
@@ -437,6 +461,9 @@ mod windows_impl {
         }
     }
 
+    // SAFETY: `hwnd` is the live tray window; the popup menu is created and
+    // destroyed in this call, and TrackPopupMenu runs a nested loop during
+    // which TrayShared is not touched.
     unsafe fn show_menu(hwnd: HWND, tx: Sender<TrayEvent>, ctx: egui::Context, unread: i64) {
         let Ok(menu) = CreatePopupMenu() else {
             return;
@@ -488,6 +515,11 @@ mod windows_impl {
         }
     }
 
+    // SAFETY: Windows calls this procedure for the window created in
+    // tray_thread; GWLP_USERDATA holds a live TrayShared pointer until
+    // WM_NCDESTROY drops the box and clears the slot. Only WM_TRAY_NOTIFY
+    // carries a pointer (from notify); the other messages are values sent
+    // by Windows or posted by this module.
     unsafe extern "system" fn wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -593,6 +625,9 @@ mod windows_impl {
         tx: Sender<TrayEvent>,
         ready: Sender<Result<isize, String>>,
     ) {
+        // SAFETY: this thread owns the hidden tray window and its message loop;
+        // every handle is created and checked here, `shared` lives until
+        // WM_NCDESTROY, and callbacks run on this thread's loop.
         unsafe {
             let rgba = crate::branding::tray_icon_rgba();
             let hicon = match create_hicon(&rgba, TRAY_ICON_SIZE) {
@@ -717,6 +752,8 @@ mod windows_impl {
         if hwnd == 0 {
             return;
         }
+        // SAFETY: `hwnd` is the tray window handle from Tray (0 is skipped);
+        // PostMessageW only queues WM_CLOSE to that window.
         unsafe {
             let _ = PostMessageW(HWND(hwnd as *mut c_void), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
@@ -727,6 +764,8 @@ mod windows_impl {
             return;
         }
         let value = unread.clamp(0, 9999) as usize;
+        // SAFETY: `hwnd` is the live tray window (0 is skipped); the unread count
+        // is clamped and passed by value in WPARAM.
         unsafe {
             let _ = PostMessageW(
                 HWND(hwnd as *mut c_void),
@@ -742,6 +781,9 @@ mod windows_impl {
             return;
         }
         let ptr = Box::into_raw(Box::new(notification));
+        // SAFETY: the notification is boxed so its pointer stays valid until the
+        // tray thread takes it back in WM_TRAY_NOTIFY; on a failed post the box is
+        // reclaimed here.
         unsafe {
             if PostMessageW(
                 HWND(hwnd as *mut c_void),
@@ -757,6 +799,8 @@ mod windows_impl {
     }
 
     pub fn wake_main_window() {
+        // SAFETY: find_main_window returns a live HWND or None; posting WM_PAINT
+        // only wakes the event loop.
         unsafe {
             if let Some(hwnd) = find_main_window() {
                 let _ = PostMessageW(hwnd, WM_PAINT, WPARAM(0), LPARAM(0));
@@ -784,6 +828,9 @@ mod windows_impl {
     /// to Windows, but take it off the taskbar and out of Alt+Tab and move it
     /// far off-screen.
     pub fn hide_main_window() {
+        // SAFETY: all calls use the main window HWND from find_main_window and
+        // fixed-size placement/rect values owned by this function; HIDDEN_WINDOW
+        // keeps the saved state on the same UI thread for show_main_window.
         unsafe {
             let Some(hwnd) = find_main_window() else {
                 return;
@@ -857,6 +904,9 @@ mod windows_impl {
         let Some(state) = state else {
             return;
         };
+        // SAFETY: `state` was saved from the live main window by
+        // hide_main_window on this UI thread; IsWindow guards a closed window and
+        // all values come from that saved state.
         unsafe {
             let hwnd = HWND(state.hwnd as *mut c_void);
             if !IsWindow(hwnd).as_bool() {
@@ -879,6 +929,9 @@ mod windows_impl {
 
     pub fn claim_single_instance() -> bool {
         let name = wide(INSTANCE_MUTEX);
+        // SAFETY: CreateMutexW gets a NUL-terminated name and returns an owned
+        // handle; the handle is closed when another instance owns the mutex,
+        // otherwise kept open for the process lifetime.
         unsafe {
             match CreateMutexW(None, BOOL(0), PCWSTR(name.as_ptr())) {
                 Ok(handle) => {
@@ -895,17 +948,23 @@ mod windows_impl {
         }
     }
 
+    // SAFETY: passes a NUL-terminated class name and a null window name to
+    // FindWindowW; callers check the returned HWND before use.
     unsafe fn find_tray_window() -> Option<HWND> {
         let class_name = wide("SharkordTrayWindow");
         FindWindowW(PCWSTR(class_name.as_ptr()), PCWSTR(std::ptr::null())).ok()
     }
 
+    // SAFETY: passes a null class name and a NUL-terminated window title to
+    // FindWindowW; callers check the returned HWND where needed.
     unsafe fn find_main_window() -> Option<HWND> {
         let title = wide("Sharkord");
         FindWindowW(PCWSTR(std::ptr::null()), PCWSTR(title.as_ptr())).ok()
     }
 
     pub fn wake_existing_instance() -> bool {
+        // SAFETY: handles come from FindWindowW and are only passed to
+        // ShowWindow, SetForegroundWindow and PostMessageW; failures return false.
         unsafe {
             if let Some(hwnd) = find_tray_window() {
                 return PostMessageW(hwnd, WM_TRAY_SHOW, WPARAM(0), LPARAM(0)).is_ok();
@@ -920,6 +979,8 @@ mod windows_impl {
     }
 
     pub fn quit_existing_instance(timeout_ms: u32) -> bool {
+        // SAFETY: posts to live windows found by FindWindowW, then opens, waits
+        // on and closes the named mutex handle; all handles are released.
         unsafe {
             let sent = if let Some(hwnd) = find_tray_window() {
                 PostMessageW(hwnd, WM_TRAY_QUIT, WPARAM(0), LPARAM(0)).is_ok()
@@ -946,6 +1007,9 @@ mod windows_impl {
         let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
         let value_name = wide("Sharkord");
         let mut key = HKEY::default();
+        // SAFETY: registry subkey and value name are NUL-terminated UTF-16
+        // buffers that outlive the calls; handles are closed on every path after
+        // opening or creating, and the value bytes are UTF-16 for REG_SZ.
         unsafe {
             if enabled {
                 let exe = std::env::current_exe()

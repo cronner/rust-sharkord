@@ -76,6 +76,8 @@ use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHR
 static MF_INIT: Once = Once::new();
 
 fn init_mf() {
+    // SAFETY: COM and Media Foundation are initialized once per process before
+    // any MFT is created; both calls take no pointers.
     MF_INIT.call_once(|| unsafe {
         let _ = CoInitializeEx(None::<*const c_void>, COINIT_MULTITHREADED);
         let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
@@ -94,13 +96,6 @@ impl VideoCodec {
         match self {
             VideoCodec::H264 => "H.264",
             VideoCodec::Av1 => "AV1",
-        }
-    }
-
-    pub fn mime(self) -> &'static str {
-        match self {
-            VideoCodec::H264 => "video/H264",
-            VideoCodec::Av1 => "video/AV1",
         }
     }
 
@@ -205,7 +200,6 @@ pub fn annexb_from_nals(nals: &[Vec<u8>]) -> Vec<u8> {
 }
 
 /// True when the NAL units contain an IDR slice (type 5) or SPS (type 7).
-#[allow(dead_code)]
 pub fn is_keyframe(nals: &[Vec<u8>]) -> bool {
     nals.iter().any(|n| {
         n.first()
@@ -508,7 +502,7 @@ fn rgba_to_nv12(rgba: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
     let (y_plane, uv_plane) = out.split_at_mut(w * h);
     if !y_plane.is_empty() {
         let threads = conversion_threads(pairs.max(1));
-        let pairs_per = (pairs.max(1) + threads - 1) / threads;
+        let pairs_per = pairs.max(1).div_ceil(threads);
         std::thread::scope(|scope| {
             let mut y_rest: &mut [u8] = y_plane;
             let mut uv_rest: &mut [u8] = uv_plane;
@@ -531,7 +525,7 @@ fn rgba_to_nv12(rgba: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
                             let src = &rgba[src_start..src_start + w * 4];
                             let dst_start = (pair * 2 + r) * w;
                             let dst = &mut y_chunk[dst_start..dst_start + w];
-                            for (px, d) in src.chunks_exact(4).zip(dst.iter_mut()) {
+                            for (px, d) in src.as_chunks::<4>().0.iter().zip(dst.iter_mut()) {
                                 let yv = ((66 * px[0] as u32
                                     + 129 * px[1] as u32
                                     + 25 * px[2] as u32
@@ -571,7 +565,7 @@ fn rgba_to_nv12(rgba: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
         let src_start = y * w * 4;
         let src = &rgba[src_start..src_start + w * 4];
         let dst = &mut y_plane[y * w..y * w + w];
-        for (px, d) in src.chunks_exact(4).zip(dst.iter_mut()) {
+        for (px, d) in src.as_chunks::<4>().0.iter().zip(dst.iter_mut()) {
             let yv = ((66 * px[0] as u32 + 129 * px[1] as u32 + 25 * px[2] as u32 + 128) >> 8) + 16;
             *d = yv.min(255) as u8;
         }
@@ -594,7 +588,7 @@ fn nv12_to_rgba(data: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
     }
     let mut out = vec![0u8; w * h * 4];
     let threads = conversion_threads(h);
-    let rows_per = (h + threads - 1) / threads;
+    let rows_per = h.div_ceil(threads);
     std::thread::scope(|scope| {
         let mut out_rest: &mut [u8] = &mut out;
         for t in 0..threads {
@@ -612,8 +606,8 @@ fn nv12_to_rgba(data: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
                     let uv_row = &data[uv_start..uv_start + w];
                     let dst_start = (y - y0) * w * 4;
                     let dst = &mut chunk[dst_start..dst_start + w * 4];
-                    for x in 0..w {
-                        let c = y_row[x] as i32 - 16;
+                    for (x, &yv) in y_row.iter().enumerate() {
+                        let c = yv as i32 - 16;
                         let uo = (x / 2) * 2;
                         let d = uv_row[uo] as i32 - 128;
                         let e = uv_row[uo + 1] as i32 - 128;
@@ -660,6 +654,9 @@ fn rgb32_to_rgba(data: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
 // MFT helpers
 // ---------------------------------------------------------------------------
 
+// SAFETY: MFTEnum2/MFTEnumEx allocate the IMFActivate array with
+// CoTaskMemAlloc; it is read for `count` entries and freed with
+// CoTaskMemFree, and the type descriptors are valid when present.
 unsafe fn enum_mfts(
     category: GUID,
     hardware: bool,
@@ -708,6 +705,9 @@ unsafe fn enum_mfts(
     list
 }
 
+// SAFETY: Lock returns a pointer valid until Unlock; the bytes are copied
+// into a Vec for the reported length and the buffer is unlocked on the
+// same path.
 unsafe fn read_sample_bytes(sample: &IMFSample) -> Result<Vec<u8>, String> {
     let buffer = sample
         .ConvertToContiguousBuffer()
@@ -728,6 +728,8 @@ unsafe fn read_sample_bytes(sample: &IMFSample) -> Result<Vec<u8>, String> {
 
 /// Lock a sample's buffer and run `f` on the bytes directly, without copying
 /// them into a new Vec first.
+// SAFETY: same lock contract as read_sample_bytes; the borrowed slice is
+// only passed to `f` while the buffer is locked and unlocked before return.
 unsafe fn with_sample_bytes<T>(
     sample: &IMFSample,
     f: impl FnOnce(&[u8]) -> T,
@@ -750,6 +752,8 @@ unsafe fn with_sample_bytes<T>(
     Ok(result)
 }
 
+// SAFETY: Media Foundation is initialized before encoder use; both factory
+// calls return owned COM objects and the buffer is at least one byte.
 unsafe fn make_empty_sample(cap: usize) -> Result<IMFSample, String> {
     let buffer: IMFMediaBuffer = MFCreateMemoryBuffer(cap.max(1) as u32)
         .map_err(|e| format!("MFCreateMemoryBuffer: {e}"))?;
@@ -760,6 +764,9 @@ unsafe fn make_empty_sample(cap: usize) -> Result<IMFSample, String> {
     Ok(sample)
 }
 
+// SAFETY: the buffer is locked for writing and the copy is bounded by
+// `data.len()`, which callers keep within the sample capacity; the buffer
+// is unlocked before the length and timing are set.
 unsafe fn fill_sample(
     sample: &IMFSample,
     data: &[u8],
@@ -790,6 +797,9 @@ unsafe fn fill_sample(
 }
 
 /// Return a reusable sample with room for `len` bytes, creating it once.
+// SAFETY: creates or reuses Media Foundation samples like
+// make_empty_sample; `cap` tracks the buffer size so callers never write
+// past it.
 unsafe fn ensure_cached_sample(
     slot: &mut Option<IMFSample>,
     cap: &mut usize,
@@ -808,6 +818,8 @@ unsafe fn ensure_cached_sample(
     Ok(sample)
 }
 
+// SAFETY: Media Foundation is initialized; the buffer fits `data.len()`
+// bytes, is filled and unlocked, then wrapped in an owned IMFSample.
 unsafe fn make_sample(data: &[u8], time_100ns: i64, duration_100ns: i64) -> Result<IMFSample, String> {
     let buffer: IMFMediaBuffer =
         MFCreateMemoryBuffer(data.len().max(1) as u32).map_err(|e| format!("MFCreateMemoryBuffer: {e}"))?;
@@ -831,6 +843,8 @@ unsafe fn make_sample(data: &[u8], time_100ns: i64, duration_100ns: i64) -> Resu
     Ok(sample)
 }
 
+// SAFETY: same contract as make_sample; the buffer is unlocked before the
+// sample is handed to the decoder.
 unsafe fn make_sample_dec(data: &[u8]) -> Result<IMFSample, String> {
     let buffer: IMFMediaBuffer =
         MFCreateMemoryBuffer(data.len().max(1) as u32).map_err(|e| format!("MFCreateMemoryBuffer: {e}"))?;
@@ -852,6 +866,8 @@ unsafe fn make_sample_dec(data: &[u8]) -> Result<IMFSample, String> {
     Ok(sample)
 }
 
+// SAFETY: `transform` is a live IMFTransform; the VARIANT lives for the
+// call and ICodecAPI::SetValue only reads it.
 unsafe fn set_codec_u32(transform: &IMFTransform, api: &GUID, value: u32) {
     if let Ok(codec) = transform.cast::<ICodecAPI>() {
         let v = VARIANT::from(value);
@@ -859,6 +875,8 @@ unsafe fn set_codec_u32(transform: &IMFTransform, api: &GUID, value: u32) {
     }
 }
 
+// SAFETY: same as set_codec_u32: live transform and a VARIANT that outlives
+// the call.
 unsafe fn set_codec_bool(transform: &IMFTransform, api: &GUID, value: bool) {
     if let Ok(codec) = transform.cast::<ICodecAPI>() {
         let v = VARIANT::from(value);
@@ -869,6 +887,8 @@ unsafe fn set_codec_bool(transform: &IMFTransform, api: &GUID, value: bool) {
 /// Asynchronous MFTs (hardware codecs and some software codecs) must be
 /// unlocked before their media types can be configured. Returns true when the
 /// transform is asynchronous.
+// SAFETY: `transform` is a live IMFTransform; its attributes and
+// asynchronous-processing flag are owned COM calls.
 unsafe fn unlock_async_mft(transform: &IMFTransform) -> bool {
     if let Ok(attrs) = transform.GetAttributes() {
         if attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0 {
@@ -881,6 +901,8 @@ unsafe fn unlock_async_mft(transform: &IMFTransform) -> bool {
 
 /// Drain available events from an asynchronous MFT and count how many events of
 /// the wanted type were seen. Each such event grants one ProcessOutput call.
+// SAFETY: `events` is the live event generator of the MFT owned by the
+// encoder or decoder; GetEvent returns owned event objects.
 unsafe fn take_async_event(
     events: &IMFMediaEventGenerator,
     wanted: u32,
@@ -904,6 +926,7 @@ unsafe fn take_async_event(
     Ok(count)
 }
 
+// SAFETY: same contract as take_async_event; polls on the calling thread.
 unsafe fn wait_async_event(
     events: &IMFMediaEventGenerator,
     wanted: u32,
@@ -954,28 +977,8 @@ pub struct H264Encoder {
 }
 
 impl H264Encoder {
-    pub fn new(
-        width: u32,
-        height: u32,
-        fps: u32,
-        bitrate_bps: u32,
-    ) -> Result<Self, String> {
-        Self::new_with_hardware(width, height, fps, bitrate_bps, true)
-    }
-
-    /// Like `new`, but `allow_hardware = false` forces a software encoder.
-    pub fn new_with_hardware(
-        width: u32,
-        height: u32,
-        fps: u32,
-        bitrate_bps: u32,
-        allow_hardware: bool,
-    ) -> Result<Self, String> {
-        Self::new_with_hardware_gpu(width, height, fps, bitrate_bps, allow_hardware, None)
-    }
-
-    /// Like `new_with_hardware`, but `gpu_name` picks the graphics adapter for
-    /// hardware encoding. `None` or an empty name lets Windows choose.
+    /// `gpu_name` picks the graphics adapter for hardware encoding. `None` or
+    /// an empty name lets Windows choose.
     pub fn new_with_hardware_gpu(
         width: u32,
         height: u32,
@@ -1017,6 +1020,9 @@ impl H264Encoder {
             return Err(tr!("ugyldig video-størrelse", "invalid video size").to_string());
         }
         let fps = fps.max(1);
+        // SAFETY: Media Foundation is initialized by init_mf above; enumeration
+        // descriptors point to locals that outlive the calls, each opened encoder
+        // is an owned COM interface, and the returned encoder keeps it alive.
         unsafe {
             let in_info = MFT_REGISTER_TYPE_INFO {
                 guidMajorType: MFMediaType_Video,
@@ -1096,6 +1102,8 @@ impl H264Encoder {
         if bitrate_bps == self.bitrate_bps {
             return true;
         }
+        // SAFETY: `self.transform` is the live encoder MFT owned by this encoder;
+        // the VARIANT lives for the call and ICodecAPI::SetValue only reads it.
         let accepted = unsafe {
             match self.transform.cast::<ICodecAPI>() {
                 Ok(codec) => {
@@ -1193,6 +1201,9 @@ impl H264Encoder {
     /// Build the input sample for one frame. Synchronous encoders reuse the
     /// same sample buffer between frames; asynchronous (hardware) encoders get
     /// a fresh sample because they may still hold the previous one.
+    // SAFETY: `nv12` is the caller's validated frame, Media Foundation was
+    // initialized by the encoder constructor, and the cached sample capacity is
+    // grown to fit `nv12.len()`.
     unsafe fn input_sample(
         &mut self,
         nv12: &[u8],
@@ -1258,6 +1269,8 @@ impl H264Encoder {
             let activate = self.candidates[idx].0.clone();
             let hardware = self.candidates[idx].1;
             let label = if hardware { "hardware" } else { "software" };
+            // SAFETY: the activation object comes from `self.candidates`, which keeps
+            // it alive; the new encoder takes ownership of the opened transform.
             let opened = unsafe {
                 open_encoder_candidate(
                     &activate,
@@ -1292,6 +1305,9 @@ impl H264Encoder {
         force_keyframe: bool,
     ) -> Result<Vec<EncodedAu>, String> {
         let force_keyframe = force_keyframe || self.frame_index == 0;
+        // SAFETY: `self` owns a live encoder MFT configured for this size; the
+        // helpers follow the Media Foundation contracts above, and ProcessInput /
+        // ProcessOutput receive valid samples and buffers.
         unsafe {
             if force_keyframe {
                 set_codec_bool(
@@ -1379,6 +1395,9 @@ impl H264Encoder {
         }
     }
 
+    // SAFETY: the transform is a live MFT owned by this encoder; ProcessOutput
+    // gets a sized MFT_OUTPUT_DATA_BUFFER whose sample and events are taken
+    // and released after the call, and async credits come from its own events.
     unsafe fn drain(&mut self) -> Result<Vec<EncodedAu>, String> {
         let mut result = Vec::new();
         let info = self
@@ -1474,6 +1493,9 @@ impl H264Encoder {
     }
 }
 
+// SAFETY: `transform` must be an activated, unlocked encoder MFT owned by
+// the caller; all media types and codec API calls are owned COM calls on
+// the MFT's thread.
 unsafe fn configure_encoder(
     transform: &IMFTransform,
     width: u32,
@@ -1610,6 +1632,9 @@ unsafe fn configure_encoder(
 
 /// Activate and configure one encoder candidate MFT.
 #[allow(clippy::too_many_arguments)]
+// SAFETY: `activate` must be a live IMFActivate for an encoder MFT;
+// activation transfers an owned IMFTransform to the new encoder, which is
+// configured on the calling thread.
 unsafe fn open_encoder_candidate(
     activate: &IMFActivate,
     hardware: bool,
@@ -1686,25 +1711,9 @@ pub struct H264Decoder {
 }
 
 impl H264Decoder {
-    pub fn new() -> Result<Self, String> {
-        Self::new_with_hardware(true)
-    }
-
-    /// Like `new`, but `allow_hardware = false` forces a software decoder.
-    pub fn new_with_hardware(allow_hardware: bool) -> Result<Self, String> {
-        Self::new_with_hardware_gpu(allow_hardware, None)
-    }
-
-    /// Like `new_with_hardware`, but `gpu_name` picks the graphics adapter for
-    /// hardware decoding. `None` or an empty name lets Windows choose.
-    pub fn new_with_hardware_gpu(
-        allow_hardware: bool,
-        gpu_name: Option<&str>,
-    ) -> Result<Self, String> {
-        Self::new_with_codec(VideoCodec::H264, allow_hardware, gpu_name)
-    }
-
-    /// Creates a decoder for the chosen codec (H.264 or AV1).
+    /// Creates a decoder for the chosen codec (H.264 or AV1). `allow_hardware
+    /// = false` forces a software decoder; `gpu_name` picks the graphics
+    /// adapter for hardware decoding.
     pub fn new_with_codec(
         codec: VideoCodec,
         allow_hardware: bool,
@@ -1799,6 +1808,9 @@ impl H264Decoder {
         if !self.configured {
             self.configure()?;
         }
+        // SAFETY: configure() above ensured `self.transform` is a live decoder MFT;
+        // the input sample is fresh and owned, and draining follows the same buffer
+        // rules as the encoder.
         unsafe {
             let transform = self.transform.as_ref().unwrap().clone();
             let _ = pts_90k;
@@ -1834,6 +1846,9 @@ impl H264Decoder {
                 .unwrap_or((0, 0)),
             VideoCodec::Av1 => (self.width, self.height),
         };
+        // SAFETY: Media Foundation is initialized by init_mf; MFT activation and
+        // media-type calls use owned interfaces, and any chosen transform is stored
+        // in self or dropped on error.
         unsafe {
             let allow_hardware = self.allow_hardware;
             let subtype = match codec {
@@ -1925,6 +1940,10 @@ impl H264Decoder {
         }
     }
 
+    // SAFETY: the decoder transform is a live MFT owned by this decoder;
+    // ProcessOutput gets a sized output buffer whose sample and events are
+    // taken right after the call, and locked bytes are read via
+    // with_sample_bytes.
     unsafe fn drain(&mut self) -> Result<Vec<DecodedFrame>, String> {
         let mut frames = Vec::new();
         let Some(transform) = self.transform.as_ref().cloned() else {
@@ -2046,6 +2065,9 @@ impl H264Decoder {
     }
 }
 
+// SAFETY: `transform` must be an activated, unlocked decoder MFT owned by
+// the caller; media types are owned COM values and calls run on the
+// decoder thread.
 unsafe fn configure_decoder_transform(
     transform: &IMFTransform,
     codec: VideoCodec,
@@ -2073,6 +2095,8 @@ unsafe fn configure_decoder_transform(
     Ok(fmt)
 }
 
+// SAFETY: `transform` must be a live decoder MFT; available output types
+// are owned COM media types read synchronously by SetOutputType.
 unsafe fn set_decoder_output_type_with_size(
     transform: &IMFTransform,
     codec: VideoCodec,
@@ -2122,6 +2146,8 @@ unsafe fn set_decoder_output_type_with_size(
     Err(tr!("ingen NV12-outputtype fra video-decoder", "no NV12 output type from video decoder").to_string())
 }
 
+// SAFETY: `transform` must be a live decoder MFT; available types are owned
+// COM values read before calling set_decoder_output_type_with_size.
 unsafe fn set_decoder_output_type(transform: &IMFTransform, codec: VideoCodec) -> Result<DecodeOut, String> {
     let mut width = 0u32;
     let mut height = 0u32;
@@ -2189,7 +2215,7 @@ impl<'a> BitReader<'a> {
         if v % 2 == 0 {
             Some(-((v / 2) as i32))
         } else {
-            Some(((v + 1) / 2) as i32)
+            Some(v.div_ceil(2) as i32)
         }
     }
     fn read_uvlc(&mut self) -> Option<u32> {
@@ -2347,6 +2373,9 @@ struct MonitorEntry {
     primary: bool,
 }
 
+// SAFETY: EnumDisplayMonitors calls this synchronously with the LPARAM from
+// list_capture_targets, a valid pointer to a Vec<MonitorEntry>; `mi` is
+// sized before GetMonitorInfoW writes into it.
 unsafe extern "system" fn enum_monitor_proc(
     hmon: HMONITOR,
     _hdc: HDC,
@@ -2376,6 +2405,9 @@ struct WindowList {
     items: Vec<CaptureTargetInfo>,
 }
 
+// SAFETY: EnumWindows calls this synchronously with the LPARAM from
+// list_capture_targets, a valid pointer to its WindowList; window buffers
+// are sized from lengths Windows reports.
 unsafe extern "system" fn enum_share_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let ctx = &mut *(lparam.0 as *mut WindowList);
     if ctx.items.len() >= 32 {
@@ -2449,6 +2481,9 @@ unsafe extern "system" fn enum_share_window_proc(hwnd: HWND, lparam: LPARAM) -> 
 
 /// List all monitors and shareable windows, monitors first.
 pub fn list_capture_targets() -> Vec<CaptureTargetInfo> {
+    // SAFETY: `monitors` and `windows` stay alive while EnumDisplayMonitors and
+    // EnumWindows call their callbacks synchronously; callbacks only receive
+    // pointers to these locals.
     unsafe {
         let _ = SetProcessDPIAware();
         let mut monitors: Vec<MonitorEntry> = Vec::new();
@@ -2501,20 +2536,25 @@ pub fn list_capture_targets() -> Vec<CaptureTargetInfo> {
     }
 }
 
+// SAFETY: `screen_dc` must be a valid DC and `bitmap` a compatible bitmap of
+// at least sw x sh pixels; `bgra` holds sw*sh*4 bytes and the top-down
+// 32-bit BITMAPINFO makes GetDIBits write only that buffer.
 unsafe fn read_dib(screen_dc: HDC, bitmap: HBITMAP, sw: u32, sh: u32) -> Result<Vec<u8>, String> {
-    let mut bmi = BITMAPINFO::default();
-    bmi.bmiHeader = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: sw as i32,
-        biHeight: -(sh as i32),
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
-        biSizeImage: 0,
-        biXPelsPerMeter: 0,
-        biYPelsPerMeter: 0,
-        biClrUsed: 0,
-        biClrImportant: 0,
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: sw as i32,
+            biHeight: -(sh as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        ..Default::default()
     };
     let mut bgra = vec![0u8; (sw as usize) * (sh as usize) * 4];
     let lines = GetDIBits(
@@ -2570,7 +2610,7 @@ fn bgra_to_rgba_scaled_pitch(
     let oh = out_h as usize;
     let mut rgba = vec![0u8; ow * oh * 4];
     let threads = conversion_threads(oh);
-    let rows_per = (oh + threads - 1) / threads;
+    let rows_per = oh.div_ceil(threads);
     if ow == sw_u && oh == sh_u {
         // No scaling: just BGRA -> RGBA (swap red/blue).
         std::thread::scope(|scope| {
@@ -2589,7 +2629,7 @@ fn bgra_to_rgba_scaled_pitch(
                         let src = &bgra[src_start..src_start + row_bytes];
                         let dst_start = (y - y0) * ow * 4;
                         let dst = &mut chunk[dst_start..dst_start + ow * 4];
-                        for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                        for (s, d) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
                             d[0] = s[2];
                             d[1] = s[1];
                             d[2] = s[0];
@@ -2632,8 +2672,7 @@ fn bgra_to_rgba_scaled_pitch(
                     let row1 = sy1 * pitch;
                     let row_dst_start = (y - y0_out) * ow * 4;
                     let row_dst = &mut chunk[row_dst_start..row_dst_start + ow * 4];
-                    for x in 0..ow {
-                        let (x0, x1, wx) = xmap[x];
+                    for (x, &(x0, x1, wx)) in xmap.iter().enumerate() {
                         let s00 = row0 + x0 * 4;
                         let s01 = row0 + x1 * 4;
                         let s10 = row1 + x0 * 4;
@@ -2675,7 +2714,7 @@ fn bgra_to_nv12(bgra: &[u8], pitch: usize, w: usize, h: usize) -> Result<Vec<u8>
     if w == 0 || h == 0 {
         return Err(tr!("ugyldig video-størrelse", "invalid video size").to_string());
     }
-    if w % 2 != 0 || h % 2 != 0 {
+    if !w.is_multiple_of(2) || !h.is_multiple_of(2) {
         return Err(tr_fmt!("NV12 kræver lige størrelse, fik {w}x{h}", "NV12 requires an even size, got {w}x{h}"));
     }
     let row_bytes = w * 4;
@@ -2690,7 +2729,7 @@ fn bgra_to_nv12(bgra: &[u8], pitch: usize, w: usize, h: usize) -> Result<Vec<u8>
     let mut out = vec![0u8; w * h + w * pairs];
     let (y_plane, uv_plane) = out.split_at_mut(w * h);
     let threads = conversion_threads(pairs.max(1));
-    let pairs_per = (pairs + threads - 1) / threads;
+    let pairs_per = pairs.div_ceil(threads);
     let src_all = &bgra[..pitch * (h - 1) + row_bytes];
     std::thread::scope(|scope| {
         let mut y_rest: &mut [u8] = y_plane;
@@ -2714,7 +2753,7 @@ fn bgra_to_nv12(bgra: &[u8], pitch: usize, w: usize, h: usize) -> Result<Vec<u8>
                         let src_row = &src_all[src_start..src_start + row_bytes];
                         let dst_start = (pair * 2 + r) * w;
                         let dst = &mut y_chunk[dst_start..dst_start + w];
-                        for (px, d) in src_row.chunks_exact(4).zip(dst.iter_mut()) {
+                        for (px, d) in src_row.as_chunks::<4>().0.iter().zip(dst.iter_mut()) {
                             let yv = ((66 * px[2] as u32
                                 + 129 * px[1] as u32
                                 + 25 * px[0] as u32
@@ -2798,7 +2837,7 @@ fn bgra_to_nv12_scaled_pitch(
         xmap.push((x0, x1, fx - x0 as f32));
     }
     let threads = conversion_threads(pairs.max(1));
-    let pairs_per = (pairs.max(1) + threads - 1) / threads;
+    let pairs_per = pairs.max(1).div_ceil(threads);
     std::thread::scope(|scope| {
         let mut y_rest: &mut [u8] = y_plane;
         let mut uv_rest: &mut [u8] = uv_plane;
@@ -3015,68 +3054,9 @@ fn make_captured_from_rgba(
     })
 }
 
-unsafe fn capture_monitor(
-    hmon: isize,
-    max_w: u32,
-    max_h: u32,
-) -> Result<(Vec<u8>, u32, u32), String> {
-    let (x, y, sw, sh) = if hmon != 0 {
-        let mut mi = MONITORINFOEXW::default();
-        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-        if !GetMonitorInfoW(
-            HMONITOR(hmon as *mut c_void),
-            &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO,
-        )
-        .as_bool()
-        {
-            return Err(tr!("kunne ikke læse skærmen", "could not read the screen").to_string());
-        }
-        let r = mi.monitorInfo.rcMonitor;
-        (
-            r.left,
-            r.top,
-            (r.right - r.left).max(0) as u32,
-            (r.bottom - r.top).max(0) as u32,
-        )
-    } else {
-        let sw = GetSystemMetrics(SM_CXSCREEN);
-        let sh = GetSystemMetrics(SM_CYSCREEN);
-        (0, 0, sw.max(0) as u32, sh.max(0) as u32)
-    };
-    if sw == 0 || sh == 0 {
-        return Err(tr!("kunne ikke læse skærmstørrelse", "could not read the screen size").to_string());
-    }
-    let screen_dc: HDC = GetDC(HWND(ptr::null_mut()));
-    if screen_dc.0.is_null() {
-        return Err(tr!("GetDC fejlede", "GetDC failed").to_string());
-    }
-    let mem_dc = CreateCompatibleDC(screen_dc);
-    if mem_dc.0.is_null() {
-        ReleaseDC(HWND(ptr::null_mut()), screen_dc);
-        return Err(tr!("CreateCompatibleDC fejlede", "CreateCompatibleDC failed").to_string());
-    }
-    let bitmap = CreateCompatibleBitmap(screen_dc, sw as i32, sh as i32);
-    if bitmap.0.is_null() {
-        let _ = DeleteDC(mem_dc);
-        ReleaseDC(HWND(ptr::null_mut()), screen_dc);
-        return Err(tr!("CreateCompatibleBitmap fejlede", "CreateCompatibleBitmap failed").to_string());
-    }
-    let old = SelectObject(mem_dc, bitmap);
-    let rop = windows::Win32::Graphics::Gdi::ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0);
-    let blt = BitBlt(mem_dc, 0, 0, sw as i32, sh as i32, screen_dc, x, y, rop);
-    let _ = SelectObject(mem_dc, old);
-    let dib = if blt.is_ok() {
-        read_dib(screen_dc, bitmap, sw, sh)
-    } else {
-        Err(tr_fmt!("BitBlt fejlede: {:?}", "BitBlt failed: {:?}", blt.err()))
-    };
-    let _ = DeleteObject(bitmap);
-    let _ = DeleteDC(mem_dc);
-    ReleaseDC(HWND(ptr::null_mut()), screen_dc);
-    let bgra = dib?;
-    Ok(bgra_to_rgba_scaled(&bgra, sw, sh, max_w, max_h))
-}
-
+// SAFETY: `hwnd_raw` is checked with IsWindow first; GDI resources are
+// released on every path, the old bitmap is restored, and PrintWindow /
+// BitBlt write only into the bitmap sized for the window rectangle.
 unsafe fn capture_window(
     hwnd_raw: isize,
     max_w: u32,
@@ -3129,8 +3109,8 @@ unsafe fn capture_window(
             ReleaseDC(hwnd, wdc);
         }
     }
-    if dib.is_none() {
-        if BitBlt(
+    if dib.is_none()
+        && BitBlt(
             mem_dc,
             0,
             0,
@@ -3142,9 +3122,8 @@ unsafe fn capture_window(
             rop,
         )
         .is_ok()
-        {
-            dib = non_black(read_dib(screen_dc, bitmap, sw, sh));
-        }
+    {
+        dib = non_black(read_dib(screen_dc, bitmap, sw, sh));
     }
     let _ = SelectObject(mem_dc, old);
     let _ = DeleteObject(bitmap);
@@ -3173,6 +3152,9 @@ pub struct DxgiGrabber {
 
 impl DxgiGrabber {
     pub fn new_monitor(hmon: isize) -> Result<Self, String> {
+        // SAFETY: DXGI and D3D11 creation use out-pointers to live locals and owned
+        // COM interfaces; created objects are stored in the returned grabber or
+        // dropped on error.
         unsafe {
             let _ = SetProcessDPIAware();
             let factory: IDXGIFactory1 =
@@ -3294,6 +3276,8 @@ impl DxgiGrabber {
         }
     }
 
+    // SAFETY: the duplication object and staging resource are owned COM values;
+    // every acquired frame is released with ReleaseFrame before the next call.
     unsafe fn acquire_frame(&mut self) -> Result<bool, String> {
         let attempts = if self.last_w == 0 { 10 } else { 1 };
         for _ in 0..attempts {
@@ -3330,6 +3314,9 @@ impl DxgiGrabber {
         Ok(false)
     }
 
+    // SAFETY: Map returns a pointer to `height` rows of `RowPitch` bytes valid
+    // until Unmap; the slice spans exactly that range, `f` finishes before
+    // Unmap, and the staging resource is owned by self.
     unsafe fn read_mapped<R, F>(&mut self, f: F) -> Result<R, String>
     where
         F: FnOnce(&[u8], usize) -> R,
@@ -3355,6 +3342,8 @@ impl DxgiGrabber {
         max_h: u32,
         preview: bool,
     ) -> Result<Option<CapturedVideo>, String> {
+        // SAFETY: acquire_frame and read_mapped own the DXGI and mapping calls; the
+        // mapped slice is only used inside the read_mapped closure.
         unsafe {
             if !self.acquire_frame()? {
                 return Ok(None);
@@ -3372,48 +3361,6 @@ impl DxgiGrabber {
         }
     }
 
-    pub fn capture_arc(
-        &mut self,
-        max_w: u32,
-        max_h: u32,
-    ) -> Result<(Arc<Vec<u8>>, u32, u32), String> {
-        unsafe {
-            if self.acquire_frame()? {
-                let width = self.width;
-                let height = self.height;
-                let converted = self.read_mapped(|src, pitch| {
-                    let row_bytes = width as usize * 4;
-                    if pitch == row_bytes {
-                        bgra_to_rgba_scaled(
-                            &src[..row_bytes * height as usize],
-                            width,
-                            height,
-                            max_w,
-                            max_h,
-                        )
-                    } else {
-                        let mut tight = vec![0u8; row_bytes * height as usize];
-                        for y in 0..height as usize {
-                            tight[y * row_bytes..(y + 1) * row_bytes]
-                                .copy_from_slice(&src[y * pitch..y * pitch + row_bytes]);
-                        }
-                        bgra_to_rgba_scaled(&tight, width, height, max_w, max_h)
-                    }
-                })?;
-                let (rgba, w, h) = converted;
-                self.last_frame = Some(Arc::new(rgba));
-                self.last_w = w;
-                self.last_h = h;
-            }
-            let frame = self
-                .last_frame
-                .as_ref()
-                .ok_or_else(|| tr!("kunne ikke hente et skærmbillede (DXGI)", "could not grab a screen picture (DXGI)").to_string())?
-                .clone();
-            Ok((frame, self.last_w, self.last_h))
-        }
-    }
-
     /// Capture a rectangle inside the monitor (used for window sharing).
     pub fn capture_region_arc(
         &mut self,
@@ -3428,6 +3375,9 @@ impl DxgiGrabber {
         let y = y.min(self.height.saturating_sub(2));
         let w = w.min(self.width - x).max(2);
         let h = h.min(self.height - y).max(2);
+        // SAFETY: coordinates are clamped to the grabber size before mapping; the
+        // mapped slice is only read inside the closure for `h` rows and each copy
+        // stays inside `pitch`.
         unsafe {
             if self.acquire_frame()? {
                 let full_w = self.width;
@@ -3465,11 +3415,6 @@ impl DxgiGrabber {
         }
     }
 
-    pub fn capture_rgba(&mut self, max_w: u32, max_h: u32) -> Result<(Vec<u8>, u32, u32), String> {
-        let (frame, w, h) = self.capture_arc(max_w, max_h)?;
-        Ok((frame.as_ref().clone(), w, h))
-    }
-
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
     }
@@ -3489,6 +3434,8 @@ pub enum WindowGrabber {
 impl WindowGrabber {
     pub fn new_window(hwnd: isize) -> Result<Self, String> {
         let hwnd_w = HWND(hwnd as *mut c_void);
+        // SAFETY: `hwnd` is the window handle to capture; MonitorFromWindow returns
+        // a monitor handle (or the default) without dereferencing it.
         let hmon = unsafe { MonitorFromWindow(hwnd_w, MONITOR_DEFAULTTONEAREST) };
         match DxgiGrabber::new_monitor(hmon.0 as isize) {
             Ok(grabber) => Ok(Self::Dxgi { grabber, hwnd }),
@@ -3502,6 +3449,9 @@ impl WindowGrabber {
         max_h: u32,
     ) -> Result<(Arc<Vec<u8>>, u32, u32), String> {
         match self {
+            // SAFETY: `hwnd` belongs to the captured window and is checked with
+            // IsWindow; GetWindowRect writes to a local RECT and coordinates are
+            // clamped to the monitor region before capture.
             Self::Dxgi { grabber, hwnd } => unsafe {
                 let hwnd_w = HWND(*hwnd as *mut c_void);
                 if !IsWindow(hwnd_w).as_bool() {
@@ -3531,6 +3481,8 @@ impl WindowGrabber {
                     max_h,
                 )
             },
+            // SAFETY: capture_window validates the HWND and releases its GDI objects;
+            // see its SAFETY contract.
             Self::Gdi { hwnd } => unsafe { capture_window(*hwnd, max_w, max_h) }
                 .map(|(v, w, h)| (Arc::new(v), w, h)),
         }
@@ -3568,17 +3520,6 @@ impl CaptureGrabber {
         }
     }
 
-    pub fn capture_arc(
-        &mut self,
-        max_w: u32,
-        max_h: u32,
-    ) -> Result<(Arc<Vec<u8>>, u32, u32), String> {
-        match self {
-            Self::Monitor(g) => g.capture_arc(max_w, max_h),
-            Self::Window(g) => g.capture_arc(max_w, max_h),
-        }
-    }
-
     /// Captures the next frame ready for encoding (NV12) with an optional small
     /// preview. `Ok(None)` means no new frame was available.
     pub fn capture_video(
@@ -3608,34 +3549,6 @@ impl MonitorGrabber {
         }
     }
 
-    pub fn new_monitor_forced(hmon: isize, dxgi: bool) -> Result<Self, String> {
-        if dxgi {
-            DxgiGrabber::new_monitor(hmon).map(Self::Dxgi)
-        } else {
-            ScreenGrabber::new_monitor(hmon).map(Self::Gdi)
-        }
-    }
-
-    pub fn backend(&self) -> &'static str {
-        match self {
-            Self::Dxgi(_) => "dxgi",
-            Self::Gdi(_) => "gdi",
-        }
-    }
-
-    pub fn capture_arc(
-        &mut self,
-        max_w: u32,
-        max_h: u32,
-    ) -> Result<(std::sync::Arc<Vec<u8>>, u32, u32), String> {
-        match self {
-            Self::Dxgi(g) => g.capture_arc(max_w, max_h),
-            Self::Gdi(g) => g
-                .capture_rgba(max_w, max_h)
-                .map(|(v, w, h)| (std::sync::Arc::new(v), w, h)),
-        }
-    }
-
     pub fn capture_video(
         &mut self,
         max_w: u32,
@@ -3646,15 +3559,6 @@ impl MonitorGrabber {
             Self::Dxgi(g) => g.capture_video(max_w, max_h, preview),
             Self::Gdi(g) => g.capture_video(max_w, max_h, preview),
         }
-    }
-
-    pub fn capture_rgba(
-        &mut self,
-        max_w: u32,
-        max_h: u32,
-    ) -> Result<(Vec<u8>, u32, u32), String> {
-        let (frame, w, h) = self.capture_arc(max_w, max_h)?;
-        Ok((frame.as_ref().clone(), w, h))
     }
 }
 
@@ -3680,6 +3584,9 @@ impl ScreenGrabber {
     }
 
     pub fn new_monitor_with(hmon: isize, use_captureblt: bool) -> Result<Self, String> {
+        // SAFETY: screen and memory DCs, a DIB section and the selected bitmap are
+        // created and checked here; all GDI objects are stored in the grabber and
+        // released in Drop.
         unsafe {
             let _ = SetProcessDPIAware();
             let (x, y, sw, sh) = if hmon != 0 {
@@ -3717,19 +3624,21 @@ impl ScreenGrabber {
                 ReleaseDC(HWND(ptr::null_mut()), screen_dc);
                 return Err(tr!("CreateCompatibleDC fejlede", "CreateCompatibleDC failed").to_string());
             }
-            let mut bmi = BITMAPINFO::default();
-            bmi.bmiHeader = BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: sw as i32,
-                biHeight: -(sh as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                biSizeImage: 0,
-                biXPelsPerMeter: 0,
-                biYPelsPerMeter: 0,
-                biClrUsed: 0,
-                biClrImportant: 0,
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: sw as i32,
+                    biHeight: -(sh as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                ..Default::default()
             };
             let mut bits: *mut c_void = ptr::null_mut();
             let bitmap = match CreateDIBSection(
@@ -3763,12 +3672,11 @@ impl ScreenGrabber {
         }
     }
 
-    pub fn dimensions(&self) -> (u32, u32) {
-        (self.width, self.height)
-    }
-
     /// Capture one frame and convert BGRA -> RGBA, scaled to fit max_w x max_h.
     pub fn capture_rgba(&mut self, max_w: u32, max_h: u32) -> Result<(Vec<u8>, u32, u32), String> {
+        // SAFETY: the DCs and DIB section were created together in
+        // new_monitor_with and live as long as self; BitBlt writes the monitored
+        // rectangle into the DIB and the slice reads width*height*4 bytes.
         unsafe {
             let base_rop = if self.use_captureblt {
                 SRCCOPY.0 | CAPTUREBLT.0
@@ -3803,6 +3711,8 @@ impl ScreenGrabber {
         max_h: u32,
         preview: bool,
     ) -> Result<Option<CapturedVideo>, String> {
+        // SAFETY: same GDI buffer contract as capture_rgba; the DIB bits stay valid
+        // for the whole conversion and are read once per frame.
         unsafe {
             let base_rop = if self.use_captureblt {
                 SRCCOPY.0 | CAPTUREBLT.0
@@ -3842,6 +3752,8 @@ impl ScreenGrabber {
 
 impl Drop for ScreenGrabber {
     fn drop(&mut self) {
+        // SAFETY: restores the original bitmap and releases exactly the GDI
+        // objects created in new_monitor_with, in reverse order.
         unsafe {
             let _ = SelectObject(self.mem_dc, self.old_bitmap);
             let _ = DeleteObject(self.bitmap);
@@ -3857,6 +3769,8 @@ pub fn capture_target_rgba(
     max_w: u32,
     max_h: u32,
 ) -> Result<(Vec<u8>, u32, u32), String> {
+    // SAFETY: target handles come from list_capture_targets; ScreenGrabber and
+    // capture_window own and release all their GDI resources.
     unsafe {
         let _ = SetProcessDPIAware();
         match target {
@@ -3887,6 +3801,10 @@ pub struct CameraCapture {
 /// List friendly names of all connected video capture devices.
 pub fn list_cameras() -> Vec<String> {
     init_mf();
+    // SAFETY: Media Foundation is initialized by init_mf; MFEnumDeviceSources
+    // allocates the activation array with CoTaskMemAlloc, which is read for
+    // `count` entries and freed with CoTaskMemFree, and name buffers are sized
+    // from the reported length.
     unsafe {
         let _ = CoInitializeEx(None::<*const c_void>, COINIT_MULTITHREADED);
         let mut attrs: Option<IMFAttributes> = None;
@@ -3944,12 +3862,6 @@ pub fn list_cameras() -> Vec<String> {
 }
 
 impl CameraCapture {
-    /// Opens the first video capture device and requests `pref_w` x `pref_h`
-    /// at `fps` (falls back to the device's native size).
-    pub fn new(pref_w: u32, pref_h: u32, fps: u32) -> Result<Self, String> {
-        Self::new_with_index(0, pref_w, pref_h, fps)
-    }
-
     /// Opens video capture device `device_index` (falls back to the first).
     pub fn new_with_index(
         device_index: usize,
@@ -3958,6 +3870,10 @@ impl CameraCapture {
         fps: u32,
     ) -> Result<Self, String> {
         init_mf();
+        // SAFETY: Media Foundation is initialized by init_mf; device enumeration
+        // and source-reader creation return owned COM interfaces, the activation
+        // array is freed with CoTaskMemFree, and the reader stays in CameraCapture
+        // together with its source.
         unsafe {
             let _ = CoInitializeEx(None::<*const c_void>, COINIT_MULTITHREADED);
             let mut attrs: Option<IMFAttributes> = None;
@@ -4080,6 +3996,10 @@ impl CameraCapture {
 
     /// Reads the next camera frame as RGBA (blocks until a frame is ready).
     pub fn read_frame(&mut self) -> Result<Option<(Vec<u8>, u32, u32)>, String> {
+        // SAFETY: the source reader is owned by self; each sample buffer is locked,
+        // null or empty buffers are skipped after unlocking, non-empty data is
+        // read for exactly `len` bytes and unlocked before returning, and the
+        // conversion functions validate their buffer sizes.
         unsafe {
             for _ in 0..4 {
                 let mut flags: u32 = 0;
@@ -4112,6 +4032,10 @@ impl CameraCapture {
                 buffer
                     .Lock(&mut ptr, None, Some(&mut len))
                     .map_err(|e| format!("Lock: {e}"))?;
+                if ptr.is_null() || len == 0 {
+                    let _ = buffer.Unlock();
+                    continue;
+                }
                 let data = std::slice::from_raw_parts(ptr, len as usize);
                 let w = self.width as usize;
                 let h = self.height as usize;
@@ -4156,7 +4080,7 @@ mod tests {
     #[test]
     fn h264_software_roundtrip() {
         let (w, h) = (320u32, 240u32);
-        let mut enc = H264Encoder::new_with_hardware(w, h, 15, 500_000, false)
+        let mut enc = H264Encoder::new_with_hardware_gpu(w, h, 15, 500_000, false, None)
             .expect("software encoder");
         assert!(
             enc.backend.contains("software"),
@@ -4172,7 +4096,7 @@ mod tests {
             aus.extend(out);
         }
         assert!(!aus.is_empty(), "ingen kodede access units");
-        let mut dec = H264Decoder::new_with_hardware(false).expect("software decoder");
+        let mut dec = H264Decoder::new_with_codec(VideoCodec::H264, false, None).expect("software decoder");
         let mut frames = Vec::new();
         for (i, au) in aus.iter().enumerate() {
             let decoded = dec
@@ -4187,7 +4111,7 @@ mod tests {
     fn h264_encoder_changes_bitrate_while_running() {
         let (w, h) = (320u32, 240u32);
         let mut enc =
-            H264Encoder::new_with_hardware(w, h, 15, 500_000, false).expect("software encoder");
+            H264Encoder::new_with_hardware_gpu(w, h, 15, 500_000, false, None).expect("software encoder");
         assert_eq!(enc.bitrate_bps(), 500_000);
         let frame = test_frame(w as usize, h as usize);
         let mut aus = enc.encode(&frame, w, h, true).expect("encode frame");
@@ -4209,7 +4133,7 @@ mod tests {
     #[test]
     fn h264_roundtrip_colors() {
         let (w, h) = (320u32, 240u32);
-        let mut enc = H264Encoder::new(w, h, 15, 500_000).expect("encoder");
+        let mut enc = H264Encoder::new_with_hardware_gpu(w, h, 15, 500_000, true, None).expect("encoder");
         println!("encoder backend: {}", enc.backend);
         let frame = test_frame(w as usize, h as usize);
         let mut aus = Vec::new();
@@ -4221,7 +4145,7 @@ mod tests {
         }
         assert!(!aus.is_empty(), "ingen kodede access units");
         assert!(aus[0].keyframe, "første AU skal være keyframe");
-        let mut dec = H264Decoder::new().expect("decoder");
+        let mut dec = H264Decoder::new_with_codec(VideoCodec::H264, true, None).expect("decoder");
         let mut frames = Vec::new();
         for (i, au) in aus.iter().enumerate() {
             let decoded = dec.decode(&au.data, (i as u64) * 6000).expect("decode");
@@ -4277,6 +4201,8 @@ mod tests {
             guidSubtype: MFVideoFormat_H264,
         };
         for gpu in gpus.iter().take(2) {
+            // SAFETY: Media Foundation is initialized by init_mf above and the type
+            // descriptors are locals that outlive the enumeration call.
             let has_hw_encoder = unsafe {
                 !enum_mfts(
                     MFT_CATEGORY_VIDEO_ENCODER,
@@ -4311,7 +4237,7 @@ mod tests {
             }
             println!("valgt gpu: {} -> encoder {}", gpu.name, enc.backend);
             assert!(!aus.is_empty(), "ingen kodede access units for {}", gpu.name);
-            let mut dec = H264Decoder::new_with_hardware_gpu(true, Some(&gpu.name))
+            let mut dec = H264Decoder::new_with_codec(VideoCodec::H264, true, Some(&gpu.name))
                 .unwrap_or_else(|e| panic!("decoder til {}: {e}", gpu.name));
             let mut frames = Vec::new();
             for (i, au) in aus.iter().enumerate() {
@@ -4523,7 +4449,7 @@ mod tests {
 
     #[test]
     fn camera_capture_does_not_panic() {
-        match CameraCapture::new(640, 360, 30) {
+        match CameraCapture::new_with_index(0, 640, 360, 30) {
             Ok(mut cam) => {
                 let (w, h) = cam.dimensions();
                 println!("kamera: {w}x{h}");

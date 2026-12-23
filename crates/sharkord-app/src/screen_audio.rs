@@ -94,6 +94,10 @@ struct BlobPropVariant {
 
 type ActivateResult = Result<usize, String>;
 
+// SAFETY: COM vtable for the hand-built activation handler. The entries
+// follow the IUnknown / IActivateAudioInterfaceCompletionHandler stdcall
+// ABI, and `this` must point to a live CompletionHandler while Windows
+// holds a reference. handler_release frees the box on the last release.
 #[repr(C)]
 struct HandlerVtbl {
     query_interface:
@@ -123,6 +127,9 @@ static HANDLER_VTBL: HandlerVtbl = HandlerVtbl {
     activate_completed: handler_activate_completed,
 };
 
+// SAFETY: called through the COM vtable with a live CompletionHandler as
+// `this`; `iid` and `out` are null-checked and `out` only receives the
+// object pointer or null.
 unsafe extern "system" fn handler_query_interface(
     this: *mut c_void,
     iid: *const GUID,
@@ -142,11 +149,15 @@ unsafe extern "system" fn handler_query_interface(
     HRESULT(0)
 }
 
+// SAFETY: `this` is a live CompletionHandler; the atomic count is updated
+// through the shared reference.
 unsafe extern "system" fn handler_add_ref(this: *mut c_void) -> u32 {
     let handler = &*(this as *const CompletionHandler);
     handler.refs.fetch_add(1, Ordering::SeqCst) + 1
 }
 
+// SAFETY: `this` is a live CompletionHandler with at least one reference;
+// the last release drops the Box allocated in activate_process_loopback.
 unsafe extern "system" fn handler_release(this: *mut c_void) -> u32 {
     let handler = &*(this as *const CompletionHandler);
     let previous = handler.refs.fetch_sub(1, Ordering::SeqCst);
@@ -158,6 +169,8 @@ unsafe extern "system" fn handler_release(this: *mut c_void) -> u32 {
     }
 }
 
+// SAFETY: `this` is a live CompletionHandler kept alive by its refcount;
+// `operation` is only borrowed through from_raw_borrowed when non-null.
 unsafe extern "system" fn handler_activate_completed(
     this: *mut c_void,
     operation: *mut c_void,
@@ -203,6 +216,10 @@ unsafe extern "system" fn handler_activate_completed(
 }
 
 /// Activates the process-loopback `IAudioClient` for `pid`.
+// SAFETY: COM must be initialized on the calling thread with
+// COINIT_MULTITHREADED (the capture thread does this). The boxed handler is
+// passed to COM with from_raw (one owned reference, kept alive by its
+// refcount) and the hand-built PROPVARIANT blob stays alive for the call.
 unsafe fn activate_process_loopback(pid: u32, include: bool) -> Result<IAudioClient, String> {
     let (tx, rx) = mpsc::channel::<ActivateResult>();
     let handler_ptr = Box::into_raw(Box::new(CompletionHandler {
@@ -274,6 +291,9 @@ struct FormatInfo {
     tag: u16,
 }
 
+// SAFETY: `fmt` must be null or a valid WAVEFORMATEX/WAVEFORMATEXTENSIBLE
+// from WASAPI; it is null-checked and the extensible part is read only
+// when wFormatTag says so.
 unsafe fn read_format(fmt: *const WAVEFORMATEX) -> Result<FormatInfo, String> {
     if fmt.is_null() {
         return Err(tr!("lyd: intet lydformat", "audio: no audio format").to_string());
@@ -327,6 +347,9 @@ unsafe fn read_format(fmt: *const WAVEFORMATEX) -> Result<FormatInfo, String> {
 /// `pid == Some(p)`: only process tree `p`.
 /// `pid == None`: system audio without our own process, with ordinary device
 /// loopback as fallback.
+// SAFETY: COM must be initialized on the calling thread; all COM objects
+// are owned interface values and activate_process_loopback handles its own
+// raw pointers.
 unsafe fn open_client(pid: Option<u32>) -> Result<(IAudioClient, bool), String> {
     match pid {
         Some(target) => activate_process_loopback(target, true).map(|c| (c, true)),
@@ -451,6 +474,9 @@ fn capture_thread(
     bitrate_bps: u32,
     ready: Sender<Result<(), String>>,
 ) {
+    // SAFETY: this dedicated capture thread initializes COM as multithreaded;
+    // WASAPI format pointers are used only while valid, GetBuffer pointers are
+    // read only before ReleaseBuffer, and all COM objects stay on this thread.
     unsafe {
         let _ = CoInitializeEx(None::<*const c_void>, COINIT_MULTITHREADED);
 
@@ -566,10 +592,7 @@ fn capture_thread(
 
         while !stop.load(Ordering::Relaxed) && !receiver_gone {
             loop {
-                let packet = match capture.GetNextPacketSize() {
-                    Ok(n) => n,
-                    Err(_) => 0,
-                };
+                let packet: u32 = capture.GetNextPacketSize().unwrap_or_default();
                 if packet == 0 {
                     break;
                 }
@@ -675,6 +698,9 @@ pub fn start_screen_audio(
 // App list (audio sessions + visible windows)
 // ---------------------------------------------------------------------------
 
+// SAFETY: EnumWindows calls this synchronously with the LPARAM from
+// list_audio_apps, a valid pointer to a Vec<(u32, String)>; window text
+// buffers are sized from lengths Windows reports.
 unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if !IsWindowVisible(hwnd).as_bool() {
         return BOOL(1);
@@ -702,6 +728,9 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
 }
 
 pub(crate) fn process_name(pid: u32) -> Option<String> {
+    // SAFETY: OpenProcess returns an owned handle that is closed before
+    // returning on every path; QueryFullProcessImageNameW writes at most `size`
+    // UTF-16 units into `buf`.
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = [0u16; 512];
@@ -734,6 +763,9 @@ pub(crate) fn process_name(pid: u32) -> Option<String> {
 pub fn list_audio_apps() -> Vec<AudioApp> {
     let own = std::process::id();
     let mut pids: Vec<u32> = Vec::new();
+    // SAFETY: COM is initialized as multithreaded for session enumeration; the
+    // `windows` vector stays alive while EnumWindows runs its callback
+    // synchronously, and all COM objects are owned interface values.
     unsafe {
         let _ = CoInitializeEx(None::<*const c_void>, COINIT_MULTITHREADED);
 

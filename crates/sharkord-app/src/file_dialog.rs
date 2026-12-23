@@ -21,6 +21,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// Returns an empty list when the user cancels, and an error message when the
 /// dialog itself cannot open.
 pub fn pick_files(title: &str) -> Result<Vec<PathBuf>, String> {
+    // SAFETY: COM is initialized on this thread for the duration of the dialog
+    // call and CoUninitialize runs when this call initialized it; the returned
+    // paths are owned Rust data.
     unsafe {
         let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         // S_OK and S_FALSE (already initialized) both need CoUninitialize;
@@ -35,6 +38,8 @@ pub fn pick_files(title: &str) -> Result<Vec<PathBuf>, String> {
     }
 }
 
+// SAFETY: the caller must be on a thread with COM initialized (see
+// `pick_files`); the dialog is created, shown and released on that thread.
 unsafe fn pick_files_inner(title: &str) -> Result<Vec<PathBuf>, String> {
     let dialog =
         CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None::<&IUnknown>, CLSCTX_ALL)
@@ -66,6 +71,8 @@ unsafe fn pick_files_inner(title: &str) -> Result<Vec<PathBuf>, String> {
 /// The app's own top-level window. The dialog must never be owned by another
 /// app's window (for example when Sharkord is not in front), because Windows
 /// disables the owner while the dialog is open.
+// SAFETY: must run on a thread with COM initialized; passes a pointer to a
+// live local through EnumWindows, which calls the callback synchronously.
 unsafe fn owner_window() -> HWND {
     let mut found: Option<HWND> = None;
     let _ = EnumWindows(
@@ -75,6 +82,8 @@ unsafe fn owner_window() -> HWND {
     found.unwrap_or_default()
 }
 
+// SAFETY: EnumWindows passes the LPARAM from `owner_window`, a valid
+// pointer to an Option<HWND> that lives for the whole enumeration.
 unsafe extern "system" fn find_owner(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let found = &mut *(lparam.0 as *mut Option<HWND>);
     if found.is_some() || !IsWindowVisible(hwnd).as_bool() {
@@ -92,6 +101,9 @@ unsafe extern "system" fn find_owner(hwnd: HWND, lparam: LPARAM) -> BOOL {
     BOOL(1)
 }
 
+// SAFETY: every display name comes from GetDisplayName, which allocates it
+// with CoTaskMemAlloc; it is copied into a PathBuf and freed once with
+// CoTaskMemFree.
 unsafe fn paths_from_items(items: &IShellItemArray) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let count = items.GetCount().unwrap_or(0);

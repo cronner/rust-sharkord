@@ -60,9 +60,7 @@ enum UpdateUiState {
     #[default]
     Idle,
     Checking,
-    UpToDate {
-        latest: Option<String>,
-    },
+    UpToDate,
     Available {
         latest: String,
         url: String,
@@ -163,11 +161,9 @@ impl UserSettingsPanel {
                     url: url.clone(),
                 };
             }
-            UpdateCheck::UpToDate { latest, .. } => {
+            UpdateCheck::UpToDate { .. } => {
                 if !automatic {
-                    self.update_state = UpdateUiState::UpToDate {
-                        latest: latest.clone(),
-                    };
+                    self.update_state = UpdateUiState::UpToDate;
                 }
             }
             UpdateCheck::Error(error) => {
@@ -368,7 +364,7 @@ impl UserSettingsPanel {
         let win_w = 920.0_f32.min(max_outer_w - 56.0).max(560.0);
         let win_h = 780.0_f32.min(max_outer_h - 84.0).max(360.0);
         egui::Window::new("Brugerindstillinger")
-            .id(egui::Id::new("Brugerindstillinger"))
+            .id(egui::Id::unique("Brugerindstillinger"))
             .title_bar(false)
             .collapsible(false)
             .resizable(true)
@@ -532,10 +528,10 @@ impl UserSettingsPanel {
         // Profile preview (banner + avatar + name) like the official client.
         let banner_tex = own
             .and_then(|u| images::user_banner_url(base_url, u))
-            .and_then(|url| images.texture(ui.ctx(), cmd_tx, &url));
+            .and_then(|url| images.texture(cmd_tx, &url));
         let avatar_tex = own
             .and_then(|u| images::user_avatar_url(base_url, u))
-            .and_then(|url| images.texture(ui.ctx(), cmd_tx, &url));
+            .and_then(|url| images.texture(cmd_tx, &url));
         let preview_color = parse_hex_color(&self.profile_color)
             .unwrap_or(egui::Color32::from_rgb(38, 38, 38));
         let preview_w = (ui.available_width() - 4.0).clamp(260.0, 560.0);
@@ -1115,7 +1111,7 @@ impl UserSettingsPanel {
             }
         }
         if let Some(tex) = self.webcam_preview_tex.as_ref() {
-            let size = tex.size_vec2();
+            let size = tex.resolution_vec2();
             let width = (ui.available_width() - 4.0).clamp(180.0, 320.0);
             let height = (width * size.y / size.x.max(1.0)).clamp(60.0, 360.0);
             let mut img = egui::Image::new(egui::load::SizedTexture::new(
@@ -1814,7 +1810,7 @@ impl UserSettingsPanel {
         });
         match &self.update_state {
             UpdateUiState::Idle | UpdateUiState::Checking => {}
-            UpdateUiState::UpToDate { .. } => {
+            UpdateUiState::UpToDate => {
                 ui.colored_label(
                     GREEN,
                     tr!(
@@ -2187,7 +2183,7 @@ mod layout_tests {
                     });
                 }
                 let rect = ctx
-                    .memory(|m| m.area_rect(egui::Id::new("Brugerindstillinger")))
+                    .memory(|m| m.area_rect(egui::Id::unique("Brugerindstillinger")))
                     .expect("settings window rect");
                 assert!(
                     rect.width() <= screen.width() + 1.0,
@@ -2227,7 +2223,7 @@ mod layout_tests {
                 });
             }
             let rect = ctx
-                .memory(|m| m.area_rect(egui::Id::new("Brugerindstillinger")))
+                .memory(|m| m.area_rect(egui::Id::unique("Brugerindstillinger")))
                 .expect("settings window rect");
             assert!(
                 rect.width() <= screen.width() + 1.0 && rect.height() <= screen.height() + 1.0,

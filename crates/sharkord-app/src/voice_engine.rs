@@ -37,12 +37,11 @@ const MID_VIDEO: &str = "1";
 const MID_WEBCAM: &str = "2";
 const MID_SCREEN_AUDIO: &str = "3";
 /// Quality preset for screen sharing: capture size, frame rate and bitrate.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ScreenQuality {
     Low,
-    Medium,
+    #[default]
     High,
-    Ultra,
     Custom {
         width: u32,
         height: u32,
@@ -52,40 +51,10 @@ pub enum ScreenQuality {
 }
 
 impl ScreenQuality {
-    pub const ALL: [ScreenQuality; 4] = [
-        ScreenQuality::Low,
-        ScreenQuality::Medium,
-        ScreenQuality::High,
-        ScreenQuality::Ultra,
-    ];
-
-    pub fn label(self) -> String {
-        match self {
-            ScreenQuality::Low => tr!("Lav (360p, 15 fps)", "Low (360p, 15 fps)").to_string(),
-            ScreenQuality::Medium => tr!("Mellem (540p, 30 fps)", "Medium (540p, 30 fps)").to_string(),
-            ScreenQuality::High => tr!("Høj (720p, 30 fps)", "High (720p, 30 fps)").to_string(),
-            ScreenQuality::Ultra => tr!("Meget høj (1080p, 30 fps)", "Very high (1080p, 30 fps)").to_string(),
-            ScreenQuality::Custom {
-                width,
-                height,
-                fps,
-                bitrate,
-            } => tr_fmt!(
-                "Brugerdefineret ({}x{}, {} fps, {} kbps)", "Custom ({}x{}, {} fps, {} kbps)",
-                width,
-                height,
-                fps,
-                bitrate / 1000
-            ),
-        }
-    }
-
     pub fn max_size(self) -> (u32, u32) {
         match self {
             ScreenQuality::Low => (640, 360),
-            ScreenQuality::Medium => (960, 540),
             ScreenQuality::High => (1280, 720),
-            ScreenQuality::Ultra => (1920, 1080),
             ScreenQuality::Custom { width, height, .. } => (width, height),
         }
     }
@@ -94,24 +63,16 @@ impl ScreenQuality {
         match self {
             ScreenQuality::Low => 15,
             ScreenQuality::Custom { fps, .. } => fps.max(1),
-            _ => 30,
+            ScreenQuality::High => 30,
         }
     }
 
     pub fn bitrate(self) -> u32 {
         match self {
             ScreenQuality::Low => 800_000,
-            ScreenQuality::Medium => 2_500_000,
             ScreenQuality::High => 4_500_000,
-            ScreenQuality::Ultra => 8_000_000,
             ScreenQuality::Custom { bitrate, .. } => bitrate.max(100_000),
         }
-    }
-}
-
-impl Default for ScreenQuality {
-    fn default() -> Self {
-        ScreenQuality::High
     }
 }
 
@@ -612,7 +573,7 @@ pub enum EngineEvent {
         sharing_screen: bool,
         webcam: bool,
     },
-    Stats(VoiceStats),
+    Stats(Box<VoiceStats>),
     VideoFrame {
         key: String,
         width: u32,
@@ -664,6 +625,7 @@ impl VoiceEngine {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     trpc: Arc<TrpcClient>,
     own_user_id: i64,
@@ -695,6 +657,7 @@ pub fn spawn(
 /// Like `spawn`, but starts with the chosen microphone/sound mute state so no
 /// audio is sent or played before the user's choice is applied. Video frames
 /// are written to `frames` (newest frame per stream key).
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_with_state(
     trpc: Arc<TrpcClient>,
     own_user_id: i64,
@@ -964,7 +927,7 @@ fn make_peer(params: &Value, server_hosts: &[std::net::IpAddr]) -> Result<(Peer,
 
     for addr in &remote_addrs {
         if let Ok(cand) = Candidate::host(*addr, "udp") {
-            let _ = rtc.add_remote_candidate(cand);
+            rtc.add_remote_candidate(cand);
         }
     }
 
@@ -1769,12 +1732,12 @@ enum DecodeMsg {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 fn media_thread(
     mut producer: Peer,
     mut consumer: Peer,
     media_rx: std_mpsc::Receiver<MediaMsg>,
     ev_tx: mpsc::Sender<EngineEvent>,
-    ssrc_audio: u32,
     decode_tx: std_mpsc::SyncSender<DecodeMsg>,
     output_device: Option<String>,
     initial_sound_muted: bool,
@@ -1839,7 +1802,7 @@ fn media_thread(
             match msg {
                     MediaMsg::AudioTx { ssrc, payload } => {
                         let now = Instant::now();
-                        let (mut seq, ts) = audio_tx_state
+                        let (seq, ts) = audio_tx_state
                             .get(&ssrc)
                             .copied()
                             .unwrap_or((1000 + (ssrc as u64 % 1000), 0));
@@ -2107,7 +2070,7 @@ fn media_thread(
             }
         }
         if stats_dirty
-            && last_stats_emit.map_or(true, |t| t.elapsed() >= Duration::from_millis(700))
+            && last_stats_emit.is_none_or(|t| t.elapsed() >= Duration::from_millis(700))
         {
             stats_dirty = false;
             last_stats_emit = Some(Instant::now());
@@ -2115,7 +2078,7 @@ fn media_thread(
                 producer: producer_acc.snapshot(),
                 consumer: consumer_acc.snapshot(),
             };
-            let _ = ev_tx.try_send(EngineEvent::Stats(snapshot));
+            let _ = ev_tx.try_send(EngineEvent::Stats(Box::new(snapshot)));
         }
 
         // Repeat keyframe requests until a keyframe arrives.
@@ -2215,6 +2178,7 @@ fn decode_thread(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_thread(
     stop: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
@@ -2391,13 +2355,13 @@ fn capture_thread(
         }
         let forced_key =
             ready && (force_key.swap(false, Ordering::Relaxed) || retune_key || rebuilt);
-        let key_due = forced_key || last_key.map_or(true, |t| t.elapsed() >= keyframe_interval);
+        let key_due = forced_key || last_key.is_none_or(|t| t.elapsed() >= keyframe_interval);
         if new_frame || key_due {
             if let Some((nv12, _w, _h)) = last_nv12.as_ref() {
                 if let Some(enc) = encoder.as_mut() {
                     let keyframe_every = (cur_fps * 2).max(1);
                     let force_keyframe =
-                        forced_key || (new_frame && frame_index % keyframe_every == 0) || key_due;
+                        forced_key || (new_frame && frame_index.is_multiple_of(keyframe_every)) || key_due;
                     match enc.encode_nv12(nv12, force_keyframe) {
                         Ok(aus) => {
                             err_reported = false;
@@ -2437,6 +2401,7 @@ fn capture_thread(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn camera_thread(
     stop: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
@@ -2510,7 +2475,7 @@ fn camera_thread(
                 }
                 let force_keyframe = retune_key
                     || force_key.swap(false, Ordering::Relaxed)
-                    || frame_index % (fps * 2) == 0;
+                    || frame_index.is_multiple_of(fps * 2);
                 retune_key = false;
                 match encoder.encode(&rgba, rw, rh, force_keyframe) {
                     Ok(aus) => {
@@ -2691,14 +2656,11 @@ fn video_rtp_parameters(ssrc: u32, mid: &str, codec: VideoCodec) -> Value {
 }
 
 struct Consumed {
-    #[allow(dead_code)]
-    remote_id: i64,
-    #[allow(dead_code)]
-    kind: &'static str,
     failed: bool,
     retry_at: Instant,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     trpc: Arc<TrpcClient>,
     _own_user_id: i64,
@@ -2853,7 +2815,6 @@ async fn run(
                 consumer,
                 media_rx,
                 ev,
-                ssrc_audio,
                 decode_tx,
                 output_device,
                 initial_sound_muted,
@@ -3186,135 +3147,124 @@ async fn run(
                         let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!("mikrofon: {err}", "microphone: {err}")));
                     }
                 }
-                match trpc.query("voice.getProducers", None).await {
-                    Ok(v) => {
-                        let mut wanted: Vec<(String, &'static str, i64)> = Vec::new();
-                        for (field, kind) in [
-                            ("remoteAudioIds", "audio"),
-                            ("remoteScreenIds", "screen"),
-                            ("remoteScreenAudioIds", "screen_audio"),
-                            ("remoteVideoIds", "video"),
-                        ] {
-                            if let Some(arr) = v[field].as_array() {
-                                for id in arr.iter().filter_map(Value::as_i64) {
-                                    wanted.push((format!("{kind}:{id}"), kind, id));
-                                }
+                if let Ok(v) = trpc.query("voice.getProducers", None).await {
+                    let mut wanted: Vec<(String, &'static str, i64)> = Vec::new();
+                    for (field, kind) in [
+                        ("remoteAudioIds", "audio"),
+                        ("remoteScreenIds", "screen"),
+                        ("remoteScreenAudioIds", "screen_audio"),
+                        ("remoteVideoIds", "video"),
+                    ] {
+                        if let Some(arr) = v[field].as_array() {
+                            for id in arr.iter().filter_map(Value::as_i64) {
+                                wanted.push((format!("{kind}:{id}"), kind, id));
                             }
                         }
-                        let wanted_keys: HashSet<String> =
-                            wanted.iter().map(|(k, _, _)| k.clone()).collect();
-                        let gone: Vec<String> = consumed
-                            .keys()
-                            .filter(|k| !wanted_keys.contains(*k))
-                            .cloned()
-                            .collect();
-                        for key in gone {
-                            consumed.remove(&key);
-                            let _ = media_tx.send(MediaMsg::RemoveRx { key });
-                        }
-                        for (key, kind, remote_id) in wanted {
-                            if let Some(c) = consumed.get_mut(&key) {
-                                if c.failed && Instant::now() >= c.retry_at {
-                                    c.failed = false;
-                                } else {
-                                    continue;
-                                }
+                    }
+                    let wanted_keys: HashSet<String> =
+                        wanted.iter().map(|(k, _, _)| k.clone()).collect();
+                    let gone: Vec<String> = consumed
+                        .keys()
+                        .filter(|k| !wanted_keys.contains(*k))
+                        .cloned()
+                        .collect();
+                    for key in gone {
+                        consumed.remove(&key);
+                        let _ = media_tx.send(MediaMsg::RemoveRx { key });
+                    }
+                    for (key, kind, remote_id) in wanted {
+                        if let Some(c) = consumed.get_mut(&key) {
+                            if c.failed && Instant::now() >= c.retry_at {
+                                c.failed = false;
+                            } else {
+                                continue;
                             }
-                            let caps = rtp_capabilities();
-                            match trpc
-                                .mutate(
-                                    "voice.consume",
-                                    Some(json!({
-                                        "kind": kind,
-                                        "remoteId": remote_id,
-                                        "rtpCapabilities": caps,
-                                        "paused": false
-                                    })),
-                                )
-                                .await
-                            {
-                                Ok(res) => {
-                                    let ssrc = res["consumerRtpParameters"]["encodings"][0]["ssrc"]
-                                        .as_u64()
-                                        .unwrap_or(0) as u32;
-                                    if ssrc == 0 {
-                                        let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!(
-                                            "kunne ikke modtage {kind} fra bruger {remote_id}: mangler ssrc", "could not receive {kind} from user {remote_id}: missing ssrc"
-                                        )));
-                                        consumed.insert(
-                                            key,
-                                            Consumed {
-                                                remote_id,
-                                                kind,
-                                                failed: true,
-                                                retry_at: Instant::now() + Duration::from_secs(15),
-                                            },
-                                        );
-                                        continue;
-                                    }
-                                    let rx_kind = if kind == "audio" || kind == "screen_audio" {
-                                        RxKind::Audio(key.clone())
-                                    } else {
-                                        let mime = res["consumerRtpParameters"]["codecs"][0]
-                                            ["mimeType"]
-                                            .as_str()
-                                            .unwrap_or("video/H264");
-                                        let Some(vcodec) = VideoCodec::from_mime(mime) else {
-                                            let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!(
-                                                "kan ikke modtage {kind} fra bruger {remote_id}: ukendt videoformat {mime}", "cannot receive {kind} from user {remote_id}: unknown video format {mime}"
-                                            )));
-                                            consumed.insert(
-                                                key,
-                                                Consumed {
-                                                    remote_id,
-                                                    kind,
-                                                    failed: true,
-                                                    retry_at: Instant::now()
-                                                        + Duration::from_secs(30),
-                                                },
-                                            );
-                                            continue;
-                                        };
-                                        RxKind::Video(key.clone(), vcodec)
-                                    };
-                                    let _ = media_tx.send(MediaMsg::AddRx { ssrc, kind: rx_kind });
+                        }
+                        let caps = rtp_capabilities();
+                        match trpc
+                            .mutate(
+                                "voice.consume",
+                                Some(json!({
+                                    "kind": kind,
+                                    "remoteId": remote_id,
+                                    "rtpCapabilities": caps,
+                                    "paused": false
+                                })),
+                            )
+                            .await
+                        {
+                            Ok(res) => {
+                                let ssrc = res["consumerRtpParameters"]["encodings"][0]["ssrc"]
+                                    .as_u64()
+                                    .unwrap_or(0) as u32;
+                                if ssrc == 0 {
+                                    let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!(
+                                        "kunne ikke modtage {kind} fra bruger {remote_id}: mangler ssrc", "could not receive {kind} from user {remote_id}: missing ssrc"
+                                    )));
                                     consumed.insert(
                                         key,
                                         Consumed {
-                                            remote_id,
-                                            kind,
-                                            failed: false,
-                                            retry_at: Instant::now(),
-                                        },
-                                    );
-                                }
-                                Err(e) => {
-                                    let first = !consumed.contains_key(&key);
-                                    consumed.insert(
-                                        key,
-                                        Consumed {
-                                            remote_id,
-                                            kind,
                                             failed: true,
                                             retry_at: Instant::now() + Duration::from_secs(15),
                                         },
                                     );
-                                    if first {
+                                    continue;
+                                }
+                                let rx_kind = if kind == "audio" || kind == "screen_audio" {
+                                    RxKind::Audio(key.clone())
+                                } else {
+                                    let mime = res["consumerRtpParameters"]["codecs"][0]
+                                        ["mimeType"]
+                                        .as_str()
+                                        .unwrap_or("video/H264");
+                                    let Some(vcodec) = VideoCodec::from_mime(mime) else {
                                         let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!(
-                                            "kunne ikke modtage {kind} fra bruger {remote_id}: {e}", "could not receive {kind} from user {remote_id}: {e}"
+                                            "kan ikke modtage {kind} fra bruger {remote_id}: ukendt videoformat {mime}", "cannot receive {kind} from user {remote_id}: unknown video format {mime}"
                                         )));
-                                    }
+                                        consumed.insert(
+                                            key,
+                                            Consumed {
+                                                failed: true,
+                                                retry_at: Instant::now()
+                                                    + Duration::from_secs(30),
+                                            },
+                                        );
+                                        continue;
+                                    };
+                                    RxKind::Video(key.clone(), vcodec)
+                                };
+                                let _ = media_tx.send(MediaMsg::AddRx { ssrc, kind: rx_kind });
+                                consumed.insert(
+                                    key,
+                                    Consumed {
+                                        failed: false,
+                                        retry_at: Instant::now(),
+                                    },
+                                );
+                            }
+                            Err(e) => {
+                                let first = !consumed.contains_key(&key);
+                                consumed.insert(
+                                    key,
+                                    Consumed {
+                                        failed: true,
+                                        retry_at: Instant::now() + Duration::from_secs(15),
+                                    },
+                                );
+                                if first {
+                                    let _ = ev_tx.try_send(EngineEvent::Error(tr_fmt!(
+                                        "kunne ikke modtage {kind} fra bruger {remote_id}: {e}", "could not receive {kind} from user {remote_id}: {e}"
+                                    )));
                                 }
                             }
                         }
                     }
-                    Err(_) => {}
                 }
                 // Stop screen/camera if its capture thread failed (e.g. no camera).
                 if sharing_screen
                     && screen_flags
                         .as_ref()
-                        .map_or(false, |(_, failed)| failed.load(Ordering::Relaxed))
+                        .is_some_and(|(_, failed)| failed.load(Ordering::Relaxed))
                 {
                     if let Some((stop, _)) = screen_flags.take() {
                         stop.store(true, Ordering::Relaxed);
@@ -3341,7 +3291,7 @@ async fn run(
                 if webcam
                     && camera_flags
                         .as_ref()
-                        .map_or(false, |(_, failed)| failed.load(Ordering::Relaxed))
+                        .is_some_and(|(_, failed)| failed.load(Ordering::Relaxed))
                 {
                     if let Some((stop, _)) = camera_flags.take() {
                         stop.store(true, Ordering::Relaxed);

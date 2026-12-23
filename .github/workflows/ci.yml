@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --release -- -D warnings
+      - name: Test core, native and wasm
+        run: |
+          cargo test -p sharkord-core --release
+          cargo test -p sharkord-native --release
+          cargo test -p sharkord-wasm --release
+      - name: Test desktop client
+        # Skip tests that need hardware a hosted runner does not have: a
+        # hardware GPU, screen capture, a microphone or speaker, and audio or
+        # process loopback.
+        run: cargo test -p sharkord-app --release -- --skip system_capture_produces_packets --skip process_capture_produces_packets --skip mic_and_player_are_safe_to_try --skip dxgi_gpu_list_resolves_names --skip screen_capture_does_not_panic --skip capture_video_gives_nv12_and_preview
+      - name: Build WebAssembly module
+        run: cargo build -p sharkord-wasm --target wasm32-unknown-unknown --release

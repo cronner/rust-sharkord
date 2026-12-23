@@ -590,11 +590,6 @@ impl AdminPanel {
         self.confirm_delete = None;
     }
 
-    // Legacy entry points kept for the old UiEvent variants.
-    pub fn on_settings(&mut self, value: &Value) {
-        self.on_rpc_data("admin.settings", value.clone());
-    }
-
     pub fn on_done(&mut self, message: String) {
         self.error = None;
         self.message = Some(message);
@@ -1221,7 +1216,7 @@ impl AdminPanel {
         let win_w = 960.0_f32.min(max_outer_w - 56.0).max(580.0);
         let win_h = 660.0_f32.min(max_outer_h - 84.0).max(380.0);
         egui::Window::new("Serverindstillinger")
-            .id(egui::Id::new("Serverindstillinger"))
+            .id(egui::Id::unique("Serverindstillinger"))
             .title_bar(false)
             .collapsible(false)
             .resizable(true)
@@ -1391,7 +1386,7 @@ impl AdminPanel {
                                                 };
                                                 let tex = logo
                                                     .as_deref()
-                                                    .and_then(|url| images.texture(ui.ctx(), cmd_tx, url));
+                                                    .and_then(|url| images.texture(cmd_tx, url));
                                                 let color = plugin_color(&name);
                                                 let initial = name
                                                     .chars()
@@ -1513,7 +1508,7 @@ impl AdminPanel {
             .get("logo")
             .and_then(Value::as_str)
             .filter(|u| u.starts_with("http"))
-            .and_then(|u| images.texture(ui.ctx(), cmd_tx, u));
+            .and_then(|u| images.texture(cmd_tx, u));
         egui::Frame::NONE
             .fill(SIDEBAR)
             .stroke(egui::Stroke::new(1.0, BORDER))
@@ -1737,7 +1732,7 @@ impl AdminPanel {
                             let val = opt.get("value").and_then(Value::as_str).unwrap_or("");
                             let lab = opt.get("label").and_then(Value::as_str).unwrap_or(val);
                             let mut on = selected.iter().any(|s| s == val);
-                            if crate::widgets::switch_row(ui, &lab, &mut on).changed() {
+                            if crate::widgets::switch_row(ui, lab, &mut on).changed() {
                                 if on {
                                     selected.push(val.to_string());
                                 } else {
@@ -1797,7 +1792,7 @@ impl AdminPanel {
                         let mut any_changed = false;
                         for (id, name) in &opts {
                             let mut on = selected.contains(id);
-                            if crate::widgets::switch_row(ui, &name, &mut on).changed() {
+                            if crate::widgets::switch_row(ui, name, &mut on).changed() {
                                 if on {
                                     selected.push(*id);
                                 } else {
@@ -2254,7 +2249,6 @@ impl AdminPanel {
             let entry = self.plugin_caps_form.get(&ckey).cloned().unwrap_or_else(|| {
                 json!({ "configured": false, "mode": "public", "roleIds": [] })
             });
-            let configured = entry.get("configured").and_then(Value::as_bool).unwrap_or(false);
             let mode = entry
                 .get("mode")
                 .and_then(Value::as_str)
@@ -2511,7 +2505,7 @@ impl AdminPanel {
             .and_then(|v| v.get("logo"))
             .filter(|l| !l.is_null())
             .and_then(|l| images::file_url(base_url, l))
-            .and_then(|url| images.texture(ui.ctx(), cmd_tx, &url));
+            .and_then(|url| images.texture(cmd_tx, &url));
         if let Some(tex) = logo_tex {
             ui.add(
                 egui::Image::new(egui::load::SizedTexture::new(tex, egui::vec2(64.0, 64.0)))
@@ -2929,7 +2923,7 @@ impl AdminPanel {
                             let id = e.get("id").and_then(Value::as_i64).unwrap_or(0);
                             let name = e.get("name").and_then(Value::as_str).unwrap_or("");
                             let tex = images::emoji_file_url(base_url, e)
-                                .and_then(|url| images.texture(ui.ctx(), cmd_tx, &url));
+                                .and_then(|url| images.texture(cmd_tx, &url));
                             let selected = self.selected_emoji == Some(id);
                             ui.horizontal(|ui| {
                                 if let Some(tex) = tex {
@@ -2980,7 +2974,7 @@ impl AdminPanel {
                     .to_string();
                 ui.label(egui::RichText::new(tr!("Rediger emoji", "Edit emoji")).color(TEXT).strong());
                 let tex = images::emoji_file_url(base_url, &e)
-                    .and_then(|url| images.texture(ui.ctx(), cmd_tx, &url));
+                    .and_then(|url| images.texture(cmd_tx, &url));
                 if let Some(tex) = tex {
                     ui.add(
                         egui::Image::new(egui::load::SizedTexture::new(
@@ -3099,7 +3093,7 @@ impl AdminPanel {
                         .get(field)
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    if crate::widgets::switch_row(ui, &label, &mut checked).changed() {
+                    if crate::widgets::switch_row(ui, label, &mut checked).changed() {
                         self.storage_form.insert(field.to_string(), json!(checked));
                     }
                     hint(ui, storage_field_hint(field));
@@ -3471,7 +3465,7 @@ impl AdminPanel {
                             let avatar_user = state.users.iter().find(|x| x.id == id);
                             let avatar_tex = avatar_user
                                 .and_then(|x| images::user_avatar_url(base_url, x))
-                                .and_then(|url| images.texture(ui.ctx(), cmd_tx, &url));
+                                .and_then(|url| images.texture(cmd_tx, &url));
                             let avatar_name = avatar_user
                                 .map(|x| x.name.as_str())
                                 .unwrap_or(name);
@@ -3541,7 +3535,7 @@ impl AdminPanel {
                     .iter()
                     .find(|x| x.id == selected)
                     .and_then(|x| images::user_avatar_url(base_url, x))
-                    .and_then(|url| images.texture(ui.ctx(), cmd_tx, &url));
+                    .and_then(|url| images.texture(cmd_tx, &url));
                 ui.horizontal(|ui| {
                     if let Some(tex) = selected_tex {
                         ui.add(
@@ -3824,14 +3818,8 @@ impl AdminPanel {
                     {
                         self.confirm_delete_user = true;
                     }
-                    if crate::widgets::switch_row(ui, tr!("Slet også alle brugerens beskeder og filer (wipe)", "Also delete all the user's messages and files (wipe)"), &mut self.user_wipe)
-                        .on_hover_text(tr!("Sletter alt brugeren har skrevet og uploadet. Ellers vises beskeder som 'Slettet bruger'.", "Deletes everything the user wrote and uploaded. Otherwise messages appear as 'Deleted user'."))
-                        .changed()
-                    {
-                        if self.confirm_delete_user {
-                            // keep state
-                        }
-                    }
+                    let _ = crate::widgets::switch_row(ui, tr!("Slet også alle brugerens beskeder og filer (wipe)", "Also delete all the user's messages and files (wipe)"), &mut self.user_wipe)
+                        .on_hover_text(tr!("Sletter alt brugeren har skrevet og uploadet. Ellers vises beskeder som 'Slettet bruger'.", "Deletes everything the user wrote and uploaded. Otherwise messages appear as 'Deleted user'."));
                 });
                 if self.confirm_delete_user {
                     ui.horizontal(|ui| {
@@ -4103,15 +4091,14 @@ impl AdminPanel {
                 self.data.remove("admin.update");
                 self.query(cmd_tx, "admin.update", "others.getUpdate", None);
             }
-            if has_update {
-                if ui
+            if has_update
+                && ui
                     .add_enabled(can_update, egui::Button::new(tr!("Opdater server", "Update server")))
                     .on_disabled_hover_text(tr!("Serveren kan ikke opdatere sig selv i denne opsætning.", "The server cannot update itself in this setup."))
                     .on_hover_text(tr!("Installerer den nye version. Serveren genstarter bagefter.", "Installs the new version. The server restarts afterwards."))
                     .clicked()
-                {
-                    self.confirm_update = true;
-                }
+            {
+                self.confirm_update = true;
             }
         });
         if self.confirm_update {
@@ -4349,7 +4336,7 @@ impl AdminPanel {
                     .get("logo")
                     .and_then(Value::as_str)
                     .filter(|u| u.starts_with("http"));
-                let logo_tex = logo_url.and_then(|u| images.texture(ui.ctx(), cmd_tx, u));
+                let logo_tex = logo_url.and_then(|u| images.texture(cmd_tx, u));
                 let mut enabled = p.get("enabled").and_then(Value::as_bool).unwrap_or(false);
                 egui::Frame::NONE
                     .fill(SIDEBAR)
@@ -4582,7 +4569,7 @@ impl AdminPanel {
                     .get("logo")
                     .and_then(Value::as_str)
                     .filter(|u| u.starts_with("http"));
-                let logo_tex = logo_url.and_then(|u| images.texture(ui.ctx(), cmd_tx, u));
+                let logo_tex = logo_url.and_then(|u| images.texture(cmd_tx, u));
                 let versions = entry
                     .get("versions")
                     .and_then(Value::as_array)
@@ -5429,10 +5416,6 @@ fn perm_names(entry: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn path_key(path: &[&str]) -> String {
-    path.join(".")
-}
-
 fn get_path(value: &Value, path: &[&str]) -> Value {
     let mut cur = value;
     for key in path {
@@ -5631,6 +5614,9 @@ pub(crate) fn open_url(url: &str) {
         };
         let verb = wide("open");
         let target = wide(url);
+        // SAFETY: the URL was checked by is_safe_external_url (plain http/https,
+        // no whitespace, control or shell-special characters), and both wide
+        // strings are NUL-terminated and live for the duration of the call.
         unsafe {
             let _ = ShellExecuteW(
                 HWND(std::ptr::null_mut()),
@@ -5717,11 +5703,11 @@ mod layout_tests {
                     };
                     let _ = ctx.run_ui(input, |ui| {
                         let ctx = ui.ctx().clone();
-                        let _ = panel.ui(&ctx, &state, &perms, "http://localhost", &cmd_tx, &mut images);
+                        panel.ui(&ctx, &state, &perms, "http://localhost", &cmd_tx, &mut images);
                     });
                 }
                 let rect = ctx
-                    .memory(|m| m.area_rect(egui::Id::new("Serverindstillinger")))
+                    .memory(|m| m.area_rect(egui::Id::unique("Serverindstillinger")))
                     .expect("settings window rect");
                 assert!(
                     rect.width() <= screen.width() + 1.0,
@@ -5756,11 +5742,11 @@ mod layout_tests {
                 };
                 let _ = ctx.run_ui(input, |ui| {
                     let ctx = ui.ctx().clone();
-                    let _ = panel.ui(&ctx, &state, &perms, "http://localhost", &cmd_tx, &mut images);
+                    panel.ui(&ctx, &state, &perms, "http://localhost", &cmd_tx, &mut images);
                 });
             }
             let rect = ctx
-                .memory(|m| m.area_rect(egui::Id::new("Serverindstillinger")))
+                .memory(|m| m.area_rect(egui::Id::unique("Serverindstillinger")))
                 .expect("settings window rect");
             assert!(
                 rect.width() <= screen.width() + 1.0 && rect.height() <= screen.height() + 1.0,
@@ -5857,11 +5843,11 @@ mod layout_tests {
                     };
                     let _ = ctx.run_ui(input, |ui| {
                         let ctx = ui.ctx().clone();
-                        let _ = panel.ui(&ctx, &state, &perms, "http://localhost", &cmd_tx, &mut images);
+                        panel.ui(&ctx, &state, &perms, "http://localhost", &cmd_tx, &mut images);
                     });
                 }
                 let rect = ctx
-                    .memory(|m| m.area_rect(egui::Id::new("Serverindstillinger")))
+                    .memory(|m| m.area_rect(egui::Id::unique("Serverindstillinger")))
                     .expect("settings window rect");
                 assert!(
                     rect.width() <= screen.width() + 1.0 && rect.height() <= screen.height() + 1.0,

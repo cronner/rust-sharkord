@@ -65,7 +65,11 @@ mod win {
         RENDERER.with(|cell| {
             let mut slot = cell.borrow_mut();
             if slot.is_none() {
+                // SAFETY: CoInitializeEx takes no pointers here; an already initialized
+                // apartment is harmless for this renderer.
                 let _ = unsafe { CoInitializeEx(None::<*const core::ffi::c_void>, COINIT_MULTITHREADED) };
+                // SAFETY: D2D1CreateFactory gets a null options pointer and returns an
+                // owned COM interface used only on this thread (SINGLE_THREADED).
                 let d2d: ID2D1Factory = unsafe {
                     D2D1CreateFactory(
                         D2D1_FACTORY_TYPE_SINGLE_THREADED,
@@ -74,7 +78,11 @@ mod win {
                 }
                 .ok()?;
                 let dwrite: IDWriteFactory =
+                    // SAFETY: Create DWrite factory with no pointers; the result is an owned
+                    // COM interface.
                     unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.ok()?;
+                // SAFETY: in-process WIC factory creation with no outer interface; the
+                // result is an owned COM interface kept in the thread-local renderer.
                 let wic: IWICImagingFactory = unsafe {
                     CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
                 }
@@ -89,9 +97,13 @@ mod win {
         if glyph.is_empty() || size == 0 || size > 256 {
             return None;
         }
+        // SAFETY: `render_inner` only uses the thread-local single-threaded
+        // renderer and returns owned pixel data; no pointer outlives the call.
         with_renderer(|r| unsafe { render_inner(r, glyph, size) })
     }
 
+    // SAFETY: `r` must come from this thread's RENDERER cell and must not be
+    // borrowed again while it is used.
     unsafe fn render_inner(r: &Renderer, glyph: &str, size: u32) -> Option<Vec<u8>> {
         let format_guid = GUID_WICPixelFormat32bppPBGRA;
         let bitmap = r
@@ -180,7 +192,7 @@ mod win {
             .CopyPixels(std::ptr::null(), stride, &mut pixels)
             .ok()?;
         // WIC gives premultiplied BGRA; egui wants premultiplied RGBA.
-        for pixel in pixels.chunks_exact_mut(4) {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }
         Some(pixels)
@@ -196,7 +208,7 @@ mod tests {
         assert_eq!(pixels.len(), (size * size * 4) as usize);
         let mut covered = 0usize;
         let mut coloured = 0usize;
-        for p in pixels.chunks_exact(4) {
+        for p in pixels.as_chunks::<4>().0 {
             if p[3] > 0 {
                 covered += 1;
                 let max = p[0].max(p[1]).max(p[2]);
@@ -213,18 +225,18 @@ mod tests {
         for glyph in ["❤️", "✈️", "🏳️", "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}", "1\u{fe0f}\u{20e3}", "\u{1f44d}", "\u{1f1e9}\u{1f1f0}"] {
             let pixels = super::render_rgba(glyph, size)
                 .unwrap_or_else(|| panic!("render {glyph:?}"));
-            let covered = pixels.chunks_exact(4).filter(|px| px[3] > 0).count();
+            let covered = pixels.as_chunks::<4>().0.iter().filter(|px| px[3] > 0).count();
             assert!(covered > 40, "{glyph:?} should cover pixels, got {covered}");
         }
         if let Ok(path) = std::env::var("SHARKORD_EMOJI_TEST_PNG") {
             let mut rgba = pixels.clone();
-            for p in rgba.chunks_exact_mut(4) {
+            for p in rgba.as_chunks_mut::<4>().0 {
                 // Un-premultiply for the PNG preview only.
-                let a = p[3] as u32;
-                if a > 0 {
-                    p[0] = ((p[0] as u32 * 255 + a / 2) / a).min(255) as u8;
-                    p[1] = ((p[1] as u32 * 255 + a / 2) / a).min(255) as u8;
-                    p[2] = ((p[2] as u32 * 255 + a / 2) / a).min(255) as u8;
+                if let Some(a) = std::num::NonZeroU32::new(p[3] as u32) {
+                    let a = a.get();
+                    for c in &mut p[..3] {
+                        *c = (((*c as u32) * 255 + a / 2) / a).min(255) as u8;
+                    }
                 }
             }
             let _ = image::save_buffer(

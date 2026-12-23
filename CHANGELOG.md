@@ -30,6 +30,15 @@ Not released yet. Changes after the 2026.12.9 release.
     internet cannot keep up: only the bitrate (automatic), resolution and
     frame rate together (balanced), keep the frame rate and lower the
     resolution, or keep the resolution and lower the frame rate.
+- A GitHub Actions workflow (`.github/workflows/ci.yml`) runs clippy and the
+  test suite on every push and pull request.
+
+### Changed
+
+- Internal cleanup with no visible change: `SAFETY` comments on all `unsafe`
+  blocks, updated egui calls, all clippy warnings fixed in the desktop client,
+  and dead code removed. `AGENT.md` notes that the rust-anything MCP is only
+  for `explain rust`.
 
 ### Fixed
 

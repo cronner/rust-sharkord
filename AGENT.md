@@ -23,6 +23,10 @@ is only a client.
 - **Search first.** Before you write anything, look for an existing helper,
   state field, command or pattern that already does it. Check `app.rs` before
   adding UI logic; it is large and most widgets already exist in some form.
+- **rust-anything MCP:** Use it only for `rust-anything explain rust
+  <code-or-topic>` when working on Rust compiler diagnostics. Do not run its
+  migration or port tools (`analyze`, `bridge`, `record`, `diff`, `gate`, `new`)
+  on this repository: it is already Rust, and they only find `web/app.js`.
 - **Keep existing files, branches, credentials, processes and configuration.**
   Do not overwrite or kill a running user session (`dist\Sharkord.exe`) without
   telling the user first. Close it cleanly with `dist\Sharkord.exe --quit`, which
@@ -148,7 +152,11 @@ Caveats:
 
 - **Run focused tests.** The full `cargo test -p sharkord-app` suite has a
   known, unrelated `screen_audio` failure in some environments. Do not weaken
-  or skip assertions to hide it.
+  or skip assertions to hide it. GitHub Actions
+  (`.github/workflows/ci.yml`) runs clippy with `-D warnings` and the test
+  suites on `windows-latest`. In the desktop client it skips the tests that
+  need hardware a hosted runner does not have: a hardware GPU, screen capture,
+  a microphone or speaker, and audio or process loopback.
 - `cargo test -p sharkord-wasm --release` passes all tests. The frame count in
   `full_join_flow_and_message_render` follows `SubscriptionKind::ALL`, so new
   subscriptions do not break it.
@@ -306,7 +314,7 @@ Caveats:
 | VP8/VP9 | Allowed by the server router, but the client does not register or use them. |
 | Simulcast | **Not implemented.** One stream per source with one resolution and one bitrate (`video_rtp_parameters` has a single encoding/SSRC, no RIDs). The admin server setting exists, but the client never sends more than one layer; `Prefs.simulcast_enabled` is only kept so old config files still load and has no UI or effect. Implementing it needs multiple encodings per producer, RID-based layer selection and bandwidth-driven layer choice. |
 | SVC | **Not implemented.** H.264 baseline is not scalable and AV1 is sent as one layer; there is no `scalabilityMode` or layer structure in the client or str0m setup. It needs codec, transport and router support, not a configuration flag. |
-| Bitrate | Fixed per `ScreenQuality` preset (Low 800 kbit/s, Medium 2.5 Mbit/s, High 4.5 Mbit/s, Ultra 8 Mbit/s, or custom from `screen_bitrate_kbps`). Camera is fixed at 1.5 Mbit/s. No dynamic bitrate adaptation yet. |
+| Bitrate | Set per screen share from `Prefs` (`screen_width`, `screen_height`, `screen_fps` and `screen_bitrate_kbps` through `ScreenQuality::Custom`); the `--voice-test` self-test uses the Low preset (800 kbit/s, 640x360, 15 fps). Camera is fixed at 1.5 Mbit/s. Adaptive bitrate can lower the encoder target below the chosen bitrate. |
 
 ## Voice and protocol notes
 

@@ -415,7 +415,7 @@ impl MediaStore {
         let loaded = self.full_texture(ctx, &viewer.path);
         // The first frame of a new Area is a sizing pass; repaint at once so it shows without a blink.
         ctx.request_repaint();
-        egui::Area::new(egui::Id::new("image_viewer"))
+        egui::Area::new(egui::Id::unique("image_viewer"))
             .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
@@ -852,6 +852,8 @@ mod win {
     static MF_INIT: Once = Once::new();
 
     fn init_mf() {
+        // SAFETY: COM and Media Foundation are initialized once before the first
+        // decoder is created; both calls take no pointers.
         MF_INIT.call_once(|| unsafe {
             let _ = CoInitializeEx(None::<*const core::ffi::c_void>, COINIT_MULTITHREADED);
             let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
@@ -893,6 +895,9 @@ mod win {
             gpu_name: &str,
         ) -> Result<VideoDecoder, String> {
             init_mf();
+            // SAFETY: init_mf ran above; D3D11 and source-reader creation use
+            // out-pointers to live locals and a NUL-terminated wide path, and the
+            // returned COM interfaces are kept in VideoDecoder or dropped on error.
             unsafe {
                 let mut device: Option<ID3D11Device> = None;
                 let mut context: Option<ID3D11DeviceContext> = None;
@@ -1099,6 +1104,9 @@ mod win {
         }
 
         pub fn next_frame(&mut self) -> Result<Option<DecodedFrame>, String> {
+            // SAFETY: the source reader and samples are owned COM objects in self;
+            // the locked buffer is read only for the reported length and unlocked
+            // before returning.
             unsafe {
                 for _ in 0..8 {
                     let mut flags: u32 = 0;
@@ -1170,6 +1178,9 @@ mod win {
             channels: u16,
         ) -> Result<AudioDecoder, String> {
             init_mf();
+            // SAFETY: init_mf ran above; source-reader and media-type calls use owned
+            // COM interfaces, out-pointers to live locals and a NUL-terminated wide
+            // path.
             unsafe {
                 let wide: Vec<u16> = path
                     .as_os_str()
@@ -1242,6 +1253,9 @@ mod win {
             if self.eof {
                 return Ok(None);
             }
+            // SAFETY: the source reader and samples are owned COM objects in self;
+            // each locked buffer is read only for the reported length and unlocked
+            // before returning.
             unsafe {
                 for _ in 0..8 {
                     let mut flags: u32 = 0;
@@ -1281,7 +1295,7 @@ mod win {
                     }
                     let data = std::slice::from_raw_parts(ptr, len as usize);
                     let mut out = Vec::with_capacity(data.len() / 2);
-                    for chunk in data.chunks_exact(2) {
+                    for chunk in data.as_chunks::<2>().0 {
                         let v = i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0;
                         out.push(v);
                     }
@@ -1297,6 +1311,8 @@ mod win {
     }
 
     fn propvariant_u64(pv: &PROPVARIANT) -> u64 {
+        // SAFETY: Media Foundation returns MF_PD_DURATION as VT_UI8, so `uhVal` is
+        // the active member of the PROPVARIANT union.
         unsafe {
             let raw = pv.as_raw();
             raw.Anonymous.Anonymous.Anonymous.uhVal

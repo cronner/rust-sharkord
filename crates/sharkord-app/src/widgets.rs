@@ -133,6 +133,7 @@ pub struct SliderResult {
     pub changed: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn slider_impl(
     ui: &mut egui::Ui,
     width: f32,
@@ -216,7 +217,7 @@ fn slider_impl(
         painter.circle_filled(
             egui::pos2(cx, cy),
             thumb_radius,
-            if thumb_always { egui::Color32::WHITE } else { egui::Color32::WHITE },
+            egui::Color32::WHITE,
         );
         if thumb_always {
             painter.circle_stroke(
@@ -345,14 +346,13 @@ pub fn style_combo_popup(ui: &mut egui::Ui) {
     let v = &mut style.visuals;
     v.selection.bg_fill = accent;
     v.selection.stroke = egui::Stroke::NONE;
-    for w in [&mut v.widgets.inactive] {
-        w.bg_fill = egui::Color32::TRANSPARENT;
-        w.weak_bg_fill = egui::Color32::TRANSPARENT;
-        w.bg_stroke = egui::Stroke::NONE;
-        w.fg_stroke = egui::Stroke::new(1.0_f32, fg);
-        w.corner_radius = radius;
-        w.expansion = 0.0;
-    }
+    let w = &mut v.widgets.inactive;
+    w.bg_fill = egui::Color32::TRANSPARENT;
+    w.weak_bg_fill = egui::Color32::TRANSPARENT;
+    w.bg_stroke = egui::Stroke::NONE;
+    w.fg_stroke = egui::Stroke::new(1.0_f32, fg);
+    w.corner_radius = radius;
+    w.expansion = 0.0;
     for w in [&mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
         w.bg_fill = accent;
         w.weak_bg_fill = accent;

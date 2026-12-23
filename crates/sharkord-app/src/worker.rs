@@ -11,7 +11,6 @@ use tokio::sync::{mpsc, watch};
 use crate::disk_cache;
 use crate::voice_engine::{self, EngineCommand, EngineEvent, ScreenQuality, VoiceEngine};
 
-#[allow(dead_code)]
 pub enum UiCommand {
     Connect {
         base_url: String,
@@ -138,31 +137,8 @@ pub enum UiCommand {
         file_path: String,
     },
     // Admin / server settings
-    GetServerSettings,
-    UpdateServerSettings {
-        settings: Value,
-    },
     AddCategory {
         name: String,
-    },
-    UpdateCategory {
-        id: i64,
-        name: String,
-    },
-    DeleteCategory {
-        id: i64,
-    },
-    AddChannel {
-        name: String,
-        kind: String,
-        category_id: i64,
-    },
-    UpdateChannel {
-        id: i64,
-        name: String,
-    },
-    DeleteChannel {
-        id: i64,
     },
     // Message actions
     EditMessage {
@@ -207,7 +183,6 @@ pub enum UiCommand {
     },
 }
 
-#[allow(dead_code)]
 pub enum UiEvent {
     Connected {
         join: JoinData,
@@ -251,7 +226,6 @@ pub enum UiEvent {
         parent_message_id: Option<i64>,
     },
     Disconnected(String),
-    ServerSettings(Value),
     AdminDone(String),
     AdminError(String),
     RpcData {
@@ -334,12 +308,13 @@ impl UiSender {
         UiSender { tx, ctx }
     }
 
-    pub fn send(&self, ev: UiEvent) -> Result<(), std::sync::mpsc::SendError<UiEvent>> {
-        let res = self.tx.send(ev);
+    /// Returns true when the event was delivered to the UI channel.
+    pub fn send(&self, ev: UiEvent) -> bool {
+        let sent = self.tx.send(ev).is_ok();
         if let Some(ctx) = &self.ctx {
             crate::tray::wake_ui(ctx);
         }
-        res
+        sent
     }
 }
 
@@ -569,6 +544,7 @@ async fn delete_temporary_uploads(
 
 /// Upload the attachments and send one chat message. If an upload or the send
 /// fails, the temporary uploads are removed again and nothing is posted.
+#[allow(clippy::too_many_arguments)]
 async fn send_message_task(
     trpc: std::sync::Arc<sharkord_native::trpc::TrpcClient>,
     base_url: String,
@@ -1053,8 +1029,8 @@ async fn worker_main(
                                             channel_id,
                                             user_id: s.join.own_user_id,
                                             state: VoiceUserState {
-                                                mic_muted: mic_muted,
-                                                sound_muted: sound_muted,
+                                                mic_muted,
+                                                sound_muted,
                                                 webcam_enabled: false,
                                                 sharing_screen: false,
                                                 server_muted,
@@ -1588,41 +1564,8 @@ async fn worker_main(
                             }
                         }
                     }
-                    UiCommand::GetServerSettings => {
-                        if let Some(s) = session.as_ref() {
-                            match s.trpc().query("others.getSettings", None).await {
-                                Ok(v) => {
-                                    let _ = ev_tx.send(UiEvent::ServerSettings(v));
-                                }
-                                Err(e) => {
-                                    let _ = ev_tx.send(UiEvent::AdminError(tr_fmt!(
-                                        "kunne ikke hente serverindstillinger: {e}",
-                                        "could not load the server settings: {e}"
-                                    )));
-                                }
-                            }
-                        }
-                    }
-                    UiCommand::UpdateServerSettings { settings } => {
-                        admin_mutate(ev_tx, session.as_ref(), "others.updateSettings", settings, tr!("Indstillingerne er gemt.", "Settings saved.")).await;
-                    }
                     UiCommand::AddCategory { name } => {
                         admin_mutate(ev_tx, session.as_ref(), "categories.add", json!({ "name": name }), tr!("Kategorien er oprettet.", "The category was created.")).await;
-                    }
-                    UiCommand::UpdateCategory { id, name } => {
-                        admin_mutate(ev_tx, session.as_ref(), "categories.update", json!({ "categoryId": id, "name": name }), tr!("Kategorien er opdateret.", "The category was updated.")).await;
-                    }
-                    UiCommand::DeleteCategory { id } => {
-                        admin_mutate(ev_tx, session.as_ref(), "categories.delete", json!({ "categoryId": id }), tr!("Kategorien er slettet.", "The category was deleted.")).await;
-                    }
-                    UiCommand::AddChannel { name, kind, category_id } => {
-                        admin_mutate(ev_tx, session.as_ref(), "channels.add", json!({ "name": name, "type": kind, "categoryId": category_id }), tr!("Kanalen er oprettet.", "The channel was created.")).await;
-                    }
-                    UiCommand::UpdateChannel { id, name } => {
-                        admin_mutate(ev_tx, session.as_ref(), "channels.update", json!({ "channelId": id, "name": name }), tr!("Kanalen er opdateret.", "The channel was updated.")).await;
-                    }
-                    UiCommand::DeleteChannel { id } => {
-                        admin_mutate(ev_tx, session.as_ref(), "channels.delete", json!({ "channelId": id }), tr!("Kanalen er slettet.", "The channel was deleted.")).await;
                     }
                     UiCommand::EditMessage { message_id, text } => {
                         if let Some(s) = session.as_ref() {

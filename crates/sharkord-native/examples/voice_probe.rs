@@ -77,7 +77,7 @@ fn build_peer(params: &Value) -> Result<(Peer, Value), Box<dyn std::error::Error
             let port = c["port"].as_u64().unwrap_or(0) as u16;
             if let Ok(addr) = format!("{ip}:{port}").parse::<SocketAddr>() {
                 if let Ok(cand) = Candidate::host(addr, "udp") {
-                    let _ = rtc.add_remote_candidate(cand);
+                    rtc.add_remote_candidate(cand);
                 }
             }
         }
@@ -317,9 +317,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut events_b = Vec::new();
     let mut received = 0usize;
     let mut rx_any = 0usize;
-    let mut tx_a = 0usize;
     let mut all_b = Vec::new();
-    for i in 0..40u32 {
+    for (tx_a, i) in (0..40u32).enumerate() {
         let payload: [u8; 3] = [0xF8, 0xFF, 0xFE];
         {
             let mut api = peer_a.rtc.direct_api();
@@ -373,7 +372,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        tx_a += 1;
     }
     println!(
         "A connected? {}; A tx={} rx={}; B tx={} rx={}; B modtog {received} pakker (pt={cons_pt}), rå event-pakker={rx_any}, eksempler={:?}",

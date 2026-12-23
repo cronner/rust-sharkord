@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
+use cpal::{FromSample, SampleFormat, SizedSample, StreamConfig};
 
 const SAMPLE_RATE: u32 = 48_000;
 const AMPLITUDE: f32 = 0.24;
@@ -82,8 +82,10 @@ fn build_wav(freq: f32, duration_ms: u32) -> Vec<u8> {
 /// WAV bytes as little-endian 16-bit words for the `PCWSTR` memory pointer
 /// required by `PlaySoundW` with `SND_MEMORY`.
 fn wav_words(wav: &[u8]) -> Vec<u16> {
-    wav.chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+    wav.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
         .collect()
 }
 
@@ -91,8 +93,10 @@ fn wav_words(wav: &[u8]) -> Vec<u16> {
 fn pcm_samples(wav: &[u8]) -> Vec<f32> {
     wav.get(44..)
         .unwrap_or(&[])
-        .chunks_exact(2)
-        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0)
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| i16::from_le_bytes(*pair) as f32 / 32768.0)
         .collect()
 }
 
@@ -256,6 +260,8 @@ fn play_fallback(words: &'static [u16]) {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+    // SAFETY: `words` is a static UTF-16 WAV buffer that lives for the whole
+    // process, as SND_MEMORY with SND_ASYNC requires.
     unsafe {
         let _ = PlaySoundW(
             PCWSTR(words.as_ptr()),
@@ -288,8 +294,10 @@ mod tests {
         assert_eq!(samples, (SAMPLE_RATE as usize * 80) / 1000);
         assert_eq!(wav.len(), 44 + samples * 2);
         let peak = wav[44..]
-            .chunks_exact(2)
-            .map(|p| i16::from_le_bytes([p[0], p[1]]).unsigned_abs())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| i16::from_le_bytes(*p).unsigned_abs())
             .max()
             .unwrap_or(0);
         assert!(peak > 5_000, "tone should be audible, peak was {peak}");

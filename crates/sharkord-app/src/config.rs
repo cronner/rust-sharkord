@@ -229,7 +229,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
     let text = text.trim();
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(text.len() / 2);
@@ -242,7 +242,7 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
             _ => None,
         }
     };
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         out.push((val(pair[0])? << 4) | val(pair[1])?);
     }
     Some(out)
@@ -256,6 +256,9 @@ fn protect_token(token: &str) -> Option<String> {
     use windows::Win32::Security::Cryptography::{
         CryptProtectData, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN,
     };
+    // SAFETY: `bytes` points to the token bytes and stays alive for the call;
+    // DPAPI allocates `output.pbData` with LocalAlloc, the slice spans exactly
+    // `cbData` bytes, and the buffer is freed with LocalFree.
     unsafe {
         let bytes = token.as_bytes();
         let input = CRYPT_INTEGER_BLOB {
@@ -293,6 +296,9 @@ fn unprotect_token(hex: &str) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
+    // SAFETY: `raw` is non-empty and alive for the call; DPAPI allocates
+    // `output.pbData`, the slice spans `cbData` bytes only when the pointer is
+    // non-null, and the buffer is freed with LocalFree.
     unsafe {
         let input = CRYPT_INTEGER_BLOB {
             cbData: raw.len() as u32,
@@ -334,7 +340,7 @@ pub fn load() -> StoredConfig {
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
-    if cfg.token.as_deref().map_or(true, |t| t.is_empty()) {
+    if cfg.token.as_deref().is_none_or(|t| t.is_empty()) {
         if let Some(protected) = cfg.token_protected.as_deref() {
             cfg.token = unprotect_token(protected);
         }
@@ -453,10 +459,12 @@ mod compat_tests {
         assert!(cfg.prefs.always_show_voice_controls);
         assert!(!cfg.prefs.hide_own_screen_share);
         // Existing values are kept; everything else falls back to defaults.
-        let mut expected = Prefs::default();
-        expected.microphone_id = "mic-1".to_string();
-        expected.noise_suppression = "strong".to_string();
-        expected.last_channel_id = Some(5);
+        let expected = Prefs {
+            microphone_id: "mic-1".to_string(),
+            noise_suppression: "strong".to_string(),
+            last_channel_id: Some(5),
+            ..Prefs::default()
+        };
         assert_eq!(cfg.prefs, expected);
     }
 
@@ -520,9 +528,11 @@ mod compat_tests {
 
     #[test]
     fn old_default_english_is_reset_to_danish() {
-        let mut prefs = Prefs::default();
-        prefs.language = "en".to_string();
-        prefs.language_explicit = false;
+        let mut prefs = Prefs {
+            language: "en".to_string(),
+            language_explicit: false,
+            ..Prefs::default()
+        };
         normalize_language(&mut prefs);
         assert_eq!(prefs.language, "da");
 

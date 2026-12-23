@@ -246,7 +246,7 @@ impl Resampler {
                 self.pos = 0.0;
             }
             let mut cur = self.pos;
-            while cur >= 0.0 && cur < 1.0 {
+            while (0.0..1.0).contains(&cur) {
                 out.push(self.prev + (sample - self.prev) * cur as f32);
                 cur -= self.step;
             }
@@ -332,7 +332,7 @@ fn mic_encode_thread(
         while let Ok(samples) = samples_rx.recv() {
             left_in.clear();
             right_in.clear();
-            for pair in samples.chunks_exact(2) {
+            for pair in samples.as_chunks::<2>().0 {
                 left_in.push(pair[0]);
                 right_in.push(pair[1]);
             }
@@ -442,13 +442,13 @@ pub fn start_mic(
             };
             let encoder = opus::Encoder::new(SAMPLE_RATE, opus_channels, opus::Application::Voip)
             .map_err(|e| e.to_string())
-            .and_then(|mut enc| {
+            .map(|mut enc| {
                 let _ = enc.set_bitrate(opus::Bitrate::Bits(
                     options.bitrate_bps.clamp(64_000, 320_000) as i32,
                 ));
                 let _ = enc.set_inband_fec(true);
                 let _ = enc.set_dtx(false);
-                Ok(enc)
+                enc
             });
             let encoder = match encoder {
                 Ok(e) => e,
@@ -838,11 +838,6 @@ impl PcmPlayer {
         self.paused.store(paused, Ordering::Relaxed);
     }
 
-    pub fn clear(&self) {
-        if let Ok(mut q) = self.queue.lock() {
-            q.clear();
-        }
-    }
 }
 
 /// Playback gain for one stream key; streams without a stored gain play at 1.0.
@@ -994,8 +989,8 @@ impl AudioPlayer {
                             }
                         }
                     }
-                    for i in 0..frames {
-                        let v = mixed[i].clamp(-1.0, 1.0);
+                    for (i, &m) in mixed.iter().enumerate().take(frames) {
+                        let v = m.clamp(-1.0, 1.0);
                         let base = i * channels_usize;
                         for c in 0..channels_usize {
                             if base + c < out.len() {
@@ -1138,12 +1133,6 @@ impl AudioPlayer {
             last_error,
             _stop_tx: stop_tx,
         })
-    }
-
-    /// Decode and queue one Opus packet (mono 48 kHz).
-    #[allow(dead_code)]
-    pub fn push_opus(&self, payload: &[u8]) {
-        self.push_opus_for("default", payload);
     }
 
     /// Decode and queue one Opus packet for a specific remote stream.
@@ -1346,7 +1335,7 @@ mod tests {
         match AudioPlayer::new(None) {
             Ok(player) => {
                 player.set_muted(true);
-                player.push_opus(&[0xF8, 0xFF, 0xFE]);
+                player.push_opus_for("default", &[0xF8, 0xFF, 0xFE]);
             }
             Err(e) => eprintln!("højttaler ikke tilgængelig i test: {e}"),
         }

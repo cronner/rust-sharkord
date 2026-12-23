@@ -246,7 +246,7 @@ fn read_upload_file(path: &std::path::Path) -> Result<Vec<u8>, NetError> {
 /// Strip the query string and fragment (which can carry an access token) from
 /// a URL before it is shown in an error message.
 fn redact_url(url: &str) -> &str {
-    url.split(|c| c == '?' || c == '#').next().unwrap_or(url)
+    url.split(['?', '#']).next().unwrap_or(url)
 }
 
 fn mime_for(name: &str) -> &'static str {

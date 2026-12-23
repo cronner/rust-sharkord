@@ -374,7 +374,7 @@ pub async fn run(base: &str) -> Result<(), String> {
         let remote = w
             .remote_frame_key
             .as_deref()
-            .map_or(false, |k| k.starts_with("video:"));
+            .is_some_and(|k| k.starts_with("video:"));
         if remote {
             break;
         }

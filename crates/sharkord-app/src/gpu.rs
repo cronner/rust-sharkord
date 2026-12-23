@@ -60,6 +60,9 @@ mod win {
 
     pub fn list_gpus() -> Vec<GpuInfo> {
         let mut result = Vec::new();
+        // SAFETY: DXGI factory creation and adapter enumeration take no pointers
+        // from us; every returned adapter is an owned COM interface and the loop
+        // stops at the first error.
         unsafe {
             let factory: IDXGIFactory1 = match CreateDXGIFactory1() {
                 Ok(f) => f,
@@ -93,6 +96,8 @@ mod win {
         if wanted.is_empty() {
             return None;
         }
+        // SAFETY: same DXGI calls as list_gpus; each adapter is an owned COM
+        // interface and the loop stops at the first error.
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
             for i in 0..32u32 {

@@ -92,6 +92,7 @@ struct IptvChannel {
     logo: Option<String>,
 }
 
+#[derive(Default)]
 struct IptvUi {
     loading: bool,
     busy: bool,
@@ -109,27 +110,7 @@ struct IptvUi {
     fetched_for_channel: Option<i64>,
 }
 
-impl Default for IptvUi {
-    fn default() -> Self {
-        Self {
-            loading: false,
-            busy: false,
-            error: String::new(),
-            list_error: String::new(),
-            channels: Vec::new(),
-            channels_requested: false,
-            stream_active: false,
-            stream_starting: false,
-            channel_name: None,
-            channel_logo: None,
-            query: String::new(),
-            group: None,
-            group_menu_open: false,
-            fetched_for_channel: None,
-        }
-    }
-}
-
+#[derive(Default)]
 pub struct PluginUi {
     components: Vec<String>,
     pub panel: Option<PluginPanel>,
@@ -140,21 +121,6 @@ pub struct PluginUi {
     iptv: IptvUi,
     music_bg: Option<((u32, u32), egui::TextureHandle)>,
     popup_hovered: bool,
-}
-
-impl Default for PluginUi {
-    fn default() -> Self {
-        Self {
-            components: Vec::new(),
-            panel: None,
-            anchor: None,
-            generation: 0,
-            music: MusicUi::default(),
-            iptv: IptvUi::default(),
-            music_bg: None,
-            popup_hovered: false,
-        }
-    }
 }
 
 impl PluginUi {
@@ -718,7 +684,7 @@ pub fn render_popup(
         .map(|((_, h), _)| *h as f32 / ctx.pixels_per_point().max(1.0))
         .unwrap_or(340.0);
 
-    let area = egui::Area::new(egui::Id::new(("plugin_popover", panel.id())))
+    let area = egui::Area::new(egui::Id::unique(("plugin_popover", panel.id())))
         .order(egui::Order::Foreground)
         .fixed_pos(pos)
         .show(ctx, |ui| match panel {
@@ -799,7 +765,7 @@ pub fn render_popup(
     let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     plugins.popup_hovered = hover_pos.is_some_and(|p| rect.contains(p));
     let inside_trigger = |p: egui::Pos2| rect.contains(p) || anchor.contains(p);
-    let closed = escape || (clicked && pointer.map_or(true, |p| !inside_trigger(p)));
+    let closed = escape || (clicked && pointer.is_none_or(|p| !inside_trigger(p)));
     if closed {
         plugins.close();
     }
@@ -1093,6 +1059,7 @@ fn paint_corner_masks(
 
 /// Draw an `object-fit: contain` image inside `rect`, clipped to rounded corners
 /// whose background is `bg_color`.
+#[allow(clippy::too_many_arguments)]
 fn paint_contain_rounded(
     ctx: &egui::Context,
     painter: &egui::Painter,
@@ -1494,7 +1461,7 @@ fn music_panel_ui(
             .font(FontId::proportional(13.0))
             .text_color(MUSIC_TEXT)
             .hint_text(RichText::new(search_placeholder).size(13.0).color(MUSIC_MUTED))
-            .vertical_align(egui::Align::Center)
+            .align(egui::Align2::LEFT_CENTER)
             .desired_width(edit_rect.width()),
     );
     let enter_pressed = (edit_resp.lost_focus() || focused)
@@ -1563,7 +1530,7 @@ fn music_panel_ui(
         .map(|url| resolve_url(base_url, url));
     let thumb_tex = thumb_url
         .as_deref()
-        .and_then(|url| images.texture(ui.ctx(), cmd_tx, url));
+        .and_then(|url| images.texture(cmd_tx, url));
     if let Some(tex) = thumb_tex {
         ui.painter().rect_filled(art_rect, 8.0, MUSIC_ART_BG);
         ui.painter().image(
@@ -2042,7 +2009,7 @@ fn music_panel_ui(
                             let can_jump = !busy_now;
                             let can_remove = !busy_now;
                             let play_rect = Rect::from_center_size(lead_center, vec2(22.0, 22.0));
-                            let play_id = ui.id().with(("music_q_play", index, item.position));
+                            let play_id = ui.scope_id().with(("music_q_play", index, item.position));
                             let play_resp = ui.interact(
                                 play_rect,
                                 play_id,
@@ -2110,7 +2077,7 @@ fn music_panel_ui(
                             let remove_center =
                                 pos2(row_rect.right() - 8.0 - 11.0, row_rect.center().y);
                             let remove_rect = Rect::from_center_size(remove_center, vec2(22.0, 22.0));
-                            let remove_id = ui.id().with(("music_q_remove", index, item.position));
+                            let remove_id = ui.scope_id().with(("music_q_remove", index, item.position));
                             let remove_resp = ui.interact(
                                 remove_rect,
                                 remove_id,
@@ -2225,7 +2192,7 @@ fn iptv_panel_ui(
             groups.push(channel.group.clone());
         }
     }
-    groups.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    groups.sort_by_key(|a| a.to_lowercase());
     let total = iptv.channels.len();
     let initial_filtered = filtered_channel_indices(
         &iptv.channels,
@@ -2333,7 +2300,7 @@ fn iptv_panel_ui(
         let art_rect = Rect::from_min_size(inner.min, vec2(44.0, 44.0));
         if let Some(logo) = iptv.channel_logo.as_deref() {
             let url = resolve_url(base_url, logo);
-            if let Some(tex) = images.texture(ui.ctx(), cmd_tx, &url) {
+            if let Some(tex) = images.texture(cmd_tx, &url) {
                 paint_contain_rounded(
                     ui.ctx(),
                     ui.painter(),
@@ -2519,7 +2486,7 @@ fn iptv_panel_ui(
             .font(FontId::proportional(14.0))
             .text_color(IPTV_TEXT)
             .hint_text(RichText::new(filter_placeholder).size(14.0).color(IPTV_MUTED_TEXT))
-            .vertical_align(egui::Align::Center)
+            .align(egui::Align2::LEFT_CENTER)
             .desired_width(filter_edit_rect.width()),
     );
     if edit_resp.changed() {
@@ -2532,9 +2499,7 @@ fn iptv_panel_ui(
     if trigger_hovered || iptv.group_menu_open {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let trigger_bg = if iptv.group_menu_open {
-        white_a(20)
-    } else if trigger_hovered {
+    let trigger_bg = if iptv.group_menu_open || trigger_hovered {
         white_a(20)
     } else {
         white_a(12)
@@ -2814,7 +2779,7 @@ fn iptv_panel_ui(
                                             == Some(channel.name.as_str());
                                     let disabled = !can_play;
                                     let tile_id =
-                                        ui.id().with(("iptv_tile", channel.id));
+                                        ui.scope_id().with(("iptv_tile", channel.id));
                                     let tile_resp = ui.interact(
                                         tile_rect,
                                         tile_id,
@@ -2873,7 +2838,7 @@ fn iptv_panel_ui(
                                     if let Some(logo) = channel.logo.as_deref() {
                                         let url = resolve_url(base_url, logo);
                                         if let Some(tex) =
-                                            images.texture(ui.ctx(), cmd_tx, &url)
+                                            images.texture(cmd_tx, &url)
                                         {
                                             paint_contain_rounded(
                                                 ui.ctx(),

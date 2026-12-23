@@ -209,11 +209,13 @@ struct VoiceReactionBurst {
     started: Instant,
 }
 
+/// One member row in a voice channel: user id, name, colour, then the mic,
+/// server-mute, sound, camera and screen flags.
+type VoiceMemberRow = (i64, String, egui::Color32, bool, bool, bool, bool, bool);
+
 struct SessionState {
     base_url: String,
-    token: String,
     client: ClientState,
-    is_admin: bool,
     permissions: Vec<String>,
     editing: Option<(i64, String)>,
     emoji_picker_for: Option<i64>,
@@ -511,14 +513,11 @@ fn combo_matches(ctx: &egui::Context, combo: &str) -> bool {
 }
 
 impl SessionState {
-    fn from_join(join: JoinData, base_url: String, token: String, prefs: Prefs) -> Self {
+    fn from_join(join: JoinData, base_url: String, prefs: Prefs) -> Self {
         let permissions = Self::compute_permissions(&join);
-        let is_admin = has_permission(&permissions, "MANAGE_SETTINGS");
         SessionState {
             base_url,
-            token,
             client: ClientState::from_join(&join),
-            is_admin,
             permissions,
             editing: None,
             emoji_picker_for: None,
@@ -659,11 +658,11 @@ fn message_mentions_own(client: &ClientState, message: &Message) -> bool {
         let before_ok = text[..start]
             .chars()
             .next_back()
-            .map_or(true, |c| !c.is_alphanumeric());
+            .is_none_or(|c| !c.is_alphanumeric());
         let after_ok = text[end..]
             .chars()
             .next()
-            .map_or(true, |c| !(c.is_alphanumeric() || c == '_' || c == '-'));
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-'));
         if before_ok && after_ok {
             return true;
         }
@@ -1481,7 +1480,7 @@ impl SharkordApp {
                 config::save(&self.config);
 
                 let prefs = self.config.prefs.clone();
-                let mut state = SessionState::from_join(join, base_url, token, prefs.clone());
+                let mut state = SessionState::from_join(join, base_url, prefs.clone());
         state.screen_quality = screen_quality_from_prefs(&prefs);
         state.media.hardware_acceleration = prefs.hardware_acceleration;
         state.media.gpu_name = prefs.gpu_name.clone();
@@ -1688,7 +1687,7 @@ impl SharkordApp {
                             set_voice_frame(&mut state.voice_frames, key, width, height, rgba);
                         }
                         EngineEvent::Stats(stats) => {
-                            state.voice_stats = Some(stats);
+                            state.voice_stats = Some(*stats);
                         }
                         EngineEvent::VideoClosed { key } => {
                             state.voice_frames.remove(&key);
@@ -1790,7 +1789,6 @@ impl SharkordApp {
                     }
                 }
             }
-            UiEvent::ServerSettings(settings) => self.admin.on_settings(&settings),
             UiEvent::AdminDone(message) => {
                 if self.admin.open {
                     self.admin.on_done(message);
@@ -2794,7 +2792,7 @@ impl SharkordApp {
                                 let online = user.is_some_and(|u| u.is_online());
                                 let tex = user
                                     .and_then(|u| images::user_avatar_url(&state.base_url, u))
-                                    .and_then(|url| images.texture(&ctx_clone, &cmd_tx, &url));
+                                    .and_then(|url| images.texture(&cmd_tx, &url));
                                 ui.horizontal(|ui| {
                                     let _ = avatar_tex(ui, &author, Some(color), 12.0, online, tex);
                                     ui.label(
@@ -2815,7 +2813,6 @@ impl SharkordApp {
                                     ui,
                                     &parent,
                                     state,
-                                    &ctx_clone,
                                     &cmd_tx,
                                     images,
                                 );
@@ -3308,7 +3305,7 @@ impl SharkordApp {
                                 .server_logo
                                 .as_ref()
                                 .and_then(|logo| images::file_url(&state.base_url, logo))
-                                .and_then(|url| images.texture(ui.ctx(), &cmd_tx, &url));
+                                .and_then(|url| images.texture(&cmd_tx, &url));
                             if let Some(tex) = logo_tex {
                                 ui.add(
                                     egui::Image::new(egui::load::SizedTexture::new(
@@ -3440,7 +3437,7 @@ impl SharkordApp {
                                 .filter(|dm| !state.is_deleted_user(dm.user_id))
                                 .filter(|dm| {
                                     dm.closed_at
-                                        .map_or(true, |closed| dm.last_message_at > closed)
+                                        .is_none_or(|closed| dm.last_message_at > closed)
                                 })
                                 .map(|dm| {
                                     state
@@ -3664,7 +3661,7 @@ impl SharkordApp {
                                         .iter()
                                         .find(|u| u.id == state.own_user_id)
                                         .and_then(|u| images::user_avatar_url(&state.base_url, u))
-                                        .and_then(|url| images.texture(ui.ctx(), &cmd_tx, &url));
+                                        .and_then(|url| images.texture(&cmd_tx, &url));
                                     let avatar_resp = avatar_tex(ui, &own_name, None, 14.0, true, own_tex)
                                         .on_hover_text(tr!("Vis profil", "View profile"));
                                     if avatar_resp.hovered() {
@@ -3991,7 +3988,7 @@ impl SharkordApp {
                                                 .direct_messages
                                                 .iter()
                                                 .filter(|dm| {
-                                                    dm.closed_at.map_or(true, |closed| {
+                                                    dm.closed_at.is_none_or(|closed| {
                                                         dm.last_message_at > closed
                                                     })
                                                 })
@@ -4026,7 +4023,7 @@ impl SharkordApp {
                                                     user,
                                                 )
                                                 .and_then(|url| {
-                                                    images.texture(ui.ctx(), &cmd_tx, &url)
+                                                    images.texture(&cmd_tx, &url)
                                                 });
                                                 ui.horizontal(|ui| {
                                                     let _ = avatar_tex(
@@ -4067,7 +4064,7 @@ impl SharkordApp {
                                         let mut dms = state.direct_messages.clone();
                                         dms.retain(|dm| {
                                             !state.is_deleted_user(dm.user_id)
-                                                && dm.closed_at.map_or(true, |closed| {
+                                                && dm.closed_at.is_none_or(|closed| {
                                                     dm.last_message_at > closed
                                                 })
                                         });
@@ -4107,7 +4104,7 @@ impl SharkordApp {
                                                     images::user_avatar_url(&state.base_url, u)
                                                 })
                                                 .and_then(|url| {
-                                                    images.texture(ui.ctx(), &cmd_tx, &url)
+                                                    images.texture(&cmd_tx, &url)
                                                 });
                                             let (resp, closed) = dm_row(
                                                 ui,
@@ -4239,40 +4236,40 @@ impl SharkordApp {
                                                 open_thread_by_id(state, &cmd_tx, parent_id);
                                             }
                                         }
-                                        if let Some(cursor) =
-                                            state.threads_next_cursor.clone()
+                                        if let Some(cursor) = state
+                                            .threads_next_cursor
+                                            .clone()
+                                            .filter(|_| !state.threads_loading)
                                         {
-                                            if !state.threads_loading {
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            egui::RichText::new(tr!("Hent flere", "Load more"))
-                                                                .color(TEXT_SOFT)
-                                                                .size(12.0),
-                                                        )
-                                                        .fill(CARD_DARK)
-                                                        .min_size(egui::vec2(
-                                                            ui.available_width(),
-                                                            28.0,
-                                                        )),
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new(tr!("Hent flere", "Load more"))
+                                                            .color(TEXT_SOFT)
+                                                            .size(12.0),
                                                     )
-                                                    .clicked()
-                                                {
-                                                    state.threads_loading = true;
-                                                    let _ = cmd_tx.send(
-                                                        UiCommand::RpcQuery {
-                                                            key: "threads.followed.more"
-                                                                .to_string(),
-                                                            path: "threads.getFollowed"
-                                                                .to_string(),
-                                                            input: Some(
-                                                                serde_json::json!({
-                                                                    "cursor": cursor
-                                                                }),
-                                                            ),
-                                                        },
-                                                    );
-                                                }
+                                                    .fill(CARD_DARK)
+                                                    .min_size(egui::vec2(
+                                                        ui.available_width(),
+                                                        28.0,
+                                                    )),
+                                                )
+                                                .clicked()
+                                            {
+                                                state.threads_loading = true;
+                                                let _ = cmd_tx.send(
+                                                    UiCommand::RpcQuery {
+                                                        key: "threads.followed.more"
+                                                            .to_string(),
+                                                        path: "threads.getFollowed"
+                                                            .to_string(),
+                                                        input: Some(
+                                                            serde_json::json!({
+                                                                "cursor": cursor
+                                                            }),
+                                                        ),
+                                                    },
+                                                );
                                             }
                                         }
                                         ui.add_space(10.0);
@@ -4287,7 +4284,7 @@ impl SharkordApp {
         self.ui_thread_panel(ui, &mut images);
 
         // Member list on the right, grouped like Discord.
-        let show_members = self.state.as_ref().map_or(false, |s| s.show_members);
+        let show_members = self.state.as_ref().is_some_and(|s| s.show_members);
         if show_members {
         egui::Panel::right("member_panel")
             .resizable(false)
@@ -4341,7 +4338,7 @@ impl SharkordApp {
                                             egui::pos2(rect.left() + 24.0, rect.center().y);
                                         let tex = images::user_avatar_url(&state.base_url, user)
                                             .and_then(|url| {
-                                                images.texture(ui.ctx(), &cmd_tx, &url)
+                                                images.texture(&cmd_tx, &url)
                                             });
                                         images::paint_avatar(
                                             painter,
@@ -4742,8 +4739,7 @@ impl SharkordApp {
                                     }
                                     if is_voice_channel
                                         && state.local_voice_channel == Some(selected_id)
-                                    {
-                                        if ui
+                                        && ui
                                             .add(
                                                 egui::Button::new(
                                                     egui::RichText::new(tr!("Tilbage til opkaldet", "Back to the call"))
@@ -4755,9 +4751,8 @@ impl SharkordApp {
                                             )
                                             .on_hover_text(tr!("Vis opkaldet igen", "Show the call again"))
                                             .clicked()
-                                        {
-                                            state.voice_view = Some(selected_id);
-                                        }
+                                    {
+                                        state.voice_view = Some(selected_id);
                                     }
                                 },
                             );
@@ -5449,9 +5444,7 @@ fn user_popover_ui(
     cmd_tx: &tokio::sync::mpsc::UnboundedSender<UiCommand>,
     images: &mut ImageCache,
 ) -> Option<i64> {
-    let Some(pop) = state.user_popover.as_ref() else {
-        return None;
-    };
+    let pop = state.user_popover.as_ref()?;
     let user_id = pop.user_id;
     let pos = pop.pos;
     let pivot = pop.pivot;
@@ -5506,7 +5499,7 @@ fn user_popover_ui(
     let mut close = false;
     let mut dm_clicked = false;
     let mut moderate_clicked = false;
-    let area = egui::Area::new(egui::Id::new("user_profile_popover"))
+    let area = egui::Area::new(egui::Id::unique("user_profile_popover"))
         .order(egui::Order::Foreground)
         .pivot(pivot)
         .fixed_pos(pos)
@@ -5519,9 +5512,9 @@ fn user_popover_ui(
                 .show(ui, |ui| {
                     ui.set_width(320.0);
                     let banner_tex = images::user_banner_url(&base_url, &user)
-                        .and_then(|url| images.texture(ui.ctx(), cmd_tx, &url));
+                        .and_then(|url| images.texture(cmd_tx, &url));
                     let avatar_tex = images::user_avatar_url(&base_url, &user)
-                        .and_then(|url| images.texture(ui.ctx(), cmd_tx, &url));
+                        .and_then(|url| images.texture(cmd_tx, &url));
                     let (rect, _) = ui.allocate_exact_size(
                         egui::vec2(320.0, 96.0),
                         egui::Sense::hover(),
@@ -6058,7 +6051,7 @@ fn recovery_code_window(ctx: &egui::Context, notice: &mut Option<String>, copied
     };
     let width = 420.0_f32.min((ctx.content_rect().width() - 80.0).max(260.0));
     let mut close = false;
-    egui::Modal::new(egui::Id::new("recovery_code"))
+    egui::Modal::new(egui::Id::unique("recovery_code"))
         .frame(
             egui::Frame::new()
                 .fill(SIDEBAR)
@@ -6154,7 +6147,7 @@ fn move_call_confirm_window(
     let width = 420.0_f32.min((ctx.content_rect().width() - 80.0).max(260.0));
     let mut confirmed = false;
     let mut cancelled = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-    let modal = egui::Modal::new(egui::Id::new("move_call_confirm"))
+    let modal = egui::Modal::new(egui::Id::unique("move_call_confirm"))
         .frame(
             egui::Frame::new()
                 .fill(SIDEBAR)
@@ -6224,7 +6217,7 @@ fn voice_stats_window(ctx: &egui::Context, state: &mut SessionState) {
     let mut open = true;
     let mut close_clicked = false;
     egui::Window::new(tr!("Transport-statistik", "Transport statistics"))
-        .id(egui::Id::new("voice_transport_stats"))
+        .id(egui::Id::unique("voice_transport_stats"))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
@@ -6576,6 +6569,7 @@ fn sidebar_row(
     resp
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dm_row(
     ui: &mut egui::Ui,
     channel_id: i64,
@@ -6619,7 +6613,7 @@ fn dm_row(
         let close_resp = ui
             .interact(
                 close_rect,
-                ui.id().with(("dm_close", channel_id)),
+                ui.scope_id().with(("dm_close", channel_id)),
                 egui::Sense::click(),
             )
             .on_hover_text(tr!("Luk samtale", "Close conversation"));
@@ -6669,7 +6663,7 @@ fn dm_row(
 
 fn relative_time(ms: i64) -> String {
     let now = Local::now().timestamp_millis();
-    let secs = ((now - ms).max(0) / 1000) as i64;
+    let secs = (now - ms).max(0) / 1000;
     if secs < 60 {
         tr!("nu", "now").to_string()
     } else if secs < 3600 {
@@ -6719,7 +6713,7 @@ fn thread_row(
         .unwrap_or(egui::Color32::from_rgb(90, 100, 120));
     let tex = user
         .and_then(|u| images::user_avatar_url(&state.base_url, u))
-        .and_then(|url| images.texture(ui.ctx(), cmd_tx, &url));
+        .and_then(|url| images.texture(cmd_tx, &url));
     let avatar_center = egui::pos2(rect.left() + 24.0, rect.top() + 26.0);
     images::paint_avatar(
         painter, avatar_center, 13.0, &author, color, false, false, tex, bg,
@@ -7201,7 +7195,7 @@ fn call_bar_button(
         egui::Sense::hover()
     };
     let resp = ui
-        .interact(rect, ui.id().with(("voice_call_btn", id)), sense)
+        .interact(rect, ui.scope_id().with(("voice_call_btn", id)), sense)
         .on_hover_text(tooltip);
     let hovered = enabled && resp.hovered();
     let (fill, icon_color) = if !enabled {
@@ -7508,7 +7502,7 @@ fn channel_row(
         let joined = state.local_voice_channel == Some(channel.id);
         let selected = state.voice_view == Some(channel.id)
             || state.selected_channel == Some(channel.id);
-        let members: Vec<(i64, String, egui::Color32, bool, bool, bool, bool, bool)> = state
+        let members: Vec<VoiceMemberRow> = state
             .voice_members(channel.id)
             .into_iter()
             .map(|(user_id, st)| {
@@ -7580,7 +7574,7 @@ fn channel_row(
                 .iter()
                 .find(|u| u.id == id)
                 .and_then(|u| images::user_avatar_url(&state.base_url, u))
-                .and_then(|url| images.texture(ui.ctx(), cmd_tx, &url));
+                .and_then(|url| images.texture(cmd_tx, &url));
             let avatar_bg = if row_resp.hovered() { HOVER } else { SIDEBAR };
             images::paint_avatar(
                 painter,
@@ -7712,7 +7706,7 @@ fn render_share_picker(
     // Keep the list of apps for screen audio fresh while the dialog is open.
     let apps_old = state
         .share_audio_apps_at
-        .map_or(true, |t| t.elapsed() > std::time::Duration::from_secs(3));
+        .is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(3));
     if apps_old {
         state.share_audio_apps = crate::screen_audio::list_audio_apps();
         state.share_audio_apps_at = Some(Instant::now());
@@ -8102,7 +8096,7 @@ fn render_voice_view(
         .and_then(|m| m.get(&own_user_id))
         .cloned()
         .unwrap_or_default();
-    let mut members: Vec<(i64, String, egui::Color32, bool, bool, bool, bool, bool)> = state
+    let mut members: Vec<VoiceMemberRow> = state
         .voice_members(channel_id)
         .into_iter()
         .map(|(id, st)| {
@@ -8177,7 +8171,7 @@ fn render_voice_view(
         && !state.prefs.always_show_voice_controls
         && now - state.voice_controls_last_active > 3.0
         && !pointer
-            .map_or(false, |p| p.y >= full_area.bottom() - 70.0 && full_area.contains(p));
+            .is_some_and(|p| p.y >= full_area.bottom() - 70.0 && full_area.contains(p));
     if joined {
         // Floating call bar, like the web client: icon-only controls in a
         // compact centred bar with a red hang-up button at the right end.
@@ -8408,7 +8402,7 @@ fn render_voice_view(
                 let hang_resp = ui
                     .interact(
                         hang_rect,
-                        ui.id().with("voice_call_btn_hangup"),
+                        ui.scope_id().with("voice_call_btn_hangup"),
                         egui::Sense::click(),
                     )
                     .on_hover_text(tr!("Afbryd opkaldet", "Disconnect call"));
@@ -8542,7 +8536,7 @@ fn render_voice_view(
                 } else {
                     3
                 };
-                let rows = (count + cols - 1) / cols;
+                let rows = count.div_ceil(cols);
                 let spacing = 12.0;
                 let tile_w =
                     ((inner_w - spacing * (cols as f32 - 1.0)) / cols as f32).max(120.0);
@@ -8589,7 +8583,7 @@ fn render_voice_view(
                                 .show(ui, |ui| {
                                     ui.set_min_size(egui::vec2(tile_w, tile_h));
                                     if let Some(url) = banner_url {
-                                        if let Some(tex) = images.texture(ui.ctx(), cmd_tx, &url) {
+                                        if let Some(tex) = images.texture(cmd_tx, &url) {
                                             let rect = egui::Rect::from_min_size(
                                                 ui.max_rect().min,
                                                 egui::vec2(tile_w, tile_h),
@@ -8629,7 +8623,7 @@ fn render_voice_view(
                                                     images::user_avatar_url(&state.base_url, u)
                                                 })
                                                 .and_then(|url| {
-                                                    images.texture(ui.ctx(), cmd_tx, &url)
+                                                    images.texture(cmd_tx, &url)
                                                 });
                                             let _ = avatar_tex(
                                                 ui,
@@ -8725,7 +8719,7 @@ fn render_voice_view(
                                 let resp = ui
                                     .interact(
                                         tile.response.rect,
-                                        ui.id().with(("voice_tile", *id)),
+                                        ui.scope_id().with(("voice_tile", *id)),
                                         egui::Sense::click(),
                                     )
                                     .on_hover_text(tip);
@@ -8940,7 +8934,7 @@ fn voice_popover_area(
     pos.y = pos
         .y
         .min((screen.bottom() - 60.0).max(screen.top() + 8.0));
-    let area = egui::Area::new(egui::Id::new(id))
+    let area = egui::Area::new(egui::Id::unique(id))
         .order(egui::Order::Foreground)
         .fixed_pos(pos)
         .show(ctx, |ui| {
@@ -8958,7 +8952,7 @@ fn voice_popover_area(
     let pointer = ctx.input(|i| i.pointer.interact_pos());
     let clicked = ctx.input(|i| i.pointer.any_click());
     let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-    escape || (clicked && pointer.map_or(true, |p| !rect.contains(p) && !anchor.contains(p)))
+    escape || (clicked && pointer.is_none_or(|p| !rect.contains(p) && !anchor.contains(p)))
 }
 
 fn render_voice_popups(
@@ -8986,7 +8980,7 @@ fn render_voice_popups(
         };
         let mut send_reaction: Option<String> = None;
         let mut open_full = false;
-        let area = egui::Area::new(egui::Id::new("voice_reaction_popover"))
+        let area = egui::Area::new(egui::Id::unique("voice_reaction_popover"))
             .order(egui::Order::Foreground)
             .pivot(pivot)
             .fixed_pos(pos)
@@ -9098,8 +9092,8 @@ fn render_voice_popups(
         let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let closed = escape
             || (clicked
-                && pointer.map_or(true, |p| {
-                    !rect.contains(p) && !anchor.map_or(false, |a| a.contains(p))
+                && pointer.is_none_or(|p| {
+                    !rect.contains(p) && !anchor.is_some_and(|a| a.contains(p))
                 }));
         if let Some(emoji) = send_reaction {
             let _ = cmd_tx.send(UiCommand::SendVoiceReaction { emoji });
@@ -9174,7 +9168,7 @@ fn render_voice_popups(
                     .iter()
                     .find(|u| u.id == id)
                     .and_then(|u| images::user_avatar_url(&state.base_url, u))
-                    .and_then(|url| images.texture(ctx, cmd_tx, &url));
+                    .and_then(|url| images.texture(cmd_tx, &url));
                 (id, name, color, tex)
             })
             .collect();
@@ -9422,16 +9416,6 @@ pub(crate) fn user_color(id: i64, profile_color: Option<&str>) -> egui::Color32 
     egui::Color32::from_rgb(r, g, b)
 }
 
-fn avatar(
-    ui: &mut egui::Ui,
-    name: &str,
-    color: Option<egui::Color32>,
-    radius: f32,
-    online: bool,
-) -> egui::Response {
-    avatar_tex(ui, name, color, radius, online, None)
-}
-
 fn avatar_tex(
     ui: &mut egui::Ui,
     name: &str,
@@ -9665,7 +9649,7 @@ fn reaction_emoji_texture(
 ) -> Option<egui::TextureId> {
     if let Some(emoji) = images::find_custom_emoji(state, code) {
         let url = images::emoji_file_url(&state.base_url, emoji)?;
-        return images.texture(ctx, cmd_tx, &url);
+        return images.texture(cmd_tx, &url);
     }
     let glyph = native_emoji_glyph(code)?;
     images.color_emoji_texture(ctx, &glyph)
@@ -9739,7 +9723,7 @@ fn picker_item_button(
             format!(":{shortcode}:"),
         ),
         PickerItem::Custom { name, url } => {
-            let tex = url.as_ref().and_then(|u| images.texture(ctx, cmd_tx, u));
+            let tex = url.as_ref().and_then(|u| images.texture(cmd_tx, u));
             (tex, format!(":{name}:"))
         }
     };
@@ -9874,7 +9858,7 @@ fn emoji_picker_ui(
 
     const PICKER_W: f32 = 320.0;
     const PICKER_H: f32 = 400.0;
-    let area = egui::Area::new(egui::Id::new(id_salt))
+    let area = egui::Area::new(egui::Id::unique(id_salt))
         .order(egui::Order::Foreground)
         .pivot(pivot)
         .fixed_pos(pos)
@@ -9890,7 +9874,7 @@ fn emoji_picker_ui(
 
                     // Search field: web style, dark translucent fill and 8 px
                     // radius, with 12 px padding above the divider.
-                    let search_id = egui::Id::new(("emoji_picker_search", id_salt));
+                    let search_id = egui::Id::unique(("emoji_picker_search", id_salt));
                     egui::Frame::NONE
                         .inner_margin(egui::Margin {
                             left: 12,
@@ -10159,7 +10143,7 @@ fn emoji_picker_ui(
                                 },
                             );
                         } else {
-                            let row_count = (items.len() + 7) / 8;
+                            let row_count = items.len().div_ceil(8);
                             ui.add_space(8.0);
                             if row_count <= 6 {
                                 // Short lists: plain grid without a scrollbar,
@@ -10250,7 +10234,7 @@ fn render_link_preview(ui: &mut egui::Ui, message: &Message) {
             let card = ui
                 .interact(
                     frame.response.rect,
-                    ui.id().with(("link_preview", message.id, idx)),
+                    ui.scope_id().with(("link_preview", message.id, idx)),
                     egui::Sense::click(),
                 )
                 .on_hover_text(tr_fmt!("Åbn i browseren: {url}", "Open in browser: {url}"));
@@ -10378,7 +10362,7 @@ fn render_message_ex(
         .filter(|id| *id != state.own_user_id && !state.is_deleted_user(*id));
     let author_tex = user
         .and_then(|u| images::user_avatar_url(&state.base_url, u))
-        .and_then(|url| images.texture(ctx, cmd_tx, &url));
+        .and_then(|url| images.texture(cmd_tx, &url));
     let msg_resp = ui.horizontal_top(|ui| {
         let avatar_resp = avatar_tex(ui, &author, Some(color), 18.0, online, author_tex);
         if let Some(uid) = dm_user {
@@ -10491,7 +10475,7 @@ fn render_message_ex(
                 }
             });
 
-            render_message_content(ui, message, state, ctx, cmd_tx, images);
+            render_message_content(ui, message, state, cmd_tx, images);
 
             render_attachments(ui, message, state, ctx, cmd_tx);
             if !state.prefs.disable_embeds {
@@ -10575,7 +10559,7 @@ fn render_message_ex(
                         let online = user.is_some_and(|u| u.is_online());
                         let tex = user
                             .and_then(|u| images::user_avatar_url(&state.base_url, u))
-                            .and_then(|url| images.texture(ctx, cmd_tx, &url));
+                            .and_then(|url| images.texture(cmd_tx, &url));
                         let _ = avatar_tex(ui, &name, Some(color), 7.5, online, tex);
                     }
                     if ui
@@ -10654,7 +10638,7 @@ fn render_message_ex(
         // Sit right next to the message content (text, attachment or embed);
         // a full-width row falls back to the right edge of the pane.
         let left = (msg_rect.right() + TOOLBAR_GAP).min(toolbar_bounds.right());
-        let area = egui::Area::new(egui::Id::new(("msg_actions", message.id)))
+        let area = egui::Area::new(egui::Id::unique(("msg_actions", message.id)))
             .order(egui::Order::Foreground)
             .pivot(egui::Align2::LEFT_TOP)
             .fixed_pos(egui::pos2(left, top))
@@ -10898,7 +10882,7 @@ fn find_url(text: &str) -> Option<(usize, usize)> {
     let mut best: Option<usize> = None;
     for needle in ["http://", "https://", "www."] {
         if let Some(pos) = text.find(needle) {
-            if best.map_or(true, |b| pos < b) {
+            if best.is_none_or(|b| pos < b) {
                 best = Some(pos);
             }
         }
@@ -11053,7 +11037,6 @@ fn render_message_content(
     ui: &mut egui::Ui,
     message: &Message,
     state: &mut SessionState,
-    ctx: &egui::Context,
     cmd_tx: &tokio::sync::mpsc::UnboundedSender<UiCommand>,
     images: &mut ImageCache,
 ) {
@@ -11108,7 +11091,7 @@ fn render_message_content(
                 ContentSegment::Emoji(name) => {
                     let url = images::find_custom_emoji(state, &name)
                         .and_then(|e| images::emoji_file_url(&state.base_url, e));
-                    let tex = url.and_then(|u| images.texture(ctx, cmd_tx, &u));
+                    let tex = url.and_then(|u| images.texture(cmd_tx, &u));
                     if let Some(tex) = tex {
                         ui.add(
                             egui::Image::new(egui::load::SizedTexture::new(
@@ -11582,7 +11565,6 @@ mod move_call_tests {
         let mut state = SessionState::from_join(
             join,
             "https://chat.example".to_string(),
-            "token".to_string(),
             Prefs::default(),
         );
         if let Some(channel_id) = own_in_voice {
@@ -11747,7 +11729,6 @@ mod voice_panel_tests {
         let mut state = SessionState::from_join(
             join,
             "https://chat.example".to_string(),
-            "token".to_string(),
             Prefs::default(),
         );
         if let Some((channel_id, voice_state)) = own_in_voice {
@@ -11942,7 +11923,6 @@ mod mic_button_tests {
         let mut state = SessionState::from_join(
             join,
             "https://chat.example".to_string(),
-            "token".to_string(),
             Prefs::default(),
         );
         state.permissions = vec!["*".to_string()];
@@ -12326,7 +12306,6 @@ mod embed_hover_tests {
         let mut state = SessionState::from_join(
             join,
             "https://chat.example".to_string(),
-            "token".to_string(),
             Prefs::default(),
         );
         state.permissions = vec!["*".to_string()];
@@ -12353,7 +12332,7 @@ mod embed_hover_tests {
                     );
                 });
                 if let Some(rect) = cover {
-                    egui::Area::new(egui::Id::new("test_cover"))
+                    egui::Area::new(egui::Id::unique("test_cover"))
                         .order(egui::Order::Foreground)
                         .fixed_pos(rect.min)
                         .show(ctx, |ui| {
@@ -12362,7 +12341,7 @@ mod embed_hover_tests {
                 }
             });
         }
-        let toolbar = ctx.memory(|m| m.area_rect(egui::Id::new(("msg_actions", 7))));
+        let toolbar = ctx.memory(|m| m.area_rect(egui::Id::unique(("msg_actions", 7))));
         (state.hovered_message, toolbar)
     }
 
@@ -12492,7 +12471,6 @@ mod reaction_emoji_tests {
         let mut state = SessionState::from_join(
             join,
             "https://chat.example".to_string(),
-            "token".to_string(),
             Prefs::default(),
         );
         state.permissions = vec!["*".to_string()];
@@ -12535,7 +12513,6 @@ mod reaction_emoji_tests {
         let mut state = SessionState::from_join(
             join,
             "https://chat.example".to_string(),
-            "token".to_string(),
             Prefs::default(),
         );
         state.emojis = vec![serde_json::json!({

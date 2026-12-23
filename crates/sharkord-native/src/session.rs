@@ -103,7 +103,7 @@ impl Session {
         let hs_value = trpc.query("others.handshake", None).await?;
         let handshake = protocol::parse_handshake(hs_value)?;
 
-        if handshake.has_password && server_password.map_or(true, |p| p.is_empty()) {
+        if handshake.has_password && server_password.is_none_or(|p| p.is_empty()) {
             return Err(NetError::Core(sharkord_core::CoreError::NeedsServerPassword {
                 handshake_hash: handshake.handshake_hash.clone(),
             }));
